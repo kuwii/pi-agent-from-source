@@ -2,7 +2,7 @@
 
 [ [中文](README.md) | **English** ]
 
-An educational source-code analysis: a line-by-line breakdown of [Pi Agent](https://pi.dev) (`@earendil-works/pi-coding-agent` and its companion packages) — a deliberately minimal open-source coding agent (version `v0.83.0`).
+An educational source-code analysis: a line-by-line breakdown of [Pi Agent](https://pi.dev) (`@earendil-works/pi-coding-agent` and its companion packages) — a deliberately minimal open-source coding agent (version `v1.8.0`).
 
 The book is written in English, in **zero-dependency HTML** (only two shared files, `book/style.css` and `book/common.js`), with no build step and no third-party libraries — open it in a browser and read.
 

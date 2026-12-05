@@ -138,7 +138,7 @@ PB.fig("fig-name", function (d) { … });
 - 分析必须有源码证据；对设计的解读以「作者解读」的口吻表述，不冒充官方文档。
 - 全书主线：**最小化核心 / 复杂性守恒 / 与 Claude Code 综合体路线对照**。每个看似"缺失"的功能都要能解释为「被刻意放在了核心之外」。
 - 版本声明：分析基于 `v1.8.0`（submodule 各包 `package.json` 的 `version`）。若升级 submodule 的分析版本，需同步检查 `index.html` 的版本表述、两个 README 的版本声明与各章过时内容。
-- 章节收尾固定「实践应用 + 总结」两节，总结段末尾要写一句引向下一章的过渡。
+- 章节收尾固定「实践应用 + 总结」两节（英文为 `Practice` / `Summary`），总结段末尾要写一句引向下一章的过渡。**唯一例外是结语章 ch18**：它以自己的收束结构结尾（可迁移的经验 / 黄金路径，再看一眼 / Agent 的未来 / 最后一句话），不套用这个模板——改 ch18 时不要为了「对齐规范」而去动它的标题。
 
 ## 零依赖铁律
 
@@ -168,11 +168,14 @@ PB.fig("fig-name", function (d) { … });
 4. 浏览器 console 无报错。
 5. 双语改动：同时打开 `book/en/` 对应页面，确认结构一致、无残留中文；页头语言切换按钮可跳转到另一版本。
 
-另有可选的自动化校验（位于 `.tmp/verify/`，git-ignored，仅本机使用）：
+可选的自动化校验（位于 `.tmp/verify/`）：
 
-- `node .tmp/verify/verify-book.mjs [文件名]` —— 静态校验：BOOK.chapters 对照、标签平衡、HTML 转义、内部链接、data-fig/PB.fig 配对。
-- `node .tmp/verify/verify-en.mjs [文件名]` —— 英文版校验：与中文版对照 id/data-fig/canvas/代码块一致性、`../` 资源引用、残留中文扫描。
-- `node .tmp/verify/fig-test.mjs [文件名]` —— 图形校验：以记录器重放每个 PB.fig（坐标边界、箭头 id 引用），再用伪造 canvas 真实渲染冒烟。
+> **注意**：`.tmp/` 已被 `.gitignore` 忽略，下列脚本**不在仓库里**——新克隆不会拿到它们，需要自行重建。因此它们只能当作本机辅助，**不能当作已随仓库分发的保障**；上面的「修改后验证」清单才是必须执行的。
+
+- `node .tmp/verify/verify-book.mjs [文件名]` —— 中文版静态校验：BOOK.chapters 对照、标签平衡、HTML 转义、内部链接、data-fig/PB.fig 配对。
+- `node .tmp/verify/verify-en.mjs [文件名]` —— 中英双语校验：两份 BOOKS 清单对照、`book/` ↔ `book/en/` 文件一一对应、页面元数据（lang / 资源前缀与 `__CACHE_BUST__` / `pb-nav-holder` / title / h1 / kicker / 收尾两节）、zh↔en 的 h2・h3 id、canvas 尺寸、代码块头部与正文逐字节一致、data-fig↔PB.fig 配对、链接与锚点、零依赖铁律、en 版残留中文、图号连续性。
+- `node .tmp/verify/verify-style.mjs` —— 样式校验：`:root` 里未被引用的自定义属性、`color-mix` 等特性的 fallback、WCAG 对比度矩阵、HTML class 与 CSS 规则的互相覆盖情况。
+- `node .tmp/verify/verify-highlight.mjs` —— 高亮器校验：把 `common.js` 的 `highlightCode` 抽出来，对全书每个代码块做「高亮 → 剥 span → 反转义」往返，确保不丢字、不破坏 HTML；同时校验每条规则都带 sticky 标志且无残留 `^`。
 
 ## Git 约定
 

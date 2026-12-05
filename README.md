@@ -2,7 +2,7 @@
 
 [ **中文** | [English](README.en.md) ]
 
-一份教育性的源码分析笔记：逐行拆解 [Pi Agent](https://pi.dev)（`@earendil-works/pi-coding-agent` 及其同族包）——一个刻意保持最小化的开源编码 Agent（版本 `v0.83.0`）。
+一份教育性的源码分析笔记：逐行拆解 [Pi Agent](https://pi.dev)（`@earendil-works/pi-coding-agent` 及其同族包）——一个刻意保持最小化的开源编码 Agent（版本 `v1.8.0`）。
 
 全书以中文写成，用**零依赖 HTML** 直接编写（仅 `book/style.css` 与 `book/common.js` 两个共享文件），无构建步骤、无第三方库，浏览器打开即可阅读。英文版位于 `book/en/`（部署后以 `/en/...` 访问）。
 
