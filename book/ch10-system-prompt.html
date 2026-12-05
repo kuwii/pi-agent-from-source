@@ -15,152 +15,163 @@
 <header class="chapter-head">
   <p class="chapter-kicker">第四部分 · 编码 Agent 产品</p>
   <h1>第 10 章：系统提示词与资源装配</h1>
-  <p class="chapter-sub">系统提示词不是硬编码的字符串，而是从工具的自描述、项目上下文文件与两阶段 skill 加载中装配出来的</p>
+  <p class="chapter-sub">系统提示词不是硬编码的字符串，而是一叠按名分段、可独立替换的段落——从工具自描述、项目上下文文件与两阶段 skill 加载中装配出来</p>
 </header>
 
-<h2 id="job">Agent 的"岗位说明书"</h2>
+<h2 id="job">Agent 的「岗位说明书」</h2>
 
-<p>模型本身不知道自己是谁、能用什么工具、该遵循什么规范。这一切都写在系统提示词里——Agent 的"岗位说明书"。第 9 章的 <code>prompt()</code> 漏斗把用户输入处理干净，但在那之前，<code>AgentSession</code> 早已装配好了一份系统提示词，作为每次模型调用的背景。</p>
+<p>模型本身不知道自己是谁、能用什么工具、该遵循什么规范。这一切都写在系统提示词里——Agent 的「岗位说明书」。第 9 章的 <code>prompt()</code> 漏斗把用户输入处理干净，但在那之前，<code>AgentSession</code> 早已装配好了一份系统提示词，作为每次模型调用的背景。</p>
 
-<p>这份提示词不是硬编码的字符串。它是<strong>装配</strong>出来的：根据激活的工具、加载的 skills、项目里的上下文文件、用户的定制，动态拼装。本章拆解这个装配过程，以及它背后的资源系统——skills、prompt 模板、项目上下文文件、斜杠命令。</p>
+<p>这份提示词不是硬编码的字符串。它是<strong>装配</strong>出来的：根据激活的工具、加载的 skills、项目里的上下文文件、用户的定制，动态拼装。v1.x 还给这个装配过程升了一级：提示词不再是「一整块文本」，而是<strong>一叠有名字的段落</strong>，每段可以独立替换。本章拆解这个装配过程，以及它背后的资源系统——skills、prompt 模板、项目上下文文件、斜杠命令。</p>
 
-<p>这里藏着一个 Pi Agent 的标志性模式：<strong>两阶段 skill 加载</strong>。系统提示词里只放 skill 的名字和描述，完整内容让模型按需去读。这个看似简单的决策，解决了"能力越多、提示词越臃肿"的根本矛盾。</p>
+<p>这里还藏着 Pi 的一个标志性模式：<strong>两阶段 skill 加载</strong>。系统提示词里只放 skill 的名字和描述，完整内容让模型按需去读。</p>
 
 <hr class="sep">
 
-<h2 id="assembly"><code>buildSystemPrompt</code>：装配的主流程</h2>
+<h2 id="sections">分段式系统提示词</h2>
 
-<p>系统提示词由 <code>buildSystemPrompt</code>（<code>packages/coding-agent/src/core/system-prompt.ts</code>）装配。它的输入是一个选项对象：</p>
+<p>v1.x 最重要的变化：<code>buildSystemPromptSections</code>（<code>packages/coding-agent/src/core/system-prompt.ts</code>）不再返回一个字符串，而是返回一个<strong>有序的分段映射</strong>。注释说得很清楚：</p>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/system-prompt.ts">export interface BuildSystemPromptOptions {
-	customPrompt?: string;        // --system-prompt，替换默认提示词
-	selectedTools?: string[];     // 默认 [read, bash, edit, write]
-	toolSnippets?: Record&lt;string, string&gt;; // 每个工具的一行简介
-	promptGuidelines?: string[];  // 追加的指南
-	appendSystemPrompt?: string;  // --append-system-prompt，追加到末尾
-	cwd: string;
-	contextFiles?: Array&lt;{ path: string; content: string }&gt;; // AGENTS.md 等
-	skills?: Skill[];
+<blockquote>
+<p>Ordered system prompt sections, keyed by name. <code>preamble</code> is untagged text; every other section is wrapped in a tag of the same name so the model can match later updates to it. These become <code>SystemMessage.sections</code> in the transcript.</p>
+</blockquote>
+
+<p>也就是说：除 <code>preamble</code> 外的每一段都被包进一个<strong>同名 XML 标签</strong>——<code>&lt;tools&gt;</code>、<code>&lt;rules&gt;</code>、<code>&lt;project_context&gt;</code>……为什么要标签？为了让模型能把「后来的更新」对回到「之前的段落」上。提示词在会话中途变了（换了工具、项目文件被编辑），模型看到的是带标签的段落替换，而不是一整块面目全非的新文本。</p>
+
+<p>默认的段落顺序（没有 <code>customPrompt</code> 时）：</p>
+
+<figure class="fig">
+  <div class="fig-box"><canvas data-fig="sections" data-w="880" data-h="620"></canvas></div>
+  <figcaption>图 1：系统提示词的分段结构。每一段是一个替换单元；项目上下文受信任门控；<code>before_agent_start</code> 甚至可以整体替换。</figcaption>
+</figure>
+
+<p>装配的核心逻辑长这样（节选）：</p>
+
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/system-prompt.ts">	// 默认 preamble 只有一句话
+	promptSections.preamble =
+		"You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.";
+	const visibleTools = declaredTools.filter((name) =&gt; !!toolSnippets[name]);
+	const tools =
+		visibleTools.length &gt; 0 ? visibleTools.map((name) =&gt; `- ${name}: ${toolSnippets[name]}`).join("\n") : "(none)";
+	promptSections.tools = `${tools}\n\nAdditional tools may be available.`;
+	promptSections.rules = buildRules(declaredTools, toolGuidelines, promptGuidelines);
+	// ... docs 段：pi 自己的文档索引 ...
+
+	if (appendSystemPrompt) promptSections.addendum = appendSystemPrompt;
+	if (contextFiles.length &gt; 0) promptSections.project_context = renderProjectContext(contextFiles);
+	// skills 段：读文件的工具名决定指令措辞（read / bash / indirect）
+	if (skillFileReadTool &amp;&amp; skills.length &gt; 0) {
+		const skillsPrompt = formatSkillsForPrompt(skills, skillFileReadTool).trim();
+		if (skillsPrompt) promptSections.skills = skillsPrompt;
+	}
+	promptSections.cwd = cwd.replace(/\\/g, "/");
+	for (const [name, content] of Object.entries(customSections)) {
+		if (content) promptSections[name] = content; // 扩展注入的自定义段
+	}
+
+	const sections: SystemPromptSections = { preamble: promptSections.preamble };
+	for (const [name, content] of Object.entries(promptSections)) {
+		if (name !== "preamble") sections[name] = `&lt;${name}&gt;\n${content}\n&lt;/${name}&gt;`;
+	}
+	return sections;</pre>
+
+<p>注意最后的循环：<code>preamble</code> 保持裸文本，其余每段包进 <code>&lt;name&gt;...&lt;/name&gt;</code>。扩展还能通过 <code>sections</code> 选项注入<strong>自定义段</strong>——段名有格式校验（<code>SYSTEM_PROMPT_SECTION_NAME</code>：小写字母开头的 <code>[a-z][a-z0-9_-]*</code>），且不许占用 <code>preamble</code>。</p>
+
+<h3 id="diff">运行时的段落补丁</h3>
+
+<p>分段的最大收益在<strong>运行时</strong>显现。回忆第 9 章：<code>before_agent_start</code> 钩子可以改工具装载；工具变了，工具列表和规则段就得变。但把整个系统提示词重发一遍太粗暴。于是有了 <code>diffSystemPromptSections</code>：</p>
+
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/system-prompt.ts">export function diffSystemPromptSections(
+	previous: Record&lt;string, string | null&gt;,
+	current: SystemPromptSections,
+): Record&lt;string, string | null&gt; | undefined {
+	const patch: Record&lt;string, string | null&gt; = {};
+	for (const [name, text] of Object.entries(current)) {
+		if (previous[name] !== text) patch[name] = text;
+	}
+	for (const name of Object.keys(previous)) {
+		if (current[name] === undefined) patch[name] = null;
+	}
+	return Object.keys(patch).length &gt; 0 ? patch : undefined;
 }</pre>
 
-<p>默认提示词（没有 <code>customPrompt</code> 时）的骨架是这样的：</p>
+<p>只发<strong>变化的段</strong>；消失的段用 <code>null</code> 标记删除。<code>AgentSession._preparePromptAndToolLoadout</code> 拿这个补丁生成一条系统补丁消息（<code>{ role: "system", content: "", sections, ... }</code>）插进消息流——注释一句话说破：<strong>「工具列表和规则必须与请求携带的声明一致」</strong>。工具激活集一变，<code>&lt;tools&gt;</code> 段和 <code>&lt;rules&gt;</code> 段跟着补丁，其余段落原样不动。</p>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/system-prompt.ts">let prompt = `You are an expert coding assistant operating inside pi, a coding agent harness. You help users by reading files, executing commands, editing code, and writing new files.
+<p>这些段落最终活在转录里：它们是 <code>SystemMessage.sections</code> 字段（第 5 章的消息类型）。第 7 章讲的 token 估算之所以要数 <code>system.sections</code> 的字符，压缩条目之所以要快照整个 <code>systemMessage</code>，根源都在这里——<strong>系统提示词不是一个静态前缀，而是一份有版本、可增量修订的状态</strong>。</p>
 
-Available tools:
-${toolsList}
-
-In addition to the tools above, you may have access to other custom tools depending on the project.
-
-Guidelines:
-${guidelines}
-
-Pi documentation (read only when the user asks about pi itself, ...):
-- Main documentation: ${readmePath}
-- Additional docs: ${docsPath}
-- Examples: ${examplesPath}
-...`;
-
-if (appendSection) prompt += appendSection;          // --append-system-prompt
-// 项目上下文文件
-if (contextFiles.length &gt; 0) {
-	prompt += "\n\n&lt;project_context&gt;\n\n";
-	prompt += "Project-specific instructions and guidelines:\n\n";
-	for (const { path: filePath, content } of contextFiles) {
-		prompt += `&lt;project_instructions path="${filePath}"&gt;\n${content}\n&lt;/project_instructions&gt;\n\n`;
-	}
-	prompt += "&lt;/project_context&gt;\n";
-}
-// skills
-if (hasRead &amp;&amp; skills.length &gt; 0) prompt += formatSkillsForPrompt(skills);
-// 工作目录
-prompt += `\nCurrent working directory: ${promptCwd}`;</pre>
-
-<p>让我们逐段看这个装配。</p>
+<p>还有一个极端开关：<code>forceSystemPrompt</code>。<code>before_agent_start</code> 处理器可以设置它，整体替换提示词——此时提示词是「不透明的」，只有 <code>content</code> 没有 <code>sections</code>，段落机制整体让位。给完全自定义的运行时留的后门。</p>
 
 <hr class="sep">
 
-<h2 id="tools">"Available tools"：来自工具的自描述</h2>
+<h2 id="tools">「Available tools」：来自工具的自描述</h2>
 
-<p>提示词里的工具列表不是手写的，而是从激活工具的 <code>promptSnippet</code> 拼出来的：</p>
+<p><code>&lt;tools&gt;</code> 段不是手写的，而是从激活工具的 <code>promptSnippet</code>（第 4 章）拼出来的——上面代码里的 <code>visibleTools.map(...)</code> 那两行。工具激活，它的简介就自动出现在提示词里；工具关闭，简介就消失。新增一个工具，不需要手动更新系统提示词。</p>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/system-prompt.ts">const tools = selectedTools || ["read", "bash", "edit", "write"];
-const visibleTools = tools.filter((name) =&gt; !!toolSnippets?.[name]);
-const toolsList = visibleTools.length &gt; 0
-	? visibleTools.map((name) =&gt; `- ${name}: ${toolSnippets![name]}`).join("\n")
-	: "(none)";</pre>
+<p>v1.x 多了一个概念：<code>hiddenTools</code>。注释解释：「被选中、但其声明<em>不</em>随请求发出的工具——它们只能经由另一个工具触达，所以工具列表和规则也把它们的份留空。」这正是 codemode 的曝光模型（第 16 章）：某些工具激活了、可调用，但故意不出现在模型的工具声明里，模型只能经 <code>searchTools()</code> 发现它们。提示词装配尊重这个决定——<strong>对模型「不可见」的工具，连简介都不给</strong>。</p>
 
-<p>回忆第 4 章：每个 <code>ToolDefinition</code> 都自带一个 <code>promptSnippet</code>（比如 read 工具的是 "Read file contents"）。<code>buildSystemPrompt</code> 收集激活工具的 snippet，拼成"Available tools"段落。<strong>工具激活，它的简介就自动出现在提示词里；工具关闭，简介就消失。</strong> 这是工具自描述设计的直接收益——新增一个工具，不需要手动更新系统提示词。</p>
-
-<p>注意那句"In addition to the tools above, you may have access to other custom tools depending on the project"——它告诉模型还可能有扩展注册的自定义工具（第 14 章），让模型对未知工具保持开放。</p>
+<p>段尾那句「Additional tools may be available.」告诉模型还可能有别的工具（扩展注册的、MCP 曝光的），让模型对未知能力保持开放。</p>
 
 <hr class="sep">
 
-<h2 id="guidelines">"Guidelines"：根据工具集条件生成</h2>
+<h2 id="rules">「Rules」：根据工具集条件生成</h2>
 
-<p>指南段落不是固定的，而是根据<strong>哪些工具激活</strong>动态生成：</p>
+<p><code>&lt;rules&gt;</code> 段由 <code>buildRules</code> 动态生成。第一条条件规则：</p>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/system-prompt.ts">const hasBash = tools.includes("bash");
-const hasGrep = tools.includes("grep");
-const hasFind = tools.includes("find");
-const hasLs = tools.includes("ls");
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/system-prompt.ts">	const hasBash = selectedTools.includes("bash");
+	const hasPowerShell = selectedTools.includes("powershell");
+	const hasGrep = selectedTools.includes("grep");
+	const hasFind = selectedTools.includes("find");
+	const hasLs = selectedTools.includes("ls");
 
-// 文件探索指南
-if (hasBash &amp;&amp; !hasGrep &amp;&amp; !hasFind &amp;&amp; !hasLs) {
-	addGuideline("Use bash for file operations like ls, rg, find");
-}
+	if ((hasBash || hasPowerShell) &amp;&amp; !hasGrep &amp;&amp; !hasFind &amp;&amp; !hasLs) {
+		// ... 按 bash / powershell / 两者都有 三种情况给出一条「用 shell 做文件操作」的规则
+	}</pre>
 
-for (const guideline of promptGuidelines ?? []) {
-	addGuideline(guideline.trim()); // 工具自带的 promptGuidelines
-}
+<p>逻辑和老版本一样：激活了 <code>bash</code>（或 v1.x 新增的 <code>powershell</code>）但没有 <code>grep</code>/<code>find</code>/<code>ls</code>（默认工具集就是如此），就告诉模型「用 bash 做 ls、rg、find 这类文件操作」。用户用 <code>--tools</code> 开启了搜索工具，这条规则就消失——模型有专门工具了。</p>
 
-// 总是包含
-addGuideline("Be concise in your responses");
-addGuideline("Show file paths clearly when working with files");</pre>
-
-<p>看第一条条件：如果激活了 <code>bash</code> 但没有 <code>grep</code>/<code>find</code>/<code>ls</code>（默认情况就是如此），就告诉模型"用 bash 做 ls、rg、find 这类文件操作"。因为默认工具集里这三个只读工具是关闭的（第 4 章），模型需要知道它该用 bash 命令来搜索文件。如果用户用 <code>--tools</code> 开启了 grep/find/ls，这条指南就不会出现——因为模型有专门工具了。</p>
-
-<p><code>addGuideline</code> 用一个 <code>Set</code> 去重——工具的 <code>promptGuidelines</code>（第 4 章）和默认指南合并时不会重复。于是每个工具自带的指南（比如 read 的 "Use read to examine files instead of cat or sed"）也会自动进入这个段落。</p>
-
-<p>这又是一个自描述的胜利：工具不仅声明自己"是什么"（snippet），还声明"用我时该注意什么"（guidelines），系统提示词自动收集。</p>
+<p>接下来按激活顺序收集每个工具的 <code>toolGuidelines</code>（第 4 章：工具不只声明自己「是什么」，还声明「用我时该注意什么」），再追加调用方给的 <code>promptGuidelines</code>，最后总是加上两条默认规则（「Be concise」「Show file paths clearly」）。<code>addRule</code> 用 <code>Set</code> 去重——多段合并不会出重复条目。</p>
 
 <hr class="sep">
 
 <h2 id="context">项目上下文文件：&lt;project_context&gt;</h2>
 
-<p>如果项目目录里有 <code>AGENTS.md</code>（或 <code>CLAUDE.md</code>）这类上下文文件，它们的内容会被包进一个 <code>&lt;project_context&gt;</code> 块：</p>
+<p>如果项目里有上下文文件，内容会被 <code>renderProjectContext</code> 包进 <code>&lt;project_context&gt;</code> 段：</p>
 
 <pre class="code" data-lang="text">&lt;project_context&gt;
-
 Project-specific instructions and guidelines:
 
 &lt;project_instructions path="AGENTS.md"&gt;
 ...文件内容...
 &lt;/project_instructions&gt;
-
 &lt;/project_context&gt;</pre>
 
-<p>这些文件由 <code>ResourceLoader</code>（<code>packages/coding-agent/src/core/resource-loader.ts</code> 的 <code>loadProjectContextFiles</code>）发现并加载。用 XML 风格的标签包裹有两个好处：其一，给模型一个清晰的结构化边界（"这是项目特定的指令"）；其二，<code>path</code> 属性让模型知道每条指令来自哪个文件。</p>
+<p>文件的发现规则（<code>loadContextFileFromDir</code>，<code>src/core/resource-loader.ts</code>）比老版本丰富：候选名单是 <code>AGENTS.override.md</code>、<code>AGENTS.md</code>、<code>AGENTS.MD</code>、<code>CLAUDE.md</code>、<code>CLAUDE.MD</code>，按顺序取第一个存在的；从 cwd 沿祖先目录向上收集。v1.x 还处理了一个 git worktree 的坑：嵌套链接 worktree 里，主仓库那份上下文文件会被<strong>遮蔽</strong>（两份占同一个逻辑仓库的作用域，都加载等于把上下文应用两遍）——<code>findShadowedContextFile</code> 专门检测这种情况，甚至考虑了 macOS <code>/tmp → /private/tmp</code> 的符号链接 realpath 问题。这类细节说明这套加载逻辑是被真实用户的仓库磨出来的。</p>
 
-<p>回忆第 1 章的安全模型：项目上下文文件来自可能不可信的第三方仓库，所以它们的加载受<strong>项目信任</strong>门控。<code>--no-approve</code> 或 <code>--no-context-files</code> 会跳过它们。这是"项目信任"决策在提示词装配处的体现——不信任，就不把项目文件注入提示词。</p>
+<p>回忆第 1 章的安全模型：上下文文件来自可能不可信的第三方仓库，加载受<strong>项目信任</strong>门控（第 8 章讲的 <code>resolveProjectTrusted</code>）。<code>--no-context-files</code> 也会跳过。不信任，就不注入。</p>
 
 <hr class="sep">
 
 <h2 id="skills">两阶段 skill 加载</h2>
 
-<p>现在到本章的精华。skills 是"针对特定任务的专业指令"——比如"如何审查代码""如何写迁移脚本"。一个项目可能有几十个 skill，每个 skill 的完整内容可能有几百行。如果把所有 skill 的完整内容都塞进系统提示词，提示词会爆炸。</p>
+<p>现在到本章的精华。skills 是「针对特定任务的专业指令」。一个项目可能有几十个 skill，每个完整内容几百行。全部塞进系统提示词？提示词会爆炸。</p>
 
-<p>Pi Agent 的解法是<strong>两阶段加载</strong>：系统提示词里只放 skill 的<strong>名字、描述、位置</strong>，完整内容让模型<strong>按需读取</strong>。<code>formatSkillsForPrompt</code>（<code>packages/coding-agent/src/core/skills.ts</code>）：</p>
+<p>Pi 的解法是<strong>两阶段加载</strong>：提示词里只放 skill 的<strong>名字、描述、位置</strong>，完整内容让模型<strong>按需读取</strong>。<code>formatSkillsForPrompt</code>（<code>src/core/skills.ts</code>）：</p>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/skills.ts">export function formatSkillsForPrompt(skills: Skill[]): string {
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/skills.ts">export function formatSkillsForPrompt(skills: Skill[], fileReadTool: "read" | "bash" | "indirect" = "read"): string {
 	const visibleSkills = skills.filter((s) =&gt; !s.disableModelInvocation);
-	if (visibleSkills.length === 0) return "";
+
+	if (visibleSkills.length === 0) {
+		return "";
+	}
 
 	const lines = [
 		"\n\nThe following skills provide specialized instructions for specific tasks.",
-		"Use the read tool to load a skill's file when the task matches its description.",
-		"When a skill file references a relative path, resolve it against the skill directory ...",
-		"",
+		fileReadTool === "read"
+			? "Use the read tool to load a skill's file when the task matches its description."
+			: fileReadTool === "bash"
+				? "Use bash to load a skill's file when the task matches its description."
+				: "Load a skill's file when the task matches its description.",
+		// ...
 		"&lt;available_skills&gt;",
 	];
 	for (const skill of visibleSkills) {
@@ -174,65 +185,36 @@ Project-specific instructions and guidelines:
 	return lines.join("\n");
 }</pre>
 
-<p>看这段提示词的关键指令：</p>
-
-<blockquote>
-<p>Use the read tool to load a skill's file when the task matches its description.</p>
-</blockquote>
-
-<p>系统提示词只给模型一份"skill 目录"（名字 + 描述 + 文件位置），并告诉它："当任务匹配某个 skill 的描述时，用 read 工具去读它的文件。"于是：</p>
+<p>系统提示词只给模型一份「skill 目录」，并告诉它：「当任务匹配某个 skill 的描述时，用 read 工具去读它的文件。」于是：</p>
 
 <ul>
 <li><strong>启动时</strong>：只加载 skill 的 frontmatter（名字、描述），成本极低。</li>
-<li><strong>调用时</strong>：模型判断当前任务匹配某个 skill，用 <code>read</code> 工具读取完整的 <code>SKILL.md</code>，把详细指令加载进上下文。</li>
+<li><strong>调用时</strong>：模型判断任务匹配，用读文件工具读取完整的 <code>SKILL.md</code>，把详细指令加载进上下文。</li>
 </ul>
 
-<p>这就是两阶段：<strong>frontmatter 进提示词，body 按需读取。</strong> 30 个 skill 的目录可能只占几百 token，而它们的完整内容可能有几万 token——但后者只在真正需要时才进入上下文。</p>
+<p>v1.x 的一个精致变化：指令里的「读文件工具」不再是写死的 <code>read</code>。装配时先看激活工具里有没有 <code>read</code> 或 <code>bash</code>，用哪个就写哪个；两者都被隐藏（只能经其他工具触达）时写一个不点名工具的措辞（<code>indirect</code>）。提示词与工具装载保持一致——又一个「段落尊重曝光模型」的例子。</p>
 
-<p><code>Skill</code> 接口（<code>packages/coding-agent/src/core/skills.ts</code>）：</p>
+<p>两个控制细节。<code>disableModelInvocation: true</code> 的 skill 不进目录（<code>visibleSkills</code> 过滤掉）——只能由用户显式 <code>/skill:name</code> 调用，模型不能自主触发。而用户显式调用时，第 9 章看过的 <code>_expandSkillCommand</code> 会把 skill 内容包进 <code>&lt;skill name=... location=...&gt;</code> 块直接展开进用户消息——同一条指令，模型走「按需读取」，用户走「直接展开」。</p>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/skills.ts">export interface SkillFrontmatter {
-	name?: string;
-	description?: string;
-	"disable-model-invocation"?: boolean;
-	[key: string]: unknown;
-}
-
-export interface Skill {
-	name: string;
-	description: string;
-	filePath: string;
-	baseDir: string;
-	sourceInfo: SourceInfo;
-	disableModelInvocation: boolean;
-}</pre>
-
-<p>skill 是一个带 YAML frontmatter 的 <code>SKILL.md</code> 文件。<code>disableModelInvocation: true</code> 的 skill 不会出现在提示词里（<code>visibleSkills</code> 过滤掉它们）——它们只能由用户显式 <code>/skill:name</code> 调用，模型不能自主触发。这给了一些 skill "只对人不给模型"的控制。</p>
-
-<p>两阶段加载是 Pi Agent "把复杂性推到边缘"哲学的又一例：系统提示词保持精简（核心），完整能力按需加载（边缘）。它和参考书里 Claude Code 的"两阶段 Skill 加载"模式异曲同工——这是一个被反复验证的好模式。</p>
+<p>两阶段加载是 Pi「把复杂性推到边缘」哲学的又一例：提示词保持精简（核心），完整能力按需加载（边缘）。30 个 skill 的目录可能只占几百 token，完整内容可能几万 token——后者只在真正需要时才进入上下文。</p>
 
 <hr class="sep">
 
 <h2 id="templates">prompt 模板：可复用的提示词片段</h2>
 
-<p>prompt 模板（<code>packages/coding-agent/src/core/prompt-templates.ts</code>）是另一个"可复用提示词"机制，但和 skill 不同：模板是<strong>用户输入时展开</strong>的，skill 是<strong>模型按需读取</strong>的。</p>
+<p>prompt 模板（<code>src/core/prompt-templates.ts</code>）是另一个「可复用提示词」机制，但和 skill 不同：模板是<strong>用户输入时展开</strong>的，skill 是<strong>模型按需读取</strong>的。</p>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/prompt-templates.ts">export interface PromptTemplate {
-	name: string;
-	description: string;
-	argumentHint?: string;
-	content: string;
-	sourceInfo: SourceInfo;
-	filePath: string;
-}</pre>
+<p>用户输入 <code>/template-name arg1 arg2</code> 时，<code>expandPromptTemplate</code> 找到同名模板，<code>parseCommandArgs</code> 用 bash 风格引号规则解析参数（支持 <code>"quoted arg"</code>，未闭合的引号按字面文本处理），<code>substituteArgs</code> 填进占位符。v1.x 的占位符语法比老版本强不少：</p>
 
-<p>模板是一个文件，内容是带占位符的提示词。用户输入 <code>/template-name arg1 arg2</code> 时，<code>expandPromptTemplate</code>（<code>:269</code>）把它展开成完整文本，<code>substituteArgs</code>（<code>:70</code>）把参数填进占位符：</p>
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/prompt-templates.ts">	return content.replace(
+		/\$\{(\d+|ARGUMENTS|@):-([^}]*)\}|\$\{@:(\d+)(?::(\d+))?\}|\$(ARGUMENTS|@|\d+)/g,
+		// $1 $2 ... $@ $ARGUMENTS：位置参数与全部参数
+		// ${1:-default}：参数缺省时的默认值
+		// ${@:2} ${@:2:3}：参数切片
+		...
+	);</pre>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/prompt-templates.ts">export function substituteArgs(content: string, args: string[]): string {
-	// 把 $1, $2, ... 和 $@ 等占位符替换为实际参数
-}</pre>
-
-<p><code>parseCommandArgs</code> 用 bash 风格的引号规则解析参数（支持 <code>"quoted arg"</code>）。于是用户可以定义一个 <code>/review</code> 模板，内容是"请审查以下方面的代码：$1"，输入 <code>/review security</code> 就展开成"请审查以下方面的代码：security"。</p>
+<p>于是模板可以写得像一个小脚本：<code>$1</code> 是第一个参数，<code>$@</code> 是全部，<code>${2:-unknown}</code> 在缺省时兜底，<code>${@:2}</code> 跳过第一个参数取其余。用户可以定义一个 <code>/review</code> 模板「请审查以下方面的代码：$1」，输入 <code>/review security</code> 就展开成完整指令。</p>
 
 <p>模板和 skill 的分工：</p>
 
@@ -241,80 +223,83 @@ export interface Skill {
 <thead><tr><th></th><th>prompt 模板</th><th>skill</th></tr></thead>
 <tbody>
 <tr><td>触发者</td><td>用户（输入 <code>/name</code>）</td><td>模型（判断任务匹配）或用户</td></tr>
-<tr><td>展开时机</td><td>输入时（<code>prompt()</code> 漏斗里）</td><td>运行时（模型用 read 读取）</td></tr>
+<tr><td>展开时机</td><td>输入时（<code>prompt()</code> 漏斗里）</td><td>运行时（模型用读文件工具读取）</td></tr>
 <tr><td>进系统提示词</td><td>否（只在用到时展开）</td><td>是（目录进提示词）</td></tr>
+<tr><td>参数能力</td><td>位置参数、默认值、切片</td><td>无（正文原样给模型）</td></tr>
 <tr><td>用途</td><td>用户常用的提示词快捷方式</td><td>给模型的专业任务指令</td></tr>
 </tbody>
 </table>
 </div>
 
-<p>两者都是"把常用的提示词固化成文件"，但服务的对象和时机不同。</p>
-
 <hr class="sep">
 
-<h2 id="slash">斜杠命令：22 个内置入口</h2>
+<h2 id="slash">斜杠命令：24 个内置入口</h2>
 
-<p>用户以 <code>/</code> 开头的输入会被当作命令。<code>BUILTIN_SLASH_COMMANDS</code>（<code>packages/coding-agent/src/core/slash-commands.ts</code>）定义了 22 个内置命令：</p>
+<p>用户以 <code>/</code> 开头的输入会被当作命令。<code>BUILTIN_SLASH_COMMANDS</code>（<code>src/core/slash-commands.ts</code>）定义了 <strong>24 个</strong>内置命令：</p>
 
-<pre class="code" data-lang="text">/settings  /model  /scoped-models  /export  /import  /share  /copy
-/name  /session  /changelog  /hotkeys  /fork  /clone  /tree
-/trust  /login  /logout  /new  /compact  /resume  /reload  /quit</pre>
+<pre class="code" data-lang="text">/settings  /model  /tree  /thinking  /scoped-models  /export  /import
+/share  /bug  /copy  /name  /session  /changelog  /hotkeys  /fork
+/clone  /trust  /login  /logout  /new  /compact  /resume  /reload  /quit</pre>
 
-<p>这些命令分几类：</p>
+<p>相比老版本新增的是 <code>/thinking</code>（设置思考级别）和 <code>/bug</code>（向 Pi 开发者报 bug）；<code>/share</code> 现在支持 Radius artifact 或 GitHub gist 两种载体。分类不变：会话管理（<code>/new</code>、<code>/session</code>、<code>/fork</code>、<code>/clone</code>、<code>/tree</code>、<code>/resume</code>、<code>/name</code>）、模型与设置（<code>/model</code>、<code>/scoped-models</code>、<code>/settings</code>、<code>/hotkeys</code>、<code>/thinking</code>）、压缩（<code>/compact</code>）、导入导出（<code>/export</code>、<code>/import</code>、<code>/share</code>、<code>/copy</code>）、认证（<code>/login</code>、<code>/logout</code>）、信任（<code>/trust</code>）、扩展（<code>/reload</code>）。</p>
 
-<ul>
-<li><strong>会话管理</strong>：<code>/new</code>（新会话）、<code>/session</code>（切换）、<code>/fork</code>/<code>/clone</code>（分支）、<code>/tree</code>（查看会话树）、<code>/resume</code>（恢复）、<code>/name</code>（命名）</li>
-<li><strong>模型与设置</strong>：<code>/model</code>（选模型）、<code>/scoped-models</code>、<code>/settings</code>、<code>/hotkeys</code></li>
-<li><strong>压缩</strong>：<code>/compact</code>（手动压缩，第 7 章）</li>
-<li><strong>导入导出</strong>：<code>/export</code>/<code>/import</code>（HTML/JSONL）、<code>/share</code>（GitHub gist）、<code>/copy</code></li>
-<li><strong>认证</strong>：<code>/login</code>/<code>/logout</code></li>
-<li><strong>信任</strong>：<code>/trust</code>（项目信任，第 1 章）</li>
-<li><strong>扩展</strong>：<code>/reload</code>（重新加载扩展/资源）</li>
-</ul>
-
-<p>回忆第 9 章：<code>prompt()</code> 漏斗的第一步就是 <code>_tryExecuteExtensionCommand</code>——以 <code>/</code> 开头的输入先尝试匹配扩展命令。扩展、skills、模板都可以注册自己的斜杠命令（<code>SlashCommandSource = "extension" | "prompt" | "skill"</code>），与内置命令共享同一个 <code>/</code> 入口。于是 <code>/</code> 成了产品、扩展、skill、模板的统一命令面。</p>
+<p>回忆第 9 章：<code>prompt()</code> 漏斗第一步就是 <code>_tryExecuteExtensionCommand</code>。扩展、skills、模板都可以注册自己的斜杠命令（<code>SlashCommandSource = "extension" | "prompt" | "skill"</code>），与内置命令共享同一个 <code>/</code> 入口——<code>/</code> 是产品、扩展、skill、模板的统一命令面。值得一提：第 15 章的 MCP 管理器（<code>/mcp</code>）就不在内置清单里，它是 MCP <strong>扩展</strong>注册的命令。</p>
 
 <hr class="sep">
 
 <h2 id="loader"><code>ResourceLoader</code>：资源的发现者</h2>
 
-<p>skills、模板、上下文文件、扩展、主题——这些资源从哪里来？由 <code>ResourceLoader</code> 统一发现（<code>packages/coding-agent/src/core/resource-loader.ts</code>）：</p>
+<p>skills、模板、上下文文件、扩展、主题、系统提示词追加——这些资源从哪里来？由 <code>ResourceLoader</code> 统一发现（<code>src/core/resource-loader.ts</code>，1,327 行）：</p>
 
 <pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/resource-loader.ts">export interface ResourceLoader {
-	reload(): Promise&lt;...&gt;; // 重新发现并加载所有资源
-	// ...
-}
-export class DefaultResourceLoader implements ResourceLoader { ... }</pre>
+	getExtensions(): LoadExtensionsResult;
+	getSkills(): { skills: Skill[]; diagnostics: ResourceDiagnostic[] };
+	getPrompts(): { prompts: PromptTemplate[]; diagnostics: ResourceDiagnostic[] };
+	getThemes(): { themes: Theme[]; diagnostics: ResourceDiagnostic[] };
+	getAgentsFiles(): { agentsFiles: Array&lt;{ path: string; content: string }&gt; };
+	getSystemPrompt(): string | undefined;
+	getSystemPromptSource(): { path: string } | undefined;
+	getAppendSystemPrompt(): string[];
+	getAppendSystemPromptSources(): Array&lt;{ path: string }&gt;;
+	extendResources(paths: ResourceExtensionPaths): void;
+	reload(options?: ResourceLoaderReloadOptions): Promise&lt;void&gt;;
+}</pre>
 
-<p><code>DefaultResourceLoader.reload</code> 扫描多个位置（项目目录的 <code>.pi/</code>、用户全局的 <code>~/.pi/</code>、CLI flag 指定的路径），发现扩展、skills、prompt 模板、主题、上下文文件。它尊重 <code>--extension</code>/<code>--no-extensions</code>、<code>--skill</code>/<code>--no-skills</code>、<code>--prompt-template</code>、<code>--theme</code>、<code>--no-context-files</code> 等 flag。</p>
+<p>几个值得注意的设计。</p>
 
-<p><code>/reload</code> 命令会重新调用 <code>reload()</code>——当你编辑了一个扩展或 skill，不用重启 pi，<code>/reload</code> 就能重新加载。<code>AgentSessionRuntime</code>（第 8 章）的工厂闭包在这里发挥作用：reload 可能触发会话重建。</p>
+<p><strong>每类资源带诊断。</strong> <code>getSkills()</code> 之类返回的不只是资源，还有 <code>diagnostics</code>——坏掉的 skill 文件不会让加载失败，而是变成一条诊断，随第 8 章讲的诊断流呈现给用户。资源加载的原则和压缩摘要一样：宁可降级，不可崩溃。</p>
 
-<p>资源发现也受项目信任门控——不信任的项目，其 <code>.pi/</code> 里的扩展和 skill 不会被加载。这又一次把第 1 章的安全模型落到了实处。</p>
+<p><strong>每类资源可整体覆盖。</strong> <code>DefaultResourceLoaderOptions</code> 里每类资源都有一个 <code>*Override</code> 回调（<code>skillsOverride</code>、<code>promptsOverride</code>、<code>themesOverride</code>、<code>agentsFilesOverride</code>、<code>systemPromptOverride</code>……）——SDK 用户可以在资源落地前改写任何一类。加上第 8 章的 <code>extensionFactories</code> 注入，资源系统的每个环节都对上层开放。</p>
+
+<p><strong>reload 携带信任决策。</strong> <code>reload(options?)</code> 的参数里有 <code>resolveProjectTrust</code> 回调（第 8 章）——资源发现与信任决策在同一次调用里闭环：先问「信不信这个项目」，再决定加载不加载它的 <code>.pi/</code>。</p>
+
+<p><strong>包管理器住在这里。</strong> ResourceLoader 内部持有 <code>DefaultPackageManager</code>——Pi packages（npm/git 分发的扩展与资源包，第 14 章的主角之一）的安装与刷新由它负责，安装进度经 <code>onPackageProgress</code> 回调播报。资源系统与包生态在同一个对象里汇合。</p>
+
+<p><code>/reload</code> 命令会重新调用 <code>reload()</code>——编辑了扩展或 skill 不用重启 pi。<code>AgentSessionRuntime</code>（第 8 章）的工厂闭包在这里发挥作用：reload 可能触发会话重建。</p>
 
 <hr class="sep">
 
 <h2 id="practice">实践应用</h2>
 
-<p>Pi Agent 的资源装配为"如何给 Agent 注入能力和指令"提供了四条可迁移的模式。</p>
+<p>Pi 的资源装配为「如何给 Agent 注入能力和指令」提供了四条可迁移的模式。</p>
 
-<p><strong>系统提示词是装配出来的，不是硬编码的。</strong> 工具列表来自工具的 snippet，指南根据激活工具条件生成，项目文件和 skills 动态注入。它解决的问题是：提示词与工具集/能力脱节，加一个工具要手动改提示词。当提示词从组件的自描述里装配，能力与提示词永远同步。</p>
+<p><strong>系统提示词是分段的、可增量修订的状态。</strong> 每段一个名字一个标签；运行时只发变化段的 diff 补丁；快照进压缩条目。它解决的问题是：提示词作为整体字符串，任何小改动都要全文重发，模型也难以对回旧版本。分段 + 补丁让「中途换工具」「项目文件更新」变成局部修订，提示词获得了和会话树一样的版本感。</p>
 
-<p><strong>两阶段加载：目录进提示词，内容按需读。</strong> skill 只在提示词里放名字+描述+位置，完整 body 让模型用 read 工具按需加载。它解决的问题是：能力越多提示词越臃肿，最终撑爆上下文或稀释注意力。当只有"目录"常驻、"内容"按需，能力的数量就不再受提示词大小限制。这个模式适用于任何"有很多可选能力，但每次只用少数几个"的场景。</p>
+<p><strong>两阶段加载：目录进提示词，内容按需读。</strong> skill 只在提示词里放名字+描述+位置，完整 body 让模型按需加载。它解决的问题是：能力越多提示词越臃肿。只有「目录」常驻、「内容」按需，能力数量就不再受提示词大小限制。适用于任何「很多可选能力、每次只用少数」的场景。</p>
 
-<p><strong>区分"给人的快捷方式"和"给模型的专业指令"。</strong> prompt 模板由用户输入时展开，skill 由模型按需读取——两者都是固化提示词，但触发者和时机不同。它解决的问题是：把两类需求混为一谈，导致要么用户记不住命令、要么模型不知道何时该用。分清服务对象，机制才能各司其职。</p>
+<p><strong>提示词尊重曝光模型。</strong> 隐藏声明的工具不进工具列表，读文件工具被隐藏时 skill 指令换措辞。它解决的问题是：提示词宣称的能力与实际暴露的能力脱节，模型按提示词行事却撞上一堵墙。装配端和声明端读同一份真相，两者永远不会互相说谎。</p>
 
-<p><strong>统一的命令入口，开放的注册面。</strong> 内置命令、扩展命令、skill、模板共享 <code>/</code> 入口，<code>prompt()</code> 漏斗第一步就分发给扩展。它解决的问题是：命令系统封闭，扩展无法拥有自己的命令。当入口统一且对扩展开放，产品的命令面可以随扩展线性增长。</p>
+<p><strong>区分「给人的快捷方式」和「给模型的专业指令」。</strong> 模板由用户输入时展开、支持参数语法；skill 由模型按需读取。它解决的问题是：两类需求混为一谈，导致用户记不住命令、或模型不知道何时该用。分清服务对象，机制才能各司其职。</p>
 
 <hr class="sep">
 
 <h2 id="summary">总结</h2>
 
-<p>Pi Agent 的系统提示词是装配出来的：<code>buildSystemPrompt</code> 从激活工具的 <code>promptSnippet</code>/<code>promptGuidelines</code> 拼出工具列表和指南（工具自描述的胜利），把项目上下文文件包进 <code>&lt;project_context&gt;</code>（受项目信任门控），用两阶段加载注入 skills（目录进提示词、body 按需读），最后加上工作目录。prompt 模板和 skills 是两种"可复用提示词"，分别服务用户和模型；22 个内置斜杠命令与扩展/skill/模板命令共享 <code>/</code> 入口；<code>ResourceLoader</code> 统一发现所有资源，并支持 <code>/reload</code> 热加载。</p>
+<p>Pi 的系统提示词是装配出来的一叠段落：<code>buildSystemPromptSections</code> 按固定顺序生成 <code>preamble</code>（一句话身份）、<code>&lt;tools&gt;</code>（激活工具的 snippet，隐藏声明的工具除外）、<code>&lt;rules&gt;</code>（按工具集条件生成）、<code>&lt;docs&gt;</code>、<code>&lt;addendum&gt;</code>、<code>&lt;project_context&gt;</code>（信任门控的上下文文件）、<code>&lt;skills&gt;</code>（两阶段目录）、<code>&lt;cwd&gt;</code> 与扩展自定义段；运行时用 <code>diffSystemPromptSections</code> 只发变化段的补丁，<code>before_agent_start</code> 甚至可以 <code>forceSystemPrompt</code> 整体替换。skills 与 prompt 模板是两种「可复用提示词」，分别服务模型和用户；24 个内置斜杠命令与扩展/skill/模板命令共享 <code>/</code> 入口；<code>ResourceLoader</code> 统一发现所有资源，带诊断、可覆盖、与包管理器和信任决策同域协作。</p>
 
-<p>最深刻的是两阶段 skill 加载。它用"目录常驻、内容按需"解决了"能力越多、提示词越臃肿"的根本矛盾——这又一次体现了 Pi Agent 的核心哲学：把复杂性推到边缘，让核心（这里是系统提示词）保持精简。</p>
+<p>如果说第 9 章的 <code>AgentSession</code> 回答了「编排发生在哪里」，这一章回答的是「编排的原材料从哪里来」。<strong>提示词不是一份文档，而是一份持续修订的状态——段落是它的提交记录。</strong></p>
 
-<p>下一章，我们看装配好的 <code>AgentSession</code> 如何被三种运行模式消费——同一条事件流，三种截然不同的呈现。</p>
+<p>下一章，装配完成的会话将离开「装配车间」，进入它的四种运行形态——交互、打印、JSON 与 RPC。</p>
 
 <div id="pb-nav-holder"></div>
 </article>
@@ -322,5 +307,26 @@ export class DefaultResourceLoader implements ResourceLoader { ... }</pre>
 </div>
 
 <script src="common.js?v=__CACHE_BUST__"></script>
+<script>
+PB.fig("sections", function (d) {
+  d.box({ id: "P", x: 40, y: 40, w: 340, h: 48, title: "preamble（无标签）", lines: ["身份与使命"], tone: "accent", titleSize: 12.5 });
+  d.box({ id: "T", x: 40, y: 102, w: 340, h: 48, title: "<tools>", lines: ["工具简介（promptSnippet）"], tone: "teal", titleSize: 12.5 });
+  d.box({ id: "R", x: 40, y: 164, w: 340, h: 48, title: "<rules>", lines: ["规则：按工具集条件生成"], tone: "teal", titleSize: 12.5 });
+  d.box({ id: "D", x: 40, y: 226, w: 340, h: 48, title: "<docs>", lines: ["pi 文档索引"], tone: "slate", titleSize: 12.5 });
+  d.box({ id: "A", x: 40, y: 288, w: 340, h: 48, title: "<addendum>", lines: ["--append-system-prompt"], tone: "slate", titleSize: 12.5 });
+  d.box({ id: "C", x: 40, y: 350, w: 340, h: 48, title: "<project_context>", lines: ["AGENTS.md 等，信任门控"], tone: "gold", titleSize: 12.5 });
+  d.box({ id: "S", x: 40, y: 412, w: 340, h: 48, title: "<skills>", lines: ["skill 目录，两阶段加载"], tone: "violet", titleSize: 12.5 });
+  d.box({ id: "W", x: 40, y: 474, w: 340, h: 48, title: "<cwd>", lines: ["工作目录"], tone: "slate", titleSize: 12.5 });
+  d.box({ id: "X", x: 40, y: 536, w: 340, h: 48, title: "custom 段（扩展注入）", lines: ["段名受格式校验"], tone: "violet", titleSize: 12.5, dashed: true });
+
+  d.box({ id: "N1", x: 520, y: 88, w: 320, h: 64, title: "段 = 替换单元", lines: ["运行时只发变化段的 diff 补丁"], tone: "accent", titleSize: 12.5, dashed: true });
+  d.box({ id: "N2", x: 520, y: 337, w: 320, h: 64, title: "信任门控", lines: ["不信任的项目不注入项目文件"], tone: "gold", titleSize: 12.5, dashed: true });
+  d.box({ id: "N3", x: 520, y: 24, w: 320, h: 64, title: "forceSystemPrompt", lines: ["before_agent_start 可整体替换"], tone: "violet", titleSize: 12.5, dashed: true });
+
+  d.arrow("P", "N3", { from: "right", to: "left" });
+  d.arrow("T", "N1", { from: "right", to: "left" });
+  d.arrow("C", "N2", { from: "right", to: "left" });
+});
+</script>
 </body>
 </html>

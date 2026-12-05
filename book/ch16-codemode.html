@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 16 章 · Codemode：当工具变成一门编程语言 | Pi Agent 源码解析</title>
+<link rel="stylesheet" href="style.css?v=__CACHE_BUST__">
+</head>
+<body data-chapter="ch16">
+
+<div id="pb-main">
+<div class="pb-content-col">
+<article class="chapter">
+
+<header class="chapter-head">
+  <p class="chapter-kicker">第六部分 · 扩展与连接</p>
+  <h1>第 16 章：Codemode——当工具变成一门编程语言</h1>
+  <p class="chapter-sub">模型写脚本，脚本调工具：一个 QuickJS 沙箱如何把 N 次工具往返压成一次输出</p>
+</header>
+
+<h2 id="hook">每次工具调用，都是一次往返</h2>
+
+<p>先回到工具系统最朴素的成本结构。模型每调用一次工具，就要经历一个完整的往返：模型生成工具调用 → 工具执行 → 结果作为新消息回到上下文 → 模型带着变长的上下文继续推理。调用十个工具，就是十次往返；每个工具的结果都原封不动地挤进上下文，哪怕其中九成这一轮根本用不上。</p>
+
+<p>业界对这笔账有两种典型的回答。一种继续给模型更好的工具：更强的搜索、更细的过滤参数、更高的单次返回上限——工具越来越重，声明越来越长。另一种更激进：<strong>既然模型会写代码，为什么不让它写代码来调工具？</strong></p>
+
+<p>上一章的结尾已经埋了伏笔：MCP 工具的默认曝光是 <code>codemode</code>——工具声明根本不进模型上下文，只在脚本运行时存在。现在来打开这个脚本世界的大门。它的定义只有一句话，写在 <code>packages/codemode</code> 的 README 里：</p>
+
+<blockquote>
+<p>Runs model-written JavaScript in a QuickJS VM (compiled to WebAssembly) where the only capability is calling injected tools. Nested tool calls never enter the LLM context; only the script's output and return value do.</p>
+</blockquote>
+
+<p>在 QuickJS 虚拟机（编译为 WebAssembly）里运行模型编写的 JavaScript，<strong>唯一的能力是调用注入的工具</strong>；嵌套的工具调用永不进入 LLM 上下文，只有脚本的输出和返回值进入。两句话，一个沙箱，一种新的执行范式。</p>
+
+<hr class="sep">
+
+<h2 id="sandbox">沙箱：唯一的能力是调用工具</h2>
+
+<p>先说安全模型，因为这是整个设计最反直觉、也最关键的部分。</p>
+
+<p>通常我们想象沙箱的方式是<strong> perimeter（边界）式</strong>的：围一堵墙，墙内危险，墙外安全，检查每个试图翻墙的动作。Codemode 的沙箱不是这样。它的思路是<strong>能力式（capability-based）</strong>的：沙箱里什么都不给——没有文件系统、没有网络、没有进程——然后注入一个名单，名单上的能力就是沙箱的全部世界。</p>
+
+<p>「什么都不给」清单如下，来自 README 的原文：</p>
+
+<blockquote>
+<p>Nothing else: no timers, <code>fetch</code>, <code>process</code>, <code>require</code>, modules, or <code>WebAssembly</code>. <code>eval</code> and <code>Function</code> work but only produce more code inside the same VM.</p>
+</blockquote>
+
+<p>没有定时器、没有 <code>fetch</code>、没有 <code>process</code>、没有 <code>require</code>、没有模块系统、连 <code>WebAssembly</code> 都没有。<code>eval</code> 和 <code>Function</code> 倒是能用——但只能在同一个虚拟机里生成更多代码，翻不出墙。<strong>沙箱的安全不靠检查翻墙动作，靠的是墙外根本没有门。</strong>脚本想碰外部世界，只有一条路：调用注入的工具。</p>
+
+<p>实现上，<code>packages/codemode</code> 把 QuickJS 编译成 WebAssembly，每次执行在一个 worker 线程里跑一个沙箱实例（Node/Bun 上是 <code>CodemodeSandbox</code>；Cloudflare Workers 这种没有 worker 线程的环境另有 <code>RemoteCodemodeSandbox</code> 与 <code>InlineCodemodeSandbox</code>，同一套 API）。资源限额是显式的：<code>timeoutMs</code> 是硬截止（含等待空闲 worker 的时间），<code>memoryLimitBytes</code> 限死虚拟机堆内存，超额就在脚本内部抛 <code>InternalError: out of memory</code>。还有一个容易被忽略的细则：<strong>等待一个永远无法兑现的 promise 的脚本会立即失败</strong>——沙箱里没有定时器和 I/O，挂起就是死锁，与其挂到天荒地老，不如立刻报错。</p>
+
+<p>值得注意的是这个包的自我定位：它不依赖任何 pi 包，README 明说可以单独使用，把任何函数——远程 API、MCP 服务器、应用服务——暴露给模型编写的脚本。<strong>沙箱是通用的，编码 Agent 只是它的第一个用户。</strong>这又是 ch01 那条老原则：能力独立成包，产品只是租户。</p>
+
+<figure class="fig">
+  <div class="fig-box"><canvas data-fig="fig-codemode-sandbox" data-w="880" data-h="470"></canvas></div>
+  <figcaption>图 1：沙箱的墙。脚本翻不出去——墙外没有门；唯一的双向通道是工具调用与它的返回值，而回到模型的东西还要再被筛一道。</figcaption>
+</figure>
+
+<h2 id="globals">脚本的世界</h2>
+
+<p>沙箱里有什么？一组注入的全局对象，每个都对应一种此前只存在于产品层的能力：</p>
+
+<ul>
+<li><strong><code>tools.&lt;name&gt;(args)</code></strong>：调用工具。返回 promise，参数与结果做一次 JSON 往返；工具抛错就以带同样消息的 <code>Error</code> reject。工具名同时是标识符：不是合法标识符字符的部分变成 <code>_</code>，所以 MCP 工具 <code>mcp__dev-radius__search</code> 写作 <code>tools.mcp__dev_radius__search</code>。</li>
+<li><strong><code>ALL_TOOLS</code> / <code>searchTools(query)</code> / <code>describeTool(name)</code> / <code>describeNamespace(name)</code></strong>：工具目录。前两者列出或按相关性（BM25，默认返回 8 条）检索所有可调用工具；后两者返回某个工具或某个命名空间（比如一个 MCP 服务器）的描述与 TypeScript 声明。<strong>这是「默认曝光」的另一半</strong>：不进模型声明的工具，在这里被脚本发现。</li>
+<li><strong><code>text(value)</code> / <code>image(value)</code> / <code>console.log(...)</code></strong>：输出。只有这些进入工具结果；<code>image()</code> 接受 base64 data URL 或图像块，拒绝远程 URL，且会把图片存到临时文件。</li>
+<li><strong><code>store(key, value)</code> / <code>load(key)</code></strong>：跨脚本调用的小状态。单个值至多 256 KiB JSON，全部值合计至多 1 MiB；只在脚本成功时写入——成功的脚本把写入作为 <code>codemode-store</code> 自定义条目追加进会话，<strong>会话树的每个分支只看得到自己路径上写的值</strong>（这是 ch05 的会话树在 codemode 里的回声）。</li>
+<li><strong><code>models</code></strong>：模型目录与非 LLM 模型。分类器模型（<code>classify()</code>，回答 choice / score / bool 类型的结构化问题）与图像模型（<code>generateImages()</code>）可以用会话凭据运行；聊天模型只列不可跑。每个脚本最多四个此类调用并发，用量计入 <code>codemode</code> 工具结果与会话成本。</li>
+<li><strong><code>exit()</code> / <code>// @options:</code> 选项行</strong>：<code>exit()</code> 立即成功结束；选项行必须是第一行，支持 <code>max_output_tokens</code>（默认 10000）与 <code>timeout_ms</code>（硬截止）。选项行会被替换成一个空行——这样堆栈跟踪的行号仍与输入对得上。</li>
+</ul>
+
+<p>一个最小例子（取自 README）：脚本读文件、数长度、把名字返回给模型——中间过程模型一概不见：</p>
+
+<pre class="code" data-lang="js" data-file="packages/codemode/README.md">
+const result = await sandbox.execute(`
+	const source = await tools.read({ path: "package.json" });
+	text("bytes " + source.length);
+	return JSON.parse(source).name;
+`);
+</pre>
+
+<h2 id="pipeline">嵌套调用走正门</h2>
+
+<p>脚本调工具，和模型直接调工具，走的是同一条管线吗？是。这一点必须强调，因为它是「能力式安全」不变成「旁路安全」的关键。<code>tool.ts</code> 的头部注释写得明明白白：</p>
+
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/extensions/codemode/tool.ts">
+/**
+ * The `codemode` tool: the model writes JavaScript that calls other tools. ...
+ *
+ * Scripts can call the agent loop's nested tools: active `direct` tools and every `codemode` or
+ * `deferred` tool. Nested calls run through the agent loop's tool pipeline (`ctx.executeTool`), so
+ * validation, `tool_call`/`tool_result` hooks, and permission checks apply exactly as for direct
+ * calls. Only the script's output reaches the model; nested results do not.
+ */
+</pre>
+
+<p>脚本能调用的范围是：激活的 <code>direct</code> 工具，加上所有 <code>codemode</code> 与 <code>deferred</code> 工具——恰好是模型声明里看不见的全部。每个嵌套调用经过 <code>ctx.executeTool</code>，即 Agent 循环的工具管线：参数校验、<code>tool_call</code> / <code>tool_result</code> 钩子、权限检查，与直接调用<strong>完全一致</strong>。上一章说 MCP 工具「走正门」，对 codemode 脚本里的每一次 <code>tools.*</code> 调用同样成立——钩子订阅者看得见每一次调用，权限扩展拦得住每一次越界。</p>
+
+<p>脚本拿到的结果也有讲究。声明了 <code>outputSchema</code> 的工具解析为结构化值；其他工具解析为文本。<code>bash</code> 的结果是一个结构对象——<code>{ output, truncated, full_output_path?, exit_code, wall_time_seconds }</code>——其中 <code>output</code> 上限 1 MiB，超长时保留首尾各 512 KiB、中间以省略标记代替，完整输出落在 <code>full_output_path</code> 指向的临时文件。对比模型直接调 <code>bash</code> 时只能看到被截断的 2000 行 / 50 KB，<strong>脚本看到的是比模型大二十倍的原始数据</strong>——而模型只需要看脚本加工后的结论。失败的调用以带工具错误文本的 <code>Error</code> reject，脚本里用 <code>Promise.allSettled()</code> 保住成功部分；脚本自身失败时，部分输出保留，后面附上 <code>Script error:</code> 与错误。</p>
+
+<h2 id="directory">描述即目录</h2>
+
+<p>模型怎么知道有哪些工具可写进脚本？答案不是「看工具声明」，而是「看 <code>codemode</code> 工具的描述」。这份描述本身就是一部目录：<strong>按命名空间分组、每个工具附 TypeScript 声明</strong>，共享一个约 3000 估计 token 的预算（<code>codemode.inlineBudget</code> 设置）。预算内列出的是 <code>direct</code> 工具；<code>deferred</code> 工具（包括默认曝光的 MCP 工具）<strong>不列出</strong>——所以 MCP 服务器连接前后，这份描述一个字都不变，模型的工具声明也不会因为后台连上十台服务器而突然膨胀。没列出的工具，脚本用 <code>searchTools()</code>、<code>describeTool()</code>、<code>describeNamespace()</code> 或过滤 <code>ALL_TOOLS</code> 去找。</p>
+
+<p>设置 <code>codemode.mode</code> 还能改变其他工具的呈现方式：<code>on</code>（默认）下已声明工具保持声明，其描述会说明如何从脚本调用它们；<code>only</code> 下它们从模型面前消失，全部改由 <code>codemode</code> 描述列出——模型被强制只走脚本这条路。</p>
+
+<p>最后是这个工具的出身，一个细节见精神：<code>codemode</code> <strong>默认以非激活状态注册</strong>（它是 ch14 会细讲的内置扩展之一，且 <code>replaceable: true</code>）。激活它有三条路：<code>--tools</code> 参数、<code>defaultTools</code> 设置，或者——上一章提到的——当 MCP 工具只能从脚本触达时，MCP 扩展会自动激活它（除非 <code>autoEnableCodemode</code> 被关掉）。<strong>一个改变执行范式的工具，自己却是按需唤醒的</strong>：不用它的会话，连它的描述都不必背负。</p>
+
+<figure class="fig">
+  <div class="fig-box"><canvas data-fig="fig-codemode-flow" data-w="880" data-h="480"></canvas></div>
+  <figcaption>图 2：一次 codemode 调用的完整旅程。模型只发出一段源码、只收回一段输出；中间的 N 次工具往返、并行与过滤，都发生在沙箱与管线之间。</figcaption>
+</figure>
+
+<h2 id="why">为什么这反而更安全</h2>
+
+<p>「让模型写代码执行」听起来比「让模型调工具」危险得多。但把上面的结构摆在一起看，结论正好相反。</p>
+
+<p><strong>安全性没有降低，因为每一次副作用调用都还在原管线里。</strong>codemode 没有给脚本开任何特权通道：校验、钩子、权限检查一个不少，脚本甚至调不到沙箱之外的任何东西——它的能力清单在注入那一刻就写死了。相比给模型一个真正的 shell 再祈祷它别乱来，「唯一的能力是调用注入的工具」是一份<strong>可枚举、可审计、可测试</strong>的安全声明。</p>
+
+<p><strong>上下文没有变脏，因为中间结果被脚本吃掉了。</strong>传统模式下每个工具结果都原样进入上下文，模型要自己从噪音里找信号；codemode 模式下，脚本并行调用、过滤、聚合，模型只收到结论。token 账单上省下的不只是输入长度，还有「模型在百 KB 转录里迷路」的隐性成本。</p>
+
+<p><strong>核心没有变大，因为这一切又是那个老配方。</strong>沙箱是独立包（零 pi 依赖），集成是内置扩展（可替换），激活是按需的（默认不注册），曝光策略在上一章已经铺好。Codemode 不是给最小化核心打补丁，而是把「复杂性住在核心之外」执行到了执行层：<strong>连「模型如何调用工具」这件事本身，都被外化成了一个可替换的沙箱。</strong></p>
+
+<p>当然代价也存在：脚本调试多了一层（错误在 VM 里、堆栈在 worker 里），一次脚本失败可能浪费一整轮已完成的工具调用（它们不会被撤销），而「模型写代码」对提示词工程的要求也更高。Pi 的选择是把这些代价交给愿意使用它的人——默认不激活，就是把这个决定权也外推了出去。</p>
+
+<hr class="sep">
+
+<h2 id="practice">实践应用</h2>
+
+<p><strong>能力清单优于边界检查。</strong>与其建一个「检查危险动作」的沙箱，不如建一个「除了注入的能力什么都没有」的沙箱。前者的安全取决于检查的完备性，后者的安全取决于注入的克制——后者可枚举、可审计，也能写进 README 的第一句。</p>
+
+<p><strong>让嵌套调用复用主管线。</strong>任何「批量执行」「代理执行」的新机制，都应该把每一次实际调用导回原有的校验、钩子、权限管线（这里是 <code>ctx.executeTool</code>）。否则新机制会成为绕过治理的后门，而治理代码永远追不上旁路的速度。</p>
+
+<p><strong>把「模型可见性」当成预算来管理。</strong>工具声明有 token 预算（3000），输出有 token 预算（默认 10000），嵌套结果根本不进预算——Pi 把模型的上下文当成一张要精打细算的资产负债表。设计 Agent 产品时，先列出「什么会进入上下文」，再决定每一项的单价。</p>
+
+<p><strong>激进的新范式，保守的默认值。</strong>codemode 默认不激活、MCP 工具默认不声明、选项行必须放在第一行——每一个「默认不」都在说：新能力的使用权交给使用者，系统只保证它随时可用。范式创新与默认保守并存，升级才不会变成惊吓。</p>
+
+<hr class="sep">
+
+<h2 id="summary">总结</h2>
+
+<p>Codemode 把「模型调用工具」改写成「模型编写调用工具的脚本」：<code>packages/codemode</code> 在 QuickJS（WASM）沙箱里运行脚本，沙箱没有定时器、网络、进程与模块，唯一的能力是注入的工具名单；嵌套调用经 <code>ctx.executeTool</code> 走与直接调用完全相同的校验、钩子与权限管线；脚本用 <code>tools</code> / <code>searchTools</code> / <code>store</code> / <code>models</code> 组织并行调用与过滤，只有输出与返回值回到模型上下文；工具描述按命名空间分组、带 3000 token 预算，deferred 工具不列出，因此 MCP 的连接不会扰动模型声明。</p>
+
+<p>它是「最小化核心」在执行层的延续：沙箱独立成包、集成做成可替换扩展、激活交给使用场景。下一章换一个完全不同的问题——当行为本身成为产品的一部分，怎么给「行为」写测试？pi-evals 会给出 Pi 式的答案。</p>
+
+<div id="pb-nav-holder"></div>
+</article>
+</div>
+</div>
+
+<script src="common.js?v=__CACHE_BUST__"></script>
+<script>
+PB.fig("fig-codemode-sandbox", function (d) {
+  d.box({ id: "model", x: 40, y: 30, w: 190, h: 60, title: "模型", lines: ["发出源码，收回输出"], tone: "accent", titleSize: 13 });
+  d.box({ id: "tool", x: 40, y: 150, w: 190, h: 56, title: "codemode 工具", lines: ["内置扩展 · 默认非激活"], tone: "gold", titleSize: 12 });
+  d.box({ id: "sandbox", x: 300, y: 90, w: 260, h: 260, title: "QuickJS 沙箱（WASM · worker）", lines: ["", "无定时器 / fetch / 进程", "无模块 / 无网络"], tone: "teal", titleSize: 12 });
+  d.box({ id: "globals", x: 330, y: 190, w: 200, h: 120, title: "注入的全局", lines: ["tools.* · ALL_TOOLS", "text / image / console", "store / load · models"], tone: "slate", titleSize: 11 });
+  d.box({ id: "pipeline", x: 630, y: 130, w: 210, h: 90, title: "工具管线", lines: ["ctx.executeTool", "校验 / 钩子 / 权限"], tone: "violet", titleSize: 12 });
+  d.box({ id: "tools", x: 630, y: 270, w: 210, h: 70, title: "真实工具", lines: ["read / bash / edit …", "mcp__server__tool …"], tone: "slate", titleSize: 12 });
+
+  d.arrow("model", "tool", { from: "bottom", to: "top", label: "一段 JS 源码", labelDy: -8 });
+  d.arrow("tool", "sandbox", { from: "right", to: "left", label: "execute(source)", labelDy: -8 });
+  d.arrow("sandbox", "pipeline", { from: "right", to: "left", label: "tools.X(...) 唯一出口", labelDy: -8 });
+  d.arrow("pipeline", "sandbox", { from: "bottom", to: "right", label: "结构化结果", labelDy: 12 });
+  d.arrow("pipeline", "tools", { from: "bottom", to: "top" });
+  d.arrow("sandbox", "model", { from: "top", to: "right", label: "只有输出与返回值", labelDy: -10, dashed: true });
+});
+
+PB.fig("fig-codemode-flow", function (d) {
+  d.sequence({
+    x: 30, y: 16, w: 840, rowH: 38, tailPad: 10,
+    participants: [
+      { id: "M", label: "模型", tone: "accent" },
+      { id: "CM", label: "codemode 工具", tone: "gold" },
+      { id: "VM", label: "QuickJS 沙箱", tone: "teal" },
+      { id: "TP", label: "工具管线", tone: "violet" },
+      { id: "T", label: "外部工具", tone: "slate" }
+    ],
+    steps: [
+      { from: "M", to: "CM", label: "一次工具调用：一段 JS 源码" },
+      { from: "CM", to: "VM", label: "execute(source)，新 worker" },
+      { from: "VM", to: "VM", kind: "self", label: "脚本运行：Promise.all 并行" },
+      { from: "VM", to: "TP", label: "tools.read(...) ×N" },
+      { from: "TP", to: "TP", kind: "self", label: "校验 / tool_call 钩子 / 权限" },
+      { from: "TP", to: "VM", kind: "return", label: "结构化结果（bash ≤ 1 MiB）" },
+      { kind: "note", label: "嵌套结果不进模型上下文：脚本过滤、聚合，只留结论" },
+      { from: "VM", to: "M", kind: "return", label: "只有输出与返回值" }
+    ]
+  });
+});
+</script>
+</body>
+</html>

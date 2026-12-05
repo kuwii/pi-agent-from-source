@@ -15,54 +15,74 @@
 <header class="chapter-head">
   <p class="chapter-kicker">Part III · Persistent Orchestration</p>
   <h1>Chapter 7: Context Compaction and Branch Summaries</h1>
-  <p class="chapter-sub">Compaction doesn't delete history: it inserts a summary node into the session tree, letting a finite window hold an unbounded task</p>
+  <p class="chapter-sub">Compaction does not delete history; it inserts a summary node into the session tree — so a finite window can hold an infinite task</p>
 </header>
 
-<h2 id="window">A finite window, an unbounded task</h2>
+<h2 id="window">The Compactor That Moved House</h2>
 
-<p>Every model has a context window: the token limit it can "see" at once. But real coding tasks tend to be long: reading dozens of files, running dozens of commands, going back and forth for dozens of turns. The transcript grows, and sooner or later it hits that wall. What happens then?</p>
+<p>One loose end from the last chapter: when AgentHarness was evicted from pi-agent-core, not everything moved with it — <strong>compaction stayed, and it moved into the product layer</strong>. Its home is <code>packages/coding-agent/src/core/compaction/</code>: three files — <code>compaction.ts</code> (1,100 lines), <code>branch-summarization.ts</code>, and <code>utils.ts</code> — under 1,700 lines total. The file header says it plainly: pure functions only; the SessionManager handles I/O, and after compaction the session is reloaded.</p>
 
-<p>The monolithic approach answers with "four-layer compaction": snip, microcompact, collapse, autocompact, triggered progressively from light to heavy, plus a circuit breaker to prevent infinite retries. That is a submarine-grade complex system.</p>
+<p>Why is that worth a paragraph? Because it confirms the previous chapter's theme: <strong>compaction never belonged in the agent core</strong>. The old AgentHarness had pulled it into the core; v1.x moved it back to the product layer. "What do we do about a finite window?" is a question for the coding-agent product, not for the agent loop. The core just sends a message sequence and receives a reply; <em>which</em> messages to send is the product layer's decision, and compaction is one way of deciding.</p>
 
-<p>Pi Agent's answer is far simpler, yet it carries a distinctive twist: <strong>compaction does not delete history.</strong> Recall Chapter 5: the transcript is an immutable tree. Compaction does not remove nodes from the tree; it <em>inserts</em> a summary node (<code>CompactionEntry</code>) into it. The original history stays on the tree intact; compaction only changes the "context view sent to the model". That makes compaction a <strong>reversible view transformation</strong>: the user can move back before the compaction point and re-expand that stretch of history.</p>
+<p>The mechanism itself is unchanged, and it remains one of the most elegant designs in the book: <strong>compaction does not delete history.</strong> Recall Chapter 5: the transcript is an immutable tree. Compaction does not remove nodes from the tree; it <em>inserts</em> a summary node (<code>CompactionEntry</code>) into it. The original history stays intact on the tree — compaction only changes "the context view sent to the model." That makes compaction a <strong>reversible view transformation</strong>: the user can go back before the compaction point and unfold that history again.</p>
 
-<p>This chapter dissects the mechanism: when to compact, where to cut, how the summary is written, and how it all meshes with the tree.</p>
+<p>This chapter dissects the mechanism: when to compact, where to cut, how the summary is written, and how it interlocks with the tree. You will meet some v1.x newcomers — the session projection and context edits — which make compaction fit the "delete nothing" promise even more tightly.</p>
 
 <hr class="sep">
 
-<h2 id="when">When to compact: threshold and estimation</h2>
+<h2 id="when">When to Compact: Three Entry Points</h2>
 
-<p>The compaction trigger is a simple inequality. <code>shouldCompact</code> (<code>packages/agent/src/harness/compaction/compaction.ts</code>):</p>
+<p>The trigger test is still a simple inequality. <code>shouldCompact</code> (<code>packages/coding-agent/src/core/compaction/compaction.ts</code>, same below):</p>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/compaction/compaction.ts">export function shouldCompact(contextTokens: number, contextWindow: number, settings: CompactionSettings): boolean {
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/compaction/compaction.ts">export function shouldCompact(contextTokens: number, contextWindow: number, settings: CompactionSettings): boolean {
 	if (!settings.enabled) return false;
 	return contextTokens &gt; contextWindow - settings.reserveTokens;
 }</pre>
 
-<p>When the estimated context token count exceeds "window size minus reserved space", it's time to compact. The defaults (<code>DEFAULT_COMPACTION_SETTINGS</code>):</p>
+<p>When the estimated context token count exceeds "window size minus reserved space," it is time to compact. The default settings (<code>DEFAULT_COMPACTION_SETTINGS</code>):</p>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/compaction/compaction.ts">export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/compaction/compaction.ts">export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
 	enabled: true,
-	reserveTokens: 16384,   // 为摘要提示词和输出预留
+	reserveTokens: 16384,   // 为摘要生成与输出预留
 	keepRecentTokens: 20000, // 压缩后大约保留多少近期 token
 };</pre>
 
+<p>The v1.x change is in the <strong>entry points</strong>. <code>AgentSession</code> (<code>src/core/agent-session.ts</code>) has three ways in:</p>
+
 <ul>
-<li><code>reserveTokens</code> (16,384): space reserved at the top of the window for the summary-generation model call, also serving as a safety margin.</li>
-<li><code>keepRecentTokens</code> (20,000): the amount of recent context to keep after compaction, with cut-point selection revolving around this budget.</li>
+<li><strong>Manual</strong>: the user types <code>/compact</code>, which enters <code>AgentSession.compact()</code>. It first aborts the current agent operation, and the interrupted turn is <strong>never retried</strong>.</li>
+<li><strong>Threshold (pre-flight)</strong>: before every prompt is sent, <code>_compactBeforeNextAssistantResponse()</code> checks whether the current session projection already crosses the line — this catches cases like "the previous response was aborted, so the token ledger was never updated."</li>
+<li><strong>Post-response check</strong>: after every assistant response, <code>_checkCompaction()</code> evaluates three cases in order.</li>
 </ul>
 
-<h3 id="estimate">Token estimation: anchored on authoritative usage</h3>
+<p>The third case deserves unpacking, because it is the most product-flavored part of compaction in v1.x. The comment on <code>_checkCompaction()</code> lists three automatic scenarios:</p>
 
-<p>Deciding "how many tokens are there right now" is itself a hard problem: you can't send the entire transcript to the model every time for an exact count. <code>estimateContextTokens</code> uses a clever hybrid strategy:</p>
+<ol>
+<li><strong>Overflow + retry</strong>: the model reports a context-overflow error (or a recoverable length truncation). The failed assistant message is then persistently omitted from the context, compaction runs, and the turn is <strong>retried once</strong>. One chance only — the <code>_overflowRecoveryAttempted</code> flag guarantees that compact-and-retry cannot become an infinite loop; a second failure produces an error telling the user to switch to a larger-context model.</li>
+<li><strong>Overflow + no retry</strong>: the response actually completed successfully, but its usage crossed the configured window. Compact, but keep the completed response (the agent loop cannot continue from a completed assistant response).</li>
+<li><strong>Threshold + no retry</strong>: the normal path. Usage (real or estimated) crossed the threshold; compact without interrupting anything.</li>
+</ol>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/compaction/compaction.ts">export function estimateContextTokens(messages: AgentMessage[]): ContextUsageEstimate {
+<p>There is also a guard against false triggers: <code>_checkCompaction()</code> skips assistant messages whose <strong>timestamp predates the latest compaction boundary</strong>. Without it, the moment a compaction finished, that old message's "pre-compaction, giant usage" would immediately trigger another compaction — the ledger poking itself over the edge.</p>
+
+<h3 id="estimate">Token Estimation: Anchor on Authoritative Usage</h3>
+
+<p>Answering "how many tokens do we have right now?" is itself a problem — you cannot send the entire transcript to the model every time just to count precisely. <code>estimateContextTokens</code> uses a clever hybrid strategy:</p>
+
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/compaction/compaction.ts">export function estimateContextTokens(messages: AgentMessage[]): ContextUsageEstimate {
 	const usageInfo = getLastAssistantUsageInfo(messages);
 	if (!usageInfo) {
 		// 没有任何权威用量：全部用启发式估算
 		let estimated = 0;
-		for (const message of messages) estimated += estimateTokens(message);
-		return { tokens: estimated, usageTokens: 0, trailingTokens: estimated, lastUsageIndex: null };
+		for (const message of messages) {
+			estimated += estimateTokens(message);
+		}
+		return {
+			tokens: estimated,
+			usageTokens: 0,
+			trailingTokens: estimated,
+			lastUsageIndex: null,
+		};
 	}
 	// 有权威用量：用它做锚，只估算锚点之后的新增消息
 	const usageTokens = calculateContextTokens(usageInfo.usage);
@@ -70,201 +90,161 @@
 	for (let i = usageInfo.index + 1; i &lt; messages.length; i++) {
 		trailingTokens += estimateTokens(messages[i]);
 	}
-	return { tokens: usageTokens + trailingTokens, usageTokens, trailingTokens, lastUsageIndex: usageInfo.index };
-}</pre>
-
-<p>The key insight: the <code>usage</code> field of the most recent assistant response is <strong>authoritative</strong> — it is the token count the provider actually reported for the entire context up to and including that message. The estimate therefore becomes "authoritative anchor + heuristic increment after the anchor". The error is confined to "what's new since the last turn" rather than accumulating across the whole conversation. That is far more accurate than estimating the entire transcript from scratch.</p>
-
-<p>When no anchor exists (for example, at the very start of a session), it falls back to the pure heuristic <code>estimateTokens</code>: a conservative "characters / 4" estimate, with images counted as <code>ESTIMATED_IMAGE_CHARS = 4800</code> characters:</p>
-
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/compaction/compaction.ts">export function estimateTokens(message: AgentMessage): number {
-	let chars = 0;
-	switch (message.role) {
-		case "user":
-			chars = estimateTextAndImageContentChars(message.content);
-			return Math.ceil(chars / 4);
-		case "assistant":
-			// 累加 text、thinking、toolCall（名字 + 参数 JSON）的字符
-			return Math.ceil(chars / 4);
-		// ... toolResult, bashExecution, branchSummary, compactionSummary
-	}
-	return 0;
-}</pre>
-
-<p><code>calculateContextTokens(usage)</code> takes the total from the authoritative usage: <code>usage.totalTokens || usage.input + usage.output + usage.cacheRead + usage.cacheWrite</code>.</p>
-
-<hr class="sep">
-
-<h2 id="cut">Where to cut: choosing the cut point</h2>
-
-<p>Once we've decided to compact, the next question is: where to cut? Everything before the cut goes into the summary; everything after it stays verbatim. <code>findCutPoint</code> makes this decision, aiming to <strong>keep roughly <code>keepRecentTokens</code> of recent context</strong>.</p>
-
-<h3 id="valid-cuts">Valid cut points</h3>
-
-<p>Not just any position can serve as a cut. <code>findValidCutPoints</code> filters out the valid ones:</p>
-
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/compaction/compaction.ts">function findValidCutPoints(entries: SessionTreeEntry[], startIndex: number, endIndex: number): number[] {
-	const cutPoints: number[] = [];
-	for (let i = startIndex; i &lt; endIndex; i++) {
-		const entry = entries[i];
-		switch (entry.type) {
-			case "message": {
-				const role = entry.message.role;
-				switch (role) {
-					case "bashExecution":
-					case "custom":
-					case "branchSummary":
-					case "compactionSummary":
-					case "user":
-					case "assistant":
-						cutPoints.push(i); // 这些消息边界可以切
-						break;
-					case "toolResult":
-						break; // 工具结果不能作为切点
-				}
-				break;
-			}
-			// 配置变更条目（model_change 等）不是切点
-		}
-		if (entry.type === "branch_summary" || entry.type === "custom_message") cutPoints.push(i);
-	}
-	return cutPoints;
-}</pre>
-
-<p>Note that <code>toolResult</code> <strong>cannot</strong> be a cut point. Why? Because the protocol requires every <code>tool_use</code> to be followed by its matching <code>tool_result</code> (the "orphaned tool result" problem from Chapter 3). If you cut between a tool call and its result, the retained second half would begin with an orphaned <code>toolResult</code>, and the provider would reject it. Restricting cut points to message boundaries such as user/assistant guarantees that both halves of the cut are each a valid conversation fragment.</p>
-
-<h3 id="backward-budget">Working the budget backward from the tail</h3>
-
-<p><code>findCutPoint</code> accumulates tokens from the tail backward until it reaches the <code>keepRecentTokens</code> budget, then picks the nearest valid cut point after that position:</p>
-
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/compaction/compaction.ts">export function findCutPoint(entries, startIndex, endIndex, keepRecentTokens): CutPointResult {
-	const cutPoints = findValidCutPoints(entries, startIndex, endIndex);
-	if (cutPoints.length === 0) {
-		return { firstKeptEntryIndex: startIndex, turnStartIndex: -1, isSplitTurn: false };
-	}
-	let accumulatedTokens = 0;
-	let cutIndex = cutPoints[0];
-
-	// 从尾部往前累积，直到达到 keepRecentTokens
-	for (let i = endIndex - 1; i &gt;= startIndex; i--) {
-		const entry = entries[i];
-		if (entry.type !== "message") continue;
-		accumulatedTokens += estimateTokens(entry.message);
-		if (accumulatedTokens &gt;= keepRecentTokens) {
-			// 找到这个位置之后最近的合法切点
-			for (let c = 0; c &lt; cutPoints.length; c++) {
-				if (cutPoints[c] &gt;= i) { cutIndex = cutPoints[c]; break; }
-			}
-			break;
-		}
-	}
-	// 往前微调，避免切在 compaction 或 message 之前的"空档"
-	while (cutIndex &gt; startIndex) {
-		const prevEntry = entries[cutIndex - 1];
-		if (prevEntry.type === "compaction" || prevEntry.type === "message") break;
-		cutIndex--;
-	}
-	const cutEntry = entries[cutIndex];
-	const isUserMessage = cutEntry.type === "message" && cutEntry.message.role === "user";
-	const turnStartIndex = isUserMessage ? -1 : findTurnStartIndex(entries, cutIndex, startIndex);
 	return {
-		firstKeptEntryIndex: cutIndex,
-		turnStartIndex,
-		isSplitTurn: !isUserMessage && turnStartIndex !== -1,
+		tokens: usageTokens + trailingTokens,
+		usageTokens,
+		trailingTokens,
+		lastUsageIndex: usageInfo.index,
 	};
 }</pre>
 
-<p>The logic: count backward from the newest message until about 20,000 tokens have accumulated, then align to the nearest valid cut point. The retained tail is thus roughly <code>keepRecentTokens</code> in size, and everything before the cut goes into the summary.</p>
+<p>The key insight: the <code>usage</code> field of the most recent assistant response is <strong>authoritative</strong> — it is what the provider actually reported, covering the entire context up to that message. Estimation becomes "authoritative anchor + heuristic increment after the anchor." The error is confined to "what was added in the most recent turn" instead of accumulating across the whole conversation. Messages with <code>aborted</code>, <code>error</code>, or all-zero usage are skipped when looking for usage — they carry no valid ledger data.</p>
 
-<h3 id="split-turn">Split turn: cutting mid-turn</h3>
+<p>When no anchor exists (a fresh session, say), it falls back to the pure heuristic <code>estimateTokens</code> — a conservative "characters / 4" estimate, with images counted as <code>ESTIMATED_IMAGE_CHARS = 4800</code> characters; <code>!!</code> command output (the kind that never enters LLM context) counts as zero.</p>
 
-<p>There's a subtle case: the cut point can land <strong>in the middle of a turn</strong>; say a single user request triggers ten tool calls, and the cut happens to fall right after the fifth. The "retained tail" after the cut would then begin with a tool result that has no context, leaving the model confused.</p>
+<p>v1.x adds <code>estimateProjectedContextTokens</code>, which handles a subtler problem: <strong>the anchor may be stale</strong>. If a recent context edit (more on those below) or compaction happened after the usage snapshot, that usage reflects the "pre-edit, larger context" and using it directly would misjudge. The function checks whether anything invalidating sits after the anchor entry, and if so abandons the anchor and falls back to pure estimation.</p>
 
-<p><code>findCutPoint</code> detects this via the <code>isSplitTurn</code> flag: if the cut point isn't a user message, it uses <code>findTurnStartIndex</code> to walk back to the start of that turn (the user message that began it). <code>isSplitTurn: true</code> means "the cut has split a turn in two".</p>
+<hr class="sep">
 
-<p>This case needs special handling: the retained tail (the second half of a turn) needs an extra note about "what happened in the first half". We'll see shortly how <code>compact</code> resolves it with a dedicated "turn prefix" summary.</p>
+<h2 id="cut">Where to Cut: Choosing the Cut Point</h2>
+
+<p>Once the decision is made, the next question is: cut where? Everything before the cut point goes into the summary; everything after is kept verbatim. <code>findCutPoint</code> makes that decision, aiming to <strong>keep roughly <code>keepRecentTokens</code> of recent context</strong>.</p>
+
+<h3 id="valid-cuts">Legal Cut Points</h3>
+
+<p>Not every position can be cut. <code>isCutPointMessage</code> decides which message boundaries qualify:</p>
+
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/compaction/compaction.ts">function isCutPointMessage(message: AgentMessage): boolean {
+	switch (message.role) {
+		case "user":
+		case "assistant":
+		case "bashExecution":
+		case "custom":
+		case "branchSummary":
+		case "compactionSummary":
+			return true;
+		case "toolResult":
+			return false;
+	}
+	return false;
+}</pre>
+
+<p>Note that <code>toolResult</code> <strong>cannot</strong> be a cut point. Why? Because the protocol requires every <code>tool_use</code> to be followed by its matching <code>tool_result</code> (the "orphaned tool result" problem from Chapter 3). Cut between a tool call and its result, and the retained tail would open with an orphaned <code>toolResult</code> — which providers reject. <code>findValidCutPoints</code> spreads this rule across the whole entry sequence: skip compaction entries; any entry that can project a "cuttable message" is a candidate.</p>
+
+<h3 id="backward-budget">Counting the Budget Backwards from the Tail</h3>
+
+<p><code>findCutPoint</code> accumulates tokens backwards from the newest end until it reaches the <code>keepRecentTokens</code> budget:</p>
+
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/compaction/compaction.ts">	// Walk backwards from newest, accumulating estimated message sizes
+	let accumulatedTokens = 0;
+	let cutIndex = cutPoints[0]; // Default: keep from first message (not header)
+
+	for (let i = endIndex - 1; i &gt;= startIndex; i--) {
+		const entry = entries[i];
+		const messageTokens = sessionEntryToContextMessages(entry).reduce(
+			(sum, message) =&gt; sum + estimateTokens(message),
+			0,
+		);
+		if (messageTokens === 0) continue;
+		accumulatedTokens += messageTokens;
+
+		// Check if we've exceeded the budget
+		if (accumulatedTokens &gt;= keepRecentTokens) {
+			// 优先取该位置之后最近的合法切点
+			cutIndex = cutPoints.find((candidate) =&gt; candidate &gt;= i) ?? cutPoints[cutPoints.length - 1];
+			break;
+		}
+	}</pre>
+
+<p>Then a backward nudge: if metadata entries that do not affect context (labels, say) sit just before the cut point, the cut moves back to keep them too — they cost the model nothing anyway.</p>
+
+<h3 id="split-turn">Split-Turn: Cutting in the Middle of a Turn</h3>
+
+<p>One subtle case: the cut point may land <strong>in the middle of a turn</strong> — a user request triggers ten tool calls, and the cut falls after the fifth. The retained tail would then open with a tool call that has no beginning, and the model would be confused.</p>
+
+<p><code>findCutPoint</code> detects this with the <code>isSplitTurn</code> flag: if the cut point is not a "turn start" message (user, bashExecution, etc.), <code>findTurnStartIndex</code> walks backwards to find where that turn began. <code>isSplitTurn: true</code> means "the cut split one turn in half."</p>
+
+<p>There is an even finer patch, spelled out in the comments: a "recovery attempt" and its omission edits are invisible in the context. If a closed suffix of "only omitted assistant attempts" follows the cut point, the cut advances one slot — otherwise the retained tail would open with a stretch of nothing. The accumulation of edge cases like this is evidence that the mechanism was ground down by real sessions.</p>
 
 <hr class="sep">
 
 <h2 id="prepare">Preparation: <code>prepareCompaction</code></h2>
 
-<p><code>prepareCompaction</code> turns the cut-point decision into a <code>CompactionPreparation</code> holding everything compaction needs as input:</p>
+<p>v1.x adds one step to the preparation: <strong>projection</strong>. Session entries are no longer used as messages directly — <code>buildSessionProjection</code> (covered in Chapter 5) projects each entry on the path into "model-visible messages," applying the latest context edit (hiding or replacing the content of an earlier message). The cut-point computation runs entirely on the projection, because "what gets summarized" depends on "what the model sees," not on "what the tree recorded."</p>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/compaction/compaction.ts">export function prepareCompaction(pathEntries, settings): Result&lt;CompactionPreparation | undefined, CompactionError&gt; {
-	// 如果路径为空，或最后一个条目已经是 compaction，无需压缩
-	if (pathEntries.length === 0 || pathEntries[pathEntries.length - 1].type === "compaction") {
-		return ok(undefined);
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/compaction/compaction.ts">export function prepareCompaction(
+	pathEntries: SessionEntry[],
+	settings: CompactionSettings,
+): CompactionPreparation | undefined {
+	if (pathEntries.length &gt; 0 &amp;&amp; pathEntries[pathEntries.length - 1].type === "compaction") {
+		return undefined; // 最后一个条目已是压缩，无需再压
 	}
 
-	// 找到上一个 compaction（用于迭代更新摘要）
-	let prevCompactionIndex = -1;
-	for (let i = pathEntries.length - 1; i &gt;= 0; i--) {
-		if (pathEntries[i].type === "compaction") { prevCompactionIndex = i; break; }
-	}
-	let previousSummary: string | undefined;
-	let boundaryStart = 0;
-	if (prevCompactionIndex &gt;= 0) {
-		previousSummary = (pathEntries[prevCompactionIndex] as CompactionEntry).summary;
-		// 边界从上次压缩的 firstKeptEntry 开始
-		// ...
-	}
+	const projection = buildSessionProjection(pathEntries);
+	const projectedEntries = projection.entries;
+	// 找到最近一次「有消息贡献」的压缩条目，取它的摘要做增量更新
+	const prevCompactionIndex = projectedEntries.findIndex(
+		(entry) =&gt; entry.sourceEntry.type === "compaction" &amp;&amp; entry.messages.length &gt; 0,
+	);
+	// ...previousSummary / boundaryStart...
 
-	const tokensBefore = estimateContextTokens(buildSessionContext(pathEntries).messages).tokens;
-	const cutPoint = findCutPoint(pathEntries, boundaryStart, pathEntries.length, settings.keepRecentTokens);
-	const firstKeptEntryId = pathEntries[cutPoint.firstKeptEntryIndex].id;
+	const tokensBefore = estimateProjectedContextTokens(projection, pathEntries).tokens;
+	const cutPoint = findProjectedCutPoint(projectedEntries, boundaryStart, boundaryEnd, settings.keepRecentTokens);
 
-	// 三段消息：
 	const historyEnd = cutPoint.isSplitTurn ? cutPoint.turnStartIndex : cutPoint.firstKeptEntryIndex;
-	const messagesToSummarize = []; // 边界 → historyEnd：进主摘要
-	const turnPrefixMessages = [];  // turnStart → 切点：split-turn 的前半，单独摘要
-	const retainedTail = [];        // 切点 → 末尾：保留原文
-
-	const fileOps = extractFileOperations(messagesToSummarize, pathEntries, prevCompactionIndex);
-
-	return ok({ firstKeptEntryId, messagesToSummarize, turnPrefixMessages, retainedTail, isSplitTurn, tokensBefore, previousSummary, fileOps, settings });
+	const messagesToSummarize = projectedEntries
+		.slice(boundaryStart, historyEnd)
+		.flatMap(getMessagesFromProjectedEntryForCompaction);
+	const turnPrefixMessages = cutPoint.isSplitTurn
+		? projectedEntries
+				.slice(cutPoint.turnStartIndex, cutPoint.firstKeptEntryIndex)
+				.flatMap(getMessagesFromProjectedEntryForCompaction)
+		: [];
+	// ...fileOps...
 }</pre>
 
-<p>It slices the path into three segments:</p>
+<p>It splits the path into three segments (<code>CompactionPreparation</code>):</p>
 
 <figure class="fig">
   <div class="fig-box"><canvas data-fig="segments" data-w="1020" data-h="440"></canvas></div>
-  <figcaption>Figure 1: When preparing compaction, the path is sliced into three segments: the main summary, the split-turn prefix summary, and the retained tail.</figcaption>
+  <figcaption>Figure 1: The three-way split before compaction — the middle segment goes into the main summary, the front half of a split turn gets its own summary, and the tail is kept verbatim.</figcaption>
 </figure>
 
 <ul>
-<li><strong><code>messagesToSummarize</code></strong>: the messages from the boundary to the cut point (or the split turn's starting point), which will be compacted into the main summary.</li>
-<li><strong><code>turnPrefixMessages</code></strong>: only present on a split turn: the first half of the cut turn, which needs its own summary.</li>
-<li><strong><code>retainedTail</code></strong>: the recent messages after the cut point, kept verbatim and stored directly on the compaction entry.</li>
+<li><strong><code>messagesToSummarize</code></strong>: messages from the boundary (the previous compaction point, or the session start) to the cut point (or the turn start for a split turn) — these go into the main summary.</li>
+<li><strong><code>turnPrefixMessages</code></strong>: only present for a split turn — the front half of the turn that was cut in half, summarized separately.</li>
+<li><strong>Retained tail</strong>: recent messages after the cut point, kept verbatim (not carried in this structure; located on the tree via <code>firstKeptEntryId</code>).</li>
 </ul>
 
-<p>Note <code>previousSummary</code>: if compaction has already happened, this run doesn't start from scratch; it <strong>incrementally updates on top of the previous summary</strong>. That's an important optimization, as we'll see below.</p>
-
-<p><code>fileOps</code>, meanwhile, extracts the files that were read or modified within this stretch of history (<code>extractFileOperations</code>) and stores them in the compaction entry's <code>details</code>. The post-compaction context thus still "remembers" which files were touched: <code>CompactionDetails { readFiles, modifiedFiles }</code>.</p>
+<p>Two details. First, <code>previousSummary</code>: if there was a previous compaction, this one is not a fresh start but an <strong>incremental update on the previous summary</strong> — the second compaction reads only "previous summary + new messages," so cost does not grow linearly with session length. Second, <code>fileOps</code>: files read or edited are extracted from the messages being summarized (<code>extractFileOperations</code>) and inherited from the previous compaction's details — the file footprint is <strong>cumulative</strong>. v1.x recognizes one more source: tool calls made from codemode scripts are recorded on the script result's <code>nestedCalls</code>, and those are extracted too. After compaction, the model still "remembers" which files it touched.</p>
 
 <hr class="sep">
 
-<h2 id="summarizing">How the summary is written: a structured prompt</h2>
+<h2 id="summarizing">Writing the Summary: A Structured Prompt</h2>
 
-<p>The quality of the summary decides whether the agent can keep working after compaction. Pi Agent constrains the summary format with a highly structured prompt. The system prompt (<code>SUMMARIZATION_SYSTEM_PROMPT</code>) first pins the model into a "summary-only" role:</p>
+<p>The quality of the summary decides whether the agent can keep working after compaction. Pi uses a highly structured prompt to constrain the format. The system prompt (<code>SUMMARIZATION_SYSTEM_PROMPT</code>, <code>compaction/utils.ts</code>) nails the model into the role of "output only a summary":</p>
 
 <blockquote>
 <p>You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.</p>
 <p>Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.</p>
 </blockquote>
 
-<p>Then the user prompt (<code>SUMMARIZATION_PROMPT</code>) dictates the exact output format:</p>
+<p>Then the user prompt (<code>SUMMARIZATION_PROMPT</code>) prescribes the exact output format:</p>
 
 <pre class="code" data-lang="text">## Goal
-[What is the user trying to accomplish?]
+[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]
 
 ## Constraints &amp; Preferences
 - [Any constraints, preferences, or requirements mentioned by user]
+- [Or "(none)" if none were mentioned]
 
 ## Progress
 ### Done
 - [x] [Completed tasks/changes]
+
 ### In Progress
 - [ ] [Current work]
+
 ### Blocked
 - [Issues preventing progress, if any]
 
@@ -276,149 +256,169 @@
 
 ## Critical Context
 - [Any data, examples, or references needed to continue]
+- [Or "(none)" if not applicable]
 
 Keep each section concise. Preserve exact file paths, function names, and error messages.</pre>
 
-<p>The format is carefully designed. It doesn't "compress the conversation into a paragraph"; it <strong>reconstructs the conversation as a handoff document</strong>: goal, constraints, progress (done / in progress / blocked), key decisions, next steps, critical context. The closing line, "Preserve exact file paths, function names, and error messages", matters most: a summary may lose wording, but it must not lose exact identifiers, because the work ahead depends on them.</p>
+<p>This format is not "shrink the conversation into a paragraph." It <strong>reconstructs the conversation as a handoff document</strong> — goal, constraints, progress, key decisions, next steps, critical context. The last line, "Preserve exact file paths, function names, and error messages," is especially important: the summary may lose wording, but it must not lose exact identifiers, because the work that follows depends on them.</p>
 
-<h3 id="iterative-update">Iterative updates: <code>UPDATE_SUMMARIZATION_PROMPT</code></h3>
+<h3 id="serialize">Serialize the History into Text First</h3>
 
-<p>If a <code>previousSummary</code> already exists (compaction has happened before), <code>UPDATE_SUMMARIZATION_PROMPT</code> is used instead. It places the old summary inside a <code>&lt;previous-summary&gt;</code> tag and asks the model to <strong>update incrementally</strong> rather than rewrite:</p>
+<p>A notable v1.x practice: the history being summarized is <strong>not sent as a message list; it is serialized into plain text</strong>, wrapped in <code>&lt;conversation&gt;</code> tags (<code>serializeConversation</code>, <code>compaction/utils.ts</code>). Why? The source comment says it: to prevent the model from treating it as a conversation to continue. Three serialization rules:</p>
+
+<ul>
+<li>Tool results are truncated to <code>TOOL_RESULT_MAX_CHARS = 2000</code> characters — a summary does not need the full big output.</li>
+<li><strong>Thinking is omitted entirely.</strong> The comment's reasoning is practical: providers return summaries of the real reasoning, and replayed thinking is often not part of the model's live context — carrying it could make the summarization request larger than the context it summarizes.</li>
+<li>Tool calls are compressed into one line: <code>name(arg=value, ...)</code>.</li>
+</ul>
+
+<p>What remains is only "what happened": what the user said, what the assistant answered, which tools were called, and what the results looked like.</p>
+
+<h3 id="iterative-update">Iterative Update: <code>UPDATE_SUMMARIZATION_PROMPT</code></h3>
+
+<p>If a <code>previousSummary</code> exists, the update prompt takes over. It places the old summary inside <code>&lt;previous-summary&gt;</code> tags and demands an incremental update rather than a rewrite:</p>
 
 <blockquote>
 <p>Update the existing structured summary with new information. RULES:</p>
 <p>- PRESERVE all existing information from the previous summary</p>
 <p>- ADD new progress, decisions, and context from the new messages</p>
 <p>- UPDATE the Progress section: move items from "In Progress" to "Done" when completed</p>
+<p>- UPDATE "Next Steps" based on what was accomplished</p>
 <p>- PRESERVE exact file paths, function names, and error messages</p>
+<p>- If something is no longer relevant, you may remove it</p>
 </blockquote>
 
-<p>This avoids the waste of "re-summarizing the entire history on every compaction". On the second compaction, the model only needs to read "the previous summary plus the messages added since", not "the full original history". Compaction cost therefore doesn't grow linearly with session length.</p>
+<h3 id="generation">Generation and Acceptance</h3>
 
-<h3 id="generation">Generation: <code>generateSummaryWithUsage</code></h3>
+<p>The actual LLM call funnels through <code>completeSummarization</code> — the single choke point shared by every compaction and branch-summary call. It does two things:</p>
 
-<p>The actual generation call (<code>generateSummaryWithUsage</code>) has a few details:</p>
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/compaction/compaction.ts">	// 一次性摘要不写缓存；无调用方 session id 时用新的路由 id
+	const requestOptions: SimpleStreamOptions = {
+		...options,
+		cacheRetention: "none",
+		sessionId: options.sessionId ?? uuidv7(),
+	};
+	const produce = async (): Promise&lt;AssistantMessage&gt; =&gt;
+		streamFn
+			? (await streamFn(model, context, requestOptions)).result()
+			: completeSimple(model, context, requestOptions);
+	return retryAssistantCall(produce, retry, requestOptions.signal, callbacks);</pre>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/compaction/compaction.ts">const maxTokens = Math.min(
-	Math.floor(0.8 * reserveTokens),
-	model.maxTokens &gt; 0 ? model.maxTokens : Number.POSITIVE_INFINITY,
-);
-// ...
-const response = await completeSimpleWithRetries(models, model, {
-	systemPrompt: SUMMARIZATION_SYSTEM_PROMPT,
-	messages: summarizationMessages,
-}, completionOptions, retry, callbacks);</pre>
+<p>The isolation rationale is the same as before: the summarization request's content shares no prompt prefix with the normal conversation, so writing a prompt cache for it is waste. The <code>retryAssistantCall</code> wrapper (the assistant-level retry from Chapter 2) gives summary generation resilience against transient stream drops — deterministic errors and aborts return immediately, wasting no retries.</p>
 
-<ul>
-<li><strong>Output cap</strong>: <code>maxTokens</code> is the smaller of <code>0.8 * reserveTokens</code> and the model's own limit; summary output stays within the reserved space and can't blow up the window on its own.</li>
-<li><strong>Isolated request</strong>: <code>completeSimpleWithRetries</code> gives the summary call a brand-new <code>sessionId</code> and <code>cacheRetention: "none"</code>:</li>
-</ul>
+<p>After generation there is an <strong>acceptance check</strong> the old version did not emphasize. <code>getSummarizationFailure</code> inspects the response's stop reason:</p>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/compaction/compaction.ts">export async function completeSimpleWithRetries(models, model, context, options, retry?, callbacks?) {
-	// 摘要是独立请求：隔离路由，避免写入无法复用的缓存
-	const requestOptions = { ...options, cacheRetention: "none", sessionId: uuidv7() };
-	return retryAssistantCall(() =&gt; models.completeSimple(model, context, requestOptions), retry, requestOptions.signal, callbacks);
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/compaction/compaction.ts">export function getSummarizationFailure(response: AssistantMessage, label: string): string | undefined {
+	if (response.stopReason === "error") {
+		return `${label} failed: ${response.errorMessage || "Unknown error"}`;
+	}
+	if (response.stopReason === "length") {
+		return `${label} failed: generation hit the token cap and the summary is incomplete`;
+	}
+	return undefined;
 }</pre>
 
-<p>Why isolate it? Because the summary request's content (serialized history + the summarization prompt) differs completely from a normal conversation's prompt prefix, so writing a prompt cache for it is wasteful: that cache would never be reused. A fresh sessionId with no cache avoids polluting the main conversation's cache statistics. It's also wrapped in <code>retryAssistantCall</code> (the assistant-level retry from Chapter 2), making summary generation resilient to transient failures.</p>
+<p>The comment says it all: <strong>a length-truncated summary is partial text and must never become a session checkpoint</strong>. Generation fails rather than write half a summary into the tree. Also, if the summary response contains tool calls, it throws — the summarization model is not allowed to call tools. And the output cap is the model's own output limit (the comment on <code>generateSummaryWithUsage</code> marks the <code>_reserveTokens</code> parameter as deprecated-but-kept) — summaries are no longer choked by <code>reserveTokens</code>.</p>
 
 <hr class="sep">
 
-<h2 id="compact">Putting it together: <code>compact</code> and split turns</h2>
+<h2 id="compact">Landing: <code>compact</code> and Split-Turn</h2>
 
-<p><code>compact</code> wires preparation and generation together and produces the final <code>CompactionResult</code>:</p>
-
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/compaction/compaction.ts">export async function compact(preparation, models, model, customInstructions?, signal?, thinkingLevel?, retry?, callbacks?): Promise&lt;Result&lt;CompactionResult, CompactionError&gt;&gt; {
-	const { firstKeptEntryId, messagesToSummarize, turnPrefixMessages, retainedTail, isSplitTurn, tokensBefore, previousSummary, fileOps, settings } = preparation;
-
-	let summary: string;
-	let summaryUsage: Usage;
-
-	if (isSplitTurn &amp;&amp; turnPrefixMessages.length &gt; 0) {
-		// split-turn：先摘要历史，再单独摘要这一轮的前半
-		let historyText = "No prior history.";
-		if (messagesToSummarize.length &gt; 0) {
-			const historyResult = await generateSummaryWithUsage(messagesToSummarize, ...);
-			if (!historyResult.ok) return err(historyResult.error);
-			historyText = historyResult.value.text;
-		}
-		const turnPrefixResult = await generateTurnPrefixSummary(turnPrefixMessages, ...);
-		if (!turnPrefixResult.ok) return err(turnPrefixResult.error);
-		summary = `${historyText}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult.value.text}`;
-		summaryUsage = combineUsage(...);
-	} else {
-		// 普通情况：一次摘要
-		const summaryResult = await generateSummaryWithUsage(messagesToSummarize, ...);
-		if (!summaryResult.ok) return err(summaryResult.error);
-		summary = summaryResult.value.text;
-		summaryUsage = summaryResult.value.usage;
-	}
-	// 返回 { summary, firstKeptEntryId, tokensBefore, usage, retainedTail, details: fileOps }
-}</pre>
-
-<p>The split-turn handling is the highlight: when the cut splits a turn in two, <code>compact</code> runs <strong>two</strong> summaries: one regular history summary (<code>SUMMARIZATION_PROMPT</code>), and one dedicated "turn prefix summary" (<code>TURN_PREFIX_SUMMARIZATION_PROMPT</code>) that uses a different format:</p>
+<p><code>compact</code> strings preparation and generation together and produces the <code>CompactionResult</code>. For a split turn it makes <strong>two</strong> summaries — a regular history summary (<code>SUMMARIZATION_PROMPT</code>), then a dedicated summary of the split turn's front half (<code>TURN_PREFIX_SUMMARIZATION_PROMPT</code>):</p>
 
 <blockquote>
-<p>This is the PREFIX of a turn that was too large to keep. The SUFFIX (recent work) is retained.</p>
-<p>## Original Request / ## Early Progress / ## Context for Suffix</p>
+<p>The messages above are earlier context from an ongoing conversation. Later messages are stored separately and do not need to be reconstructed.</p>
+<p>## Original Request / ## Progress So Far / ## Context Needed to Continue</p>
+<p>Only summarize information explicitly present above. Do not infer or recreate later messages.</p>
 </blockquote>
 
-<p>The two pieces are then joined. That way the retained tail (the second half of a turn) gets an account of "what happened in the first half", and the model never sees a headless tool result.</p>
+<p>The two are stitched into one summary with a separator line and a <code>**Turn Context (split turn):**</code> heading. The retained tail (the back half of a turn) now has an explanation of "what happened in the front half," so the model never sees a tool sequence with no head.</p>
 
-<p><code>CompactionResult</code> carries <code>summary</code>, <code>firstKeptEntryId</code> (where the retained history begins), <code>tokensBefore</code>, <code>usage</code>, <code>retainedTail</code> (the retained tail messages), and <code>details</code> (the file operations).</p>
+<p>The last step: <code>computeFileLists(fileOps)</code> computes the "read-only" and "modified" file lists, appended to the <strong>end of the summary text</strong> as <code>&lt;read-files&gt;</code> / <code>&lt;modified-files&gt;</code> XML blocks, and also stored in <code>details</code>. The summary the model reads carries its own file footprint.</p>
+
+<p>The <code>CompactionResult</code> carries <code>summary</code>, <code>firstKeptEntryId</code> (where the retained history begins), <code>tokensBefore</code>, <code>usage</code>, and <code>details</code> (the file lists).</p>
 
 <hr class="sep">
 
-<h2 id="tree">Meshing with the tree: how compaction takes effect</h2>
+<h2 id="tree">Interlocking with the Tree: How Compaction Takes Effect</h2>
 
-<p>The result produced by <code>compact</code> is ultimately written by <code>AgentHarness</code> (or the product layer) as a <code>CompactionEntry</code> appended to the session tree. Recall <code>defaultContextEntryTransform</code> from Chapter 5: on every subsequent context build, if this <code>compaction</code> entry is on the path, the context becomes "<code>[compaction]</code> + retained tail".</p>
+<p><code>compact</code>'s result is handed by <code>AgentSession</code> to <code>SessionManager.appendCompaction()</code> (<code>src/core/session-manager.ts</code>) for persistence. There is a new v1.x move here — <strong>snapshotting the system prompt</strong>:</p>
 
-<p>The whole compaction pipeline thus closes the loop:</p>
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/session-manager.ts">		const timestamp = new Date().toISOString();
+		const systemMessage = getCurrentSystemMessage(this.buildSessionProjection().messages);
+		// ...
+		const entry: CompactionEntry&lt;T&gt; = {
+			type: "compaction",
+			id,
+			parentId: this.leafId,
+			timestamp,
+			summary,
+			firstKeptEntryId: firstKeptEntryId ?? id,
+			tokensBefore,
+			details,
+			usage,
+			fromHook,
+			...(systemMessage ? { systemMessage: { ...systemMessage, timestamp: ... } } : {}),
+		};</pre>
+
+<p>The full system prompt at the moment of compaction (along with tool state) is frozen into the compaction entry. When the context is rebuilt later, this snapshot is <strong>replayed</strong> — even if the system prompt changed after compaction (a model switch, a settings change), the system state before the compaction point is restored as it was then. The checkpoint captures "everything as it was," not just messages.</p>
+
+<p>Afterwards, every time the context is built, <code>buildContextEntries</code> turns the path into "<strong>the newest compaction entry + the retained entries from <code>firstKeptEntryId</code> onward</strong>": earlier entries are skipped, and older compaction entries — even if physically inside the retained range — no longer contribute messages (only the compaction entry at index zero projects a checkpoint). The whole loop looks like this:</p>
 
 <figure class="fig">
   <div class="fig-box"><canvas data-fig="pipeline" data-w="780" data-h="950"></canvas></div>
-  <figcaption>Figure 2: The compaction loop. From estimation and cut-point selection to appending the CompactionEntry to the tree; afterward, context builds replace everything before the compaction point with "summary + tail".</figcaption>
+  <figcaption>Figure 2: The compaction loop. From usage-anchored estimation and cut-point selection, to inserting a CompactionEntry that carries a system-prompt snapshot — afterwards the context is built as "summary + tail" in place of everything before the compaction point.</figcaption>
 </figure>
 
-<p>And the original history (the entries behind <code>messagesToSummarize</code>) is <strong>never deleted</strong>. It stays on the tree. When the user <code>moveTo</code>s back before the compaction point, <code>defaultContextEntryTransform</code> no longer sees that <code>compaction</code> entry (it lies off the path), and the original history re-expands. Compaction is reversible.</p>
+<p>And the original history — the entries behind <code>messagesToSummarize</code> — <strong>was never deleted</strong>. It is still on the tree. Navigate back before the compaction point and <code>buildContextEntries</code> no longer sees that compaction entry (it is off the path); the original history unfolds again. Compaction is reversible.</p>
 
-<p>This is the fundamental difference between Pi Agent and "deletive compaction". Deletive compaction (splicing old messages out of an array) is simple but irreversible, and it forfeits the ability to "look back at history". Pi Agent uses the tree to separate "storage" from "view"; the cost is one more layer of abstraction, and the payoff is that compaction, branching, and backtracking all become natural and reversible.</p>
+<p>This is the fundamental difference between Pi and "destructive compaction." Destructive compaction (splicing old messages out of an array) is simple but irreversible, and it loses the ability to look back. Pi separates "storage" from "view" with a tree structure: the cost is one more layer of abstraction; the payoff is that compaction, branching, and backtracking are all natural and reversible. v1.x's context edits push this further: even the "view" itself can be append-only modified — one ledger on the tree, and you may arrange the view however you like.</p>
 
-<hr class="sep">
+<h3 id="hooks">Where Extensions Intercede</h3>
 
-<h2 id="branch">Branch summaries: the handoff when switching branches</h2>
-
-<p>Besides compaction, there's another kind of summary: branch summarization (<code>packages/agent/src/harness/compaction/branch-summarization.ts</code>).</p>
-
-<p>Recall Chapter 5: the user can <code>moveTo</code> another branch on the session tree. When you switch from branch A to branch B, what happened on branch A may be useful context for the work ahead on branch B ("I just tried plan X on another branch; it didn't work"). <code>generateBranchSummary</code> generates a summary (<code>BranchSummaryEntry</code>) for a branch as you leave it, so that the essence of that exploration isn't lost when you switch away and back.</p>
-
-<p><code>collectEntriesForBranchSummary</code> gathers the branch entries to summarize, and <code>generateBranchSummary</code> produces the summary with a similar structured prompt. It shares compaction's philosophy of "reconstructing the conversation as a structured handoff document"; only the trigger differs: compaction fires on "context is too full", branch summarization on "I'm leaving this branch".</p>
-
-<p><code>AgentHarness.navigateTree</code> (Chapter 6) triggers it during branch navigation: the phase switches to <code>branch_summary</code>, and the <code>session_before_tree</code>/<code>session_tree</code> hooks fire.</p>
+<p>There are extension hooks on both sides of compaction: <code>session_before_compact</code> fires after preparation, letting an extension <strong>cancel</strong> the compaction or simply <strong>supply its own</strong> <code>CompactionResult</code> (marked <code>fromHook: true</code>); <code>session_compact</code> fires on completion, and <code>session_compact_failed</code> on failure. At the session level there are also <code>compaction_start</code> / <code>compaction_end</code> events for the UI. In other words, "how to write the summary" is built in by default in Pi, but <strong>always replaceable</strong> — Chapter 14 shows how the extension system consumes these hooks.</p>
 
 <hr class="sep">
 
-<h2 id="practice">Practical Takeaways</h2>
+<h2 id="branch">Branch Summaries: A Handoff When Switching Branches</h2>
 
-<p>Pi Agent's compaction offers four transferable patterns for "managing an agent's finite context".</p>
+<p>Beyond compaction there is another kind of summary: branch summarization (<code>compaction/branch-summarization.ts</code>). Recall Chapter 5: the session is a tree, and the user can navigate it. When you move from branch A to branch B, what happened on A may be useful context for B ("I just tried approach X on another branch; it didn't work"). <code>generateBranchSummary</code> produces a summary of the part being left as you depart a branch.</p>
 
-<p><strong>Anchor on authoritative usage; estimate only the increment.</strong> Use the real token count reported by the provider in the latest response as the anchor, and apply heuristic estimation only to the messages added after it. The problem it solves: heuristic estimation over the whole transcript accumulates error, while exact counting is too expensive. The anchor method confines the error to "the most recent turn", balancing cost against accuracy.</p>
+<p>The collection range is decided by <code>collectEntriesForBranchSummary</code>: walk backwards from the old leaf to the <strong>common ancestor</strong> of the old and new positions — summarizing only "the part this navigation leaves behind," not the whole old branch. It does not stop at compaction boundaries: the summaries of old compaction entries come along as context too.</p>
 
-<p><strong>Align cut points to protocol-legal boundaries.</strong> A cut point must not fall between a tool call and its result, or the retained second half would start with an orphaned result. The problem it solves: a naive "cut by token count" can produce protocol-illegal fragments. Constraining cut points to legal boundaries (user/assistant) guarantees both halves are valid on their own.</p>
+<p><code>prepareBranchEntries</code> applies a budget: walk from newest to oldest, filling up to <code>contextWindow - reserveTokens</code> (default 16384); when the branch is too long, keep the near and drop the far. One exception — compaction and branch-summary entries are squeezed in even past the budget (when usage is under 90% of it): they are nested summaries, and losing them really does break the chain. File footprints likewise accumulate across branches: files recorded in older <code>BranchSummaryEntry</code> details are inherited.</p>
 
-<p><strong>Write the summary as a structured handoff document, not an abbreviation.</strong> Constrain the summary with a fixed format (goal / constraints / progress / decisions / next steps / critical context) and force exact identifiers to be preserved. The problem it solves: free-form summaries lose the precise details needed to continue working (file paths, function names, error messages). The structured format turns the summary into a usable handoff document rather than a vague recap.</p>
+<p>The prompt (<code>BRANCH_SUMMARY_PROMPT</code>) is isomorphic to the compaction summary — the same Goal / Progress / Next Steps structure, only the goal becomes "what was this branch trying to do." After generation, a preamble (<code>BRANCH_SUMMARY_PREAMBLE</code>) is prepended:</p>
 
-<p><strong>Compaction is a view transformation, not data deletion.</strong> Separate "storing the full history" from "what gets sent to the model": compaction inserts a summary node, the original history is retained, and context builds substitute on demand. The problem it solves: deletive compaction is irreversible and loses the ability to look back and backtrack. When compaction is reversible, the user can freely toggle between "saving tokens" and "reviewing history". The cost is needing a tree-shaped storage model; once again, Chapter 5's tree structure pays off here.</p>
+<blockquote>
+<p>The user explored a different conversation branch before returning here. Summary of that exploration:</p>
+</blockquote>
+
+<p>Then a landing decision that differs from compaction: <strong>the summary is attached at the navigation target (the new leaf), not on the old branch</strong> (<code>branchWithSummary</code>). When you return to branch B, B's path carries one extra checkpoint entry: "what was just tried on A." The whole flow is wrapped in <code>session_before_tree</code> / <code>session_tree</code> hooks — extensions can cancel the navigation, replace the summary, or change labels.</p>
+
+<hr class="sep">
+
+<h2 id="practice">Practice</h2>
+
+<p>Pi's compaction offers four transferable patterns for "managing an agent's finite context."</p>
+
+<p><strong>Anchor on authoritative usage; estimate only the increment.</strong> Use the most recent provider-reported token count as the anchor, heuristically estimate only what follows it, and fall back to pure estimation when the anchor is invalidated by a later edit or compaction. The problem it solves: heuristic estimation over the whole transcript accumulates error, while exact counting is too expensive. The anchor confines the error to "the most recent turn."</p>
+
+<p><strong>Align cut points to protocol-legal boundaries.</strong> A cut point must not fall between a tool call and its result. Constraining cuts to legal boundaries (user/assistant, etc.) guarantees both halves are legal conversation fragments; when a cut lands mid-turn, a separate "turn prefix summary" supplies the missing beginning.</p>
+
+<p><strong>Write the summary as a structured handoff document — and inspect it.</strong> A fixed format (goal/constraints/progress/decisions/next steps/critical context), mandatory preservation of exact identifiers, plus a file-footprint list; a length-truncated summary fails rather than lands on disk. A summary is not an "abbreviation" — it is the input to the next turn, so it deserves acceptance testing by input-quality standards.</p>
+
+<p><strong>Compaction is a view transformation, not data deletion.</strong> Separate storage from view: compaction inserts a summary node (with a system-prompt snapshot), the original history is retained, and context building substitutes as needed. Reversibility lets users switch freely between "saving tokens" and "reading history." The cost is a tree-shaped storage model — once again, Chapter 5's tree pays off here.</p>
 
 <hr class="sep">
 
 <h2 id="summary">Summary</h2>
 
-<p>Pi Agent's compaction is a mechanism designed around the "tree-shaped transcript": <code>shouldCompact</code> judges the timing with "authoritative anchor + incremental estimation", <code>findCutPoint</code> retains roughly <code>keepRecentTokens</code> of recent context at protocol-legal boundaries (and detects split turns), <code>prepareCompaction</code> slices the path into three segments, <code>generateSummary</code> reconstructs the history into a handoff document using a structured prompt (supporting iterative updates and the split-turn's two-part summary), and finally the <code>CompactionEntry</code> produced by <code>compact</code> is appended to the tree: the original history is never deleted; compaction is only a reversible replacement of the context view. Branch summarization, meanwhile, preserves the essence of exploration when switching branches.</p>
+<p>Pi's compaction lives in the product layer rather than the core, and that placement is itself a statement of intent: <code>shouldCompact</code> times the trigger with "authoritative anchor + increment estimation"; <code>findCutPoint</code> keeps roughly <code>keepRecentTokens</code> of recent context on protocol-legal boundaries and detects split turns; <code>prepareCompaction</code> splits the path into three segments on the session projection; the generation side serializes history into text, restructures it into a handoff document with a structured prompt, and inspects the result by stop reason; finally <code>appendCompaction</code> appends a <code>CompactionEntry</code> carrying a system-prompt snapshot into the tree. Branch summaries condense the exploration being left into a checkpoint attached at the navigation target.</p>
 
-<p>It is an order of magnitude simpler than the monolithic approach's "four-layer compaction", yet it sacrifices none of the core capabilities, because the tree absorbs the complexity. Once you understand Chapter 5's tree, the compaction here almost writes itself. That is the value of a good low-level abstraction: it makes the features above it simple.</p>
+<p><strong>Compaction never deletes history; it only renumbers the view — the tree still remembers everything.</strong> Compared with the "multi-layer compression + circuit breaker" of the monolith route, there is an order of magnitude less machinery here, plus one thing there: reversibility. Once you understand "one ledger on the tree, the view arranged however you like," compaction and branch summaries are just two kinds of lunch box on the same tree.</p>
 
-<p>Next chapter, we leave <code>pi-agent-core</code> and enter the product layer <code>pi-coding-agent</code>: to see how the <code>pi</code> command starts from a single <code>cli.ts</code> and assembles a complete Agent along the way.</p>
+<p>The story of persistent orchestration ends here. In the next chapter we enter Part IV — the coding-agent product — and watch how the <code>pi</code> command boots from a single line of <code>cli.ts</code> and assembles this whole system.</p>
 
 <div id="pb-nav-holder"></div>
 </article>
@@ -428,10 +428,10 @@ const response = await completeSimpleWithRetries(models, model, {
 <script src="../common.js?v=__CACHE_BUST__"></script>
 <script>
 PB.fig("segments", function (d) {
-  d.box({ id: "A", x: 30, y: 190, w: 180, h: 70, title: "Prev compaction / start", tone: "accent", titleSize: 13 });
-  d.box({ id: "B", x: 260, y: 190, w: 230, h: 70, title: "messagesToSummarize", lines: ["→ main summary"], tone: "teal", titleSize: 13 });
+  d.box({ id: "A", x: 30, y: 190, w: 180, h: 70, title: "Previous compaction / start", tone: "accent", titleSize: 13 });
+  d.box({ id: "B", x: 260, y: 190, w: 230, h: 70, title: "messagesToSummarize", lines: ["→ into the main summary"], tone: "teal", titleSize: 13 });
   d.box({ id: "C", x: 540, y: 190, w: 160, h: 70, title: "split-turn?", tone: "gold", titleSize: 13 });
-  d.box({ id: "D", x: 760, y: 60, w: 230, h: 70, title: "turnPrefixMessages", lines: ["→ own summary"], tone: "violet", titleSize: 13 });
+  d.box({ id: "D", x: 760, y: 60, w: 230, h: 70, title: "turnPrefixMessages", lines: ["→ summarized separately"], tone: "violet", titleSize: 13 });
   d.box({ id: "E", x: 760, y: 300, w: 230, h: 70, title: "retainedTail", lines: ["→ kept verbatim"], tone: "slate", titleSize: 13 });
 
   d.arrow("A", "B", { from: "right", to: "left" });
@@ -442,15 +442,15 @@ PB.fig("segments", function (d) {
 });
 
 PB.fig("pipeline", function (d) {
-  d.box({ id: "A", x: 140, y: 30, w: 420, h: 84, title: "estimateContextTokens", lines: ["Estimate current tokens"], tone: "accent", titleSize: 13 });
-  d.box({ id: "B", x: 140, y: 144, w: 420, h: 84, title: "shouldCompact?", lines: ["Over window − reserve"], tone: "gold", titleSize: 13 });
-  d.box({ id: "Z", x: 600, y: 144, w: 150, h: 84, title: "No compaction", tone: "slate", titleSize: 13 });
-  d.box({ id: "C", x: 140, y: 258, w: 420, h: 84, title: "findCutPoint", lines: ["Pick cut (keep keepRecentTokens)"], tone: "teal", titleSize: 13 });
-  d.box({ id: "D", x: 140, y: 372, w: 420, h: 84, title: "prepareCompaction", lines: ["Slice into 3 segments"], tone: "teal", titleSize: 13 });
-  d.box({ id: "E", x: 140, y: 486, w: 420, h: 84, title: "generateSummary", lines: ["Structured summary (iterative)"], tone: "violet", titleSize: 13 });
-  d.box({ id: "F", x: 140, y: 600, w: 420, h: 84, title: "compact", lines: ["Handle split-turn, emit result"], tone: "violet", titleSize: 13 });
-  d.box({ id: "G", x: 140, y: 714, w: 420, h: 84, title: "Append CompactionEntry to tree", tone: "gold", titleSize: 13 });
-  d.box({ id: "H", x: 140, y: 828, w: 420, h: 84, title: "Later: buildSessionContext", lines: ["Summary+tail replaces pre-cut"], tone: "accent", titleSize: 13 });
+  d.box({ id: "A", x: 140, y: 30, w: 420, h: 84, title: "estimateContextTokens", lines: ["usage anchor + increment estimate"], tone: "accent", titleSize: 13 });
+  d.box({ id: "B", x: 140, y: 144, w: 420, h: 84, title: "shouldCompact?", lines: ["over window minus reserve"], tone: "gold", titleSize: 13 });
+  d.box({ id: "Z", x: 600, y: 144, w: 150, h: 84, title: "no compaction", tone: "slate", titleSize: 13 });
+  d.box({ id: "C", x: 140, y: 258, w: 420, h: 84, title: "findCutPoint", lines: ["keeps keepRecentTokens"], tone: "teal", titleSize: 13 });
+  d.box({ id: "D", x: 140, y: 372, w: 420, h: 84, title: "prepareCompaction", lines: ["three segments on the projection"], tone: "teal", titleSize: 13 });
+  d.box({ id: "E", x: 140, y: 486, w: 420, h: 84, title: "generateSummary", lines: ["serialize + structured prompt"], tone: "violet", titleSize: 13 });
+  d.box({ id: "F", x: 140, y: 600, w: 420, h: 84, title: "compact", lines: ["split-turn double summary + file lists"], tone: "violet", titleSize: 13 });
+  d.box({ id: "G", x: 140, y: 714, w: 420, h: 84, title: "appendCompaction", lines: ["with system-prompt snapshot"], tone: "gold", titleSize: 13 });
+  d.box({ id: "H", x: 140, y: 828, w: 420, h: 84, title: "later buildContextEntries", lines: ["summary + tail replace the pre-compaction span"], tone: "accent", titleSize: 13 });
 
   d.arrow("A", "B", { from: "bottom", to: "top" });
   d.arrow("B", "C", { from: "bottom", to: "top", label: "yes" });

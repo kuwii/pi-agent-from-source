@@ -15,289 +15,285 @@
 <header class="chapter-head">
   <p class="chapter-kicker">Part I · Foundations</p>
   <h1>Chapter 1: Architecture Overview — The Design Philosophy of a Minimal Agent</h1>
-  <p class="chapter-sub">Nine packages with strictly one-way dependencies, a pure two-layer loop, and an organizing philosophy that keeps complexity out of the core</p>
+  <p class="chapter-sub">Twelve packages with strictly one-way dependencies, a minimal core stripped down to six files, and an organizing philosophy that keeps complexity out of the core</p>
 </header>
 
-<h2 id="hook">What You Are Up Against</h2>
+<h2 id="hook">What You Are Facing</h2>
 
-<p>A traditional CLI is a function: it takes arguments, performs a task, and exits. <code>grep</code> will never take it upon itself to run <code>sed</code>. The contract is simple and deterministic — one command, one action.</p>
+<p>A traditional CLI is a function: it takes arguments, does a job, exits. <code>grep</code> never volunteers to run <code>sed</code> afterwards. The contract is simple and definite — one command, one action.</p>
 
-<p>An agentic CLI breaks that contract. It takes a natural-language prompt, decides on its own which tools to call, executes them in whatever order it chooses, evaluates the results, and keeps looping until the task is done or the user stops it. A "program" is no longer a fixed set of instructions but a loop around a language model — the model dynamically generates its own instruction sequence at runtime. Tool calls are the side effects; the model's reasoning is the control flow.</p>
+<p>An agent-ified CLI breaks that contract. It takes a natural-language prompt, decides on its own which tools to call, executes them in whatever order it likes, evaluates the results, and keeps looping until the task is done or the user pulls the plug. The "program" is no longer a fixed set of instructions; it is a loop around a language model — the model generates its own instruction sequence at runtime. Tool calls are side effects; the model's reasoning is the control flow.</p>
 
-<p>The industry has two typical answers to this inherent complexity.</p>
+<p>Faced with this essential complexity, the industry has two typical answers.</p>
 
-<p>One is the <strong>monolith route</strong>: build in every capability that might ever be needed. A permission system, dozens of tools, context compaction, lifecycle hooks, a homegrown renderer — all packed into one enormous monolith. Claude Code is the representative of this route — nearly two thousand files, and behind every <code>if</code> branch stands a real failure that once happened. This complexity is "submarine-like": you cannot remove any single compartment, because seawater once leaked in through that exact spot.</p>
+<p>One is the <strong>monolith route</strong>: build in every capability that might possibly be needed. Permission systems, dozens of tools, context compaction, lifecycle hooks, a homegrown renderer… all stuffed into one enormous single body. Claude Code represents this route — behind every <code>if</code> branch stands a real incident that happened. This kind of complexity is "submarine-style": you cannot remove any compartment, because seawater once seeped in through it.</p>
 
-<p>Pi Agent offers another answer. Its <code>CONTRIBUTING.md</code> opens with a declaration:</p>
+<p>Pi Agent gives a different answer. Its <code>CONTRIBUTING.md</code> opens with a declaration — unchanged, word for word, in v1.8.0:</p>
 
 <blockquote>
 <p><strong>pi's core is minimal.</strong> If your feature does not belong in the core, it should be an extension.</p>
 <p>Pi's core exists to be minimal and to be extensible so that it can be influenced and manipulated by extensions.</p>
 </blockquote>
 
-<p>This is not polite boilerplate in the docs; it is an organizing principle that runs through the entire codebase. The task of this chapter is to show you how that principle shapes every layer of the system — from the package boundaries, to the shape of the loop, to the security model, to the extension mechanism.</p>
+<p>This is not polite boilerplate in a document; it is the organizing principle that runs through the entire codebase — and the project means it. In the v1.8.0 this book analyzes, Pi even asked its own experimental Harness out of the core (Chapter 6 tells that migration story). This chapter's job is to show you how this principle shapes every layer of the system — from package boundaries, to the shape of the loop, to the security model, to the extension mechanism.</p>
 
 <hr class="sep">
 
-<h2 id="conservation">The Law of Conservation of Complexity</h2>
+<h2 id="conservation">The Conservation Law of Complexity</h2>
 
-<p>Before we go into details, let's establish a core observation that runs through the whole book.</p>
+<p>Before diving into details, let us establish one core observation that runs through the whole book.</p>
 
-<p>The complexity a production-grade agent must handle is <strong>conserved</strong>: multi-provider adapters, streaming parsers, tool execution, concurrency safety, context bloat, persistence, error recovery, terminal rendering, extensibility — these hard problems do not vanish just because you don't write them. The monolith route absorbs all of them into the core; the minimalist route tries to <strong>push them to the edge</strong> — into extensions, into containers, into an optional daemon, into the caller's responsibility.</p>
+<p>The complexity a production-grade agent must handle is <strong>conserved</strong>: multi-provider adaptation, stream parsing, tool execution, concurrency safety, context bloat, persistence, error recovery, terminal rendering, extensibility — these problems do not disappear because you refuse to write them. The monolith route absorbs all of them into the core; the minimal route tries to <strong>push them to the edges</strong> — into extensions, into containers, into standalone packages, into the caller's responsibilities.</p>
 
-<p>Pi Agent's key "push-outs":</p>
+<p>And the law is dynamic: Pi's attitude toward MCP, the external tool protocol, has moved from "we don't offer it" (when the earlier edition of this book was written) to "we do — but the client lives in its own package, the integration is an extension" (Chapter 15 in detail). What has been conserved was never "don't do it"; it is <strong>"complexity stays out of the core."</strong> Here is the v1.8.0 extrapolation table:</p>
 
 <div class="table-wrap">
 <table>
-<thead><tr><th>Complexity</th><th>What the monolith route does</th><th>Where Pi Agent pushes it out</th></tr></thead>
+<thead><tr><th>Complexity</th><th>What the monolith route does</th><th>Where Pi Agent (v1.8.0) pushes it</th></tr></thead>
 <tbody>
-<tr><td>Permissions &amp; security</td><td>Seven built-in permission modes + per-tool approval dialogs</td><td><strong>Containers/sandboxes</strong> + a one-time "project trust" decision</td></tr>
-<tr><td>Tool ecosystem</td><td>40+ built-in tools</td><td>7 built-in tools + <strong>extensions register custom tools</strong></td></tr>
-<tr><td>Lifecycle hooks</td><td>27 runtime hook events</td><td>Strongly typed <code>ExtensionAPI</code> (33 events)</td></tr>
-<tr><td>External tool protocols</td><td>Built-in MCP (8 transports)</td><td><strong>Not provided</strong>; extensions integrate it themselves</td></tr>
-<tr><td>Remote control</td><td>Built-in bridge / cloud execution</td><td>Standalone optional packages <code>pi-server</code> / <code>pi-protocol</code></td></tr>
-<tr><td>Session storage backend</td><td>Built-in</td><td>Abstract interface + pluggable backends (JSONL / SQLite)</td></tr>
+<tr><td>Permissions &amp; security</td><td>Seven built-in permission modes + per-tool approval dialogs</td><td><strong>Containers / sandboxes</strong> + a one-time "project trust" decision</td></tr>
+<tr><td>Tool ecosystem</td><td>Dozens of built-in tools</td><td><strong>8 core tools</strong> + extension-registered tools + on-demand exposure via codemode / tool_search / MCP</td></tr>
+<tr><td>Lifecycle interception</td><td>Many runtime hook events</td><td>Strongly typed <code>ExtensionAPI</code> (41 subscribable event names)</td></tr>
+<tr><td>External tool protocol</td><td>MCP built in</td><td>Standalone <code>pi-mcp</code> client package + built-in extension integration, with default exposure shielding declaration pollution</td></tr>
+<tr><td>Remote / durable execution</td><td>Built-in bridge / cloud execution</td><td>In-product RPC mode; experimental <code>pi-durable</code> + <code>pi-env</code> (the old server stack is deleted)</td></tr>
+<tr><td>Session storage</td><td>Built in</td><td>Product-level JSONL session tree; the standalone storage backend package is deleted, the persistent harness lives in <code>pi-durable</code></td></tr>
 </tbody>
 </table>
 </div>
 
-<p>Each push-out makes the core a little smaller while handing the choice of "whether to take on this complexity" to the user. Once you understand this, you can explain almost every seemingly "missing" feature of Pi Agent — they weren't skipped; they were deliberately placed outside the core.</p>
+<p>Every extrapolation makes the core a little smaller and hands the user the choice of whether to carry that complexity. Understand this, and you can explain almost every feature Pi Agent appears to be "missing" — they were not never built; they were deliberately placed outside the core.</p>
 
 <hr class="sep">
 
-<h2 id="packages">Nine Packages: The Dependency Stack Is the Architecture</h2>
+<h2 id="packages">Twelve Packages: The Dependency Stack Is the Architecture</h2>
 
-<p>Pi Agent is not a file tree; it is a monorepo. Its architecture shows up first in the <strong>package boundaries</strong>. Understanding the responsibility and dependency direction of each of the nine packages is understanding half the system.</p>
+<p>Pi Agent is not a file tree; it is a monorepo. Its architecture shows up first in <strong>how the packages are cut</strong>. The <code>packages/</code> directory in v1.8.0 holds 12 packages — nearly double the 7 of the earlier edition. But the way they grew is telling: almost all of the additions are <strong>capabilities carved out of the core or the product into standalone packages</strong>.</p>
 
 <figure class="fig">
-  <div class="fig-box"><canvas data-fig="packages" data-w="900" data-h="620"></canvas></div>
-  <figcaption>Figure 1: Dependencies among the nine packages. Dependencies are strictly one-way — model layer → runtime layer → product layer — with persistence &amp; connectivity and quality as independent side branches.</figcaption>
+  <div class="fig-box"><canvas data-fig="packages" data-w="900" data-h="700"></canvas></div>
+  <figcaption>Figure 1: The dependency graph of the 12 packages. Dependencies are strictly one-way and acyclic; five bottom-level packages (schema, telemetry, tui, codemode, evals) depend on no siblings at all.</figcaption>
 </figure>
 
-<p>This diagram has several features worth noting.</p>
+<p>A few places in this graph deserve a pause.</p>
 
-<p><strong>Dependencies are strictly one-way.</strong> <code>pi-ai</code> depends on no sibling package; <code>pi-agent-core</code> depends only on <code>pi-ai</code>; <code>pi-coding-agent</code> depends on <code>pi-agent-core</code>, <code>pi-ai</code>, and <code>pi-tui</code>. There are no circular dependencies. This means every layer can be lifted out and reused on its own — you could write an LLM application with no agent in it using <code>pi-ai</code>, or a terminal tool with no LLM in it using <code>pi-tui</code>.</p>
+<p><strong>The bedrock is "zero-dependency."</strong> <code>pi-schema</code> (JSON Schema validation without eval) and <code>pi-telemetry</code> (a vendor-neutral telemetry contract) depend on no sibling package, yet are referenced all over the upper layers — they are the shared foundation of the whole family. <code>pi-tui</code> (the terminal UI library), <code>pi-codemode</code> (the QuickJS sandbox), and <code>pi-evals</code> (behavioral evaluation) likewise have zero internal Pi dependencies: the UI is completely decoupled from the LLM, and the sandbox is completely decoupled from the agent loop. Chapter 12 shows that this UI library isn't even based on React/Ink — it is entirely homegrown.</p>
 
-<p><strong><code>pi-tui</code> has nothing to do with LLMs.</strong> The terminal UI library depends on neither <code>pi-ai</code> nor <code>pi-agent-core</code>. It is a standalone, general-purpose diff-rendering library. Fully decoupling the UI from agent logic is one of the key differences between Pi Agent and agents where "UI and logic are tangled together." As we'll see in Chapter 12, the library isn't even built on React/Ink — it's entirely homegrown.</p>
+<p><strong>The product layer is the assembly shop.</strong> <code>pi-coding-agent</code> has the most dependencies: it pulls in <code>pi-agent-core</code>, <code>pi-ai</code>, <code>pi-tui</code>, <code>pi-codemode</code>, <code>pi-mcp</code>, and <code>pi-schema</code> at once. The MCP client and the codemode sandbox exist as <strong>standalone packages</strong>, and the product picks them up as <strong>built-in extensions</strong> — the same piece of complexity is cut twice, kept out of the core once and out of the product's own core once.</p>
 
-<p><strong>Remote capability is an independent side branch.</strong> <code>pi-protocol</code> and <code>pi-client</code> form a separate remote-session channel, while <code>pi-server</code> is a daemon that supervises headless agent subprocesses. They all depend on the product layer, but the product layer does not depend on them — installing the <code>pi</code> command itself needs no remote components at all. As we'll see in Chapter 15, there are actually <strong>two</strong> distinct remote-control designs hiding here.</p>
+<p><strong>The most counterintuitive edge: durable does not depend on agent-core.</strong> <code>pi-durable</code> (the experimental persistent harness) depends on <code>pi-ai</code> and <code>chord</code> (the cross-process object runtime), not on <code>pi-agent-core</code>. Persistent orchestration did not reuse that "minimal loop" — it started from scratch. This fact leads straight into the core narrative of Chapter 6.</p>
 
-<p><strong>Storage is pluggable.</strong> <code>pi-storage-sqlite-node</code> implements the storage interface defined by <code>pi-agent-core</code>, but the core does not depend on it. The default session storage is plain JSONL files (implemented in the product layer); SQLite is an optional backend with full-text search.</p>
-
-<p>This arrangement is itself the first manifestation of "minimalism": <strong>the core is small because it has cut a large amount of responsibility out into separate packages.</strong></p>
+<p>This division is itself the first layer of "minimalism": <strong>the core is small because it sliced so many responsibilities out into standalone packages.</strong></p>
 
 <hr class="sep">
 
-<h2 id="abstracts">Six Core Abstractions</h2>
+<h2 id="stripped-core">The Minimal Core: What Is Left in pi-agent-core</h2>
 
-<p>If the monolith route is defined by six built-in subsystems, Pi Agent is defined by six <strong>interface abstractions</strong>. Everything else — the nine packages, dozens of files — exists to implement or consume these six abstractions.</p>
+<p>When the earlier edition of this book was written, <code>pi-agent-core</code> still housed a whole experimental Harness: the persistent session tree, context compaction, branch summaries, skills, prompt templates. v1.8.0 asked all of them out — after commit <code>7fd478a2e</code> ("remove the experimental harness from pi-agent-core"), the package is down to <strong>six files, 2,549 lines</strong>:</p>
 
 <figure class="fig">
-  <div class="fig-box"><canvas data-fig="abstracts" data-w="860" data-h="540"></canvas></div>
-  <figcaption>Figure 2: The six core abstractions organized around the agent loop. The loop knows only interfaces, never concrete implementations.</figcaption>
+  <div class="fig-box"><canvas data-fig="migration" data-w="860" data-h="440"></canvas></div>
+  <figcaption>Figure 2: The Harness migration. The pure core stays put; orchestration duties move partly into the product layer and partly into the experimental pi-durable.</figcaption>
 </figure>
 
-<p><strong>1. <code>StreamFn</code> — the LLM boundary</strong> (<code>packages/agent/src/types.ts</code>). This is the only seam between the core loop and the model world:</p>
+<p>The six surviving files each have a job: <code>agent-loop.ts</code> (952 lines, the two nested loops), <code>agent.ts</code> (623 lines, the stateful <code>Agent</code> class), <code>types.ts</code> (551 lines, all public types), <code>proxy.ts</code> (398 lines, new: a stream function that routes LLM calls through a server), <code>stream-fn.ts</code> (20 lines, the default stream function), and <code>index.ts</code> (5 lines, the exit). No filesystem access, no persistence, no concept of a session.</p>
+
+<p>This "slimmed-down core" is defined by four abstractions. Chapters 3–4 zoom into each; here is the panorama first.</p>
+
+<p><strong>1. <code>StreamFn</code> — the LLM boundary</strong> (<code>packages/agent/src/types.ts</code>). The only seam between the core loop and the world of models:</p>
 
 <pre class="code" data-lang="ts" data-file="packages/agent/src/types.ts">export type StreamFn = (
 	model: Model&lt;Api&gt;,
-	context: Context,
+	context: TranscriptContext,
 	options?: SimpleStreamOptions,
 ) =&gt; AssistantMessageEventStream | Promise&lt;AssistantMessageEventStream&gt;;</pre>
 
-<p>The <code>AssistantMessageEventStream</code> it returns is an event stream that must end with either <code>done</code> or <code>error</code>, and both termination events carry the same <code>AssistantMessage</code> (<code>packages/ai/src/types.ts</code>, excerpt):</p>
+<p>The contract is written in the source comments — three rules, each one critical: <strong>never throw</strong> (request failures, model errors, network drops are all encoded into the terminating event at the end of the stream, finishing with an <code>AssistantMessage</code> whose <code>stopReason</code> is <code>"error" | "aborted"</code>); always return an event stream; and receive a <strong>normalized transcript</strong> — the system prompt and tool declarations live in the transcript's system messages, not in scattered fields. Failures are data, not exceptions, so the loop never needs <code>try/catch</code> around model calls.</p>
 
-<pre class="code" data-lang="ts" data-file="packages/ai/src/types.ts">export type StopReason = "pending" | "stop" | "length" | "toolUse" | "error" | "aborted";
+<p><strong>2. <code>AgentEvent</code> — the loop's output</strong> (<code>packages/agent/src/types.ts</code>). The loop does not return one big object; it emits 10 kinds of lifecycle events:</p>
 
-export interface AssistantMessage {
-	role: "assistant";
-	content: (TextContent | ThinkingContent | ToolCall)[];
-	// ... api / provider / model / usage 等元数据字段
-	stopReason: StopReason;
-	errorMessage?: string;
-	// ...
-}
+<pre class="code" data-lang="ts" data-file="packages/agent/src/types.ts">export type AgentEvent =
+	// Agent lifecycle
+	| { type: "agent_start" }
+	| { type: "agent_end"; messages: AgentMessage[] }
+	// Turn lifecycle - a turn is one assistant response + any tool calls/results
+	| { type: "turn_start" }
+	| { type: "turn_end"; message: AgentMessage; toolResults: ToolResultMessage[] }
+	// Message lifecycle
+	| { type: "message_start"; message: AgentMessage }
+	| { type: "message_update"; message: AgentMessage; assistantMessageEvent: AssistantMessageEvent }
+	| { type: "message_end"; message: AgentMessage }
+	// Tool execution lifecycle
+	| { type: "tool_execution_start"; toolCallId: string; toolName: string; args: any }
+	| { type: "tool_execution_update"; toolCallId: string; toolName: string; args: any; partialResult: any }
+	| { type: "tool_execution_end"; toolCallId: string; toolName: string; result: any; isError: boolean; durationMs?: number };</pre>
 
-export type AssistantMessageEvent =
-	// ... 中间的 text_delta / thinking_delta 等增量事件
-	| { type: "done"; reason: Extract&lt;StopReason, "stop" | "length" | "toolUse"&gt;; message: AssistantMessage }
-	| { type: "error"; reason: Extract&lt;StopReason, "aborted" | "error"&gt;; error: AssistantMessage };</pre>
-
-<p>There is one crucial convention in <code>StreamFn</code>'s contract: <strong>it never throws</strong>. Failed requests, model errors, network outages — none of these may surface as exceptions; they must be encoded into the <code>error</code> event at the end of the stream. The <code>AssistantMessage</code> it carries marks the failure with <code>stopReason: "error" | "aborted"</code> and puts the details in <code>errorMessage</code>. This single convention makes the loop's error handling trivially simple — it never needs to <code>try/catch</code> a model call, only to inspect the stream's result. <code>pi-ai</code>'s <code>Models.streamSimple</code> satisfies this shape; Chapter 2 will show how the entire <code>pi-ai</code> package is organized around the principle of "encoding failure into the stream."</p>
-
-<p><strong>2. <code>AgentEvent</code> — the loop's output</strong> (<code>packages/agent/src/types.ts</code>). The loop doesn't return one big object; it emits a sequence of lifecycle events:</p>
-
-<pre class="code" data-lang="text">agent_start | agent_end
-turn_start  | turn_end
-message_start | message_update | message_end
-tool_execution_start | tool_execution_update | tool_execution_end</pre>
-
-<p>A "turn" = one assistant response plus its tool calls and their results. Every consumer — the TUI REPL, headless print mode, RPC mode — works by subscribing to this event stream. Chapter 11 will show that the essential difference between the three run modes is merely "how they render the same event stream."</p>
+<p>One "turn" = one assistant response plus its tool calls and results. Every consumer — the TUI, print mode, JSON mode, RPC — works by subscribing to this event stream. The essential difference among the four operating modes is only "how to render the same event stream."</p>
 
 <p><strong>3. <code>AgentTool</code> — the self-describing tool</strong> (<code>packages/agent/src/types.ts</code>):</p>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/types.ts">export interface AgentTool&lt;TParameters extends TSchema = TSchema, TDetails = any&gt;
-	extends Tool&lt;TParameters&gt; {
+<pre class="code" data-lang="ts" data-file="packages/agent/src/types.ts">export interface AgentTool&lt;TParameters extends object = object, TDetails = any&gt; extends Tool&lt;TParameters&gt; {
+	/** Human-readable label for UI display. */
 	label: string;
-	prepareArguments?: (args: unknown) =&gt; Static&lt;TParameters&gt;;
+	prepareArguments?: (args: unknown) =&gt; AgentToolParams&lt;TParameters&gt;;
+	outputSchema?: object;
 	execute: (
 		toolCallId: string,
-		params: Static&lt;TParameters&gt;,
+		params: AgentToolParams&lt;TParameters&gt;,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback&lt;TDetails&gt;,
 	) =&gt; Promise&lt;AgentToolResult&lt;TDetails&gt;&gt;;
+	replay?: "never" | "safe";
 	executionMode?: ToolExecutionMode; // "sequential" | "parallel"
 }</pre>
 
-<p>A tool is not just a function. It carries its own parameter schema (TypeBox), execution logic, concurrency declaration (<code>executionMode</code>), and progress-reporting callback (<code>onUpdate</code>). The loop knows nothing about a tool's internals — it only knows "validate against the schema, call execute, collect the result." Adding the N+1th tool requires no change to a single line of the loop. Detailed in Chapter 4.</p>
+<p>A tool is not just a function: it carries its parameter schema, execution logic, a concurrency declaration (<code>executionMode</code>), a progress-reporting callback (<code>onUpdate</code>), and a structured-output declaration for the UI (<code>outputSchema</code>). The loop knows nothing about a tool's internals — it only knows "validate against the schema, call execute, collect the result." Adding an 8th core tool requires no change to a single line of the loop.</p>
 
-<p><strong>4. <code>AgentMessage</code> and <code>convertToLlm</code> — the message bridge</strong> (<code>packages/agent/src/types.ts</code>, <code>agent-loop.ts</code>). Internally the loop uses an extensible message union type:</p>
+<p><strong>4. <code>AgentMessage</code> and <code>convertToLlm</code> — the message bridge</strong> (<code>packages/agent/src/types.ts</code>). The loop works with an extensible message union:</p>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/types.ts">export interface CustomAgentMessages {} // 通过声明合并扩展
+<pre class="code" data-lang="ts" data-file="packages/agent/src/types.ts">export interface CustomAgentMessages {
+	// Empty by default - apps extend via declaration merging
+}
+
 export type AgentMessage = Message | CustomAgentMessages[keyof CustomAgentMessages];</pre>
 
-<p><code>Message</code> (from <code>pi-ai</code>) covers <code>user | assistant | toolResult</code>. But the product can stuff custom message types into the transcript — compaction summaries, branch summaries, bash execution records — which are meaningful to the UI yet should never be sent to the model. <code>convertToLlm</code> is the bridge: before every model call, it filters and converts the internal <code>AgentMessage[]</code> into a <code>Message[]</code> the provider can understand. This separation of "internal representation ≠ wire representation" is the key to Pi Agent accommodating custom message types without polluting the protocol.</p>
+<p>Products can put custom message types into the transcript — compaction summaries, branch summaries — which matter to the UI but should never be sent to the model. <code>convertToLlm</code> is the bridge: before every model call it filters and converts the internal <code>AgentMessage[]</code> into the <code>Message[]</code> providers understand. The separation of "internal representation ≠ wire representation" is what lets Pi carry custom messages without polluting the protocol.</p>
 
-<p><strong>5. The session tree — the persistent transcript</strong> (<code>packages/agent/src/harness/session/session.ts</code>). The transcript is not a flat array but an <strong>appendable, forkable tree of immutable entries</strong>. Every entry has an <code>id</code>, <code>parentId</code>, and <code>timestamp</code>; a <code>leaf</code> marker points at the "current position." <code>moveTo(entryId)</code> can repoint the leaf, enabling branching and backtracking; compaction doesn't delete history, it inserts a <code>compaction</code> entry. This design makes "fork a session" and "go back three steps and try another approach" first-class citizens. Detailed in Chapter 5.</p>
+<p>Worth noting: the product layer <code>pi-coding-agent</code> does not bypass this core — it instantiates it directly in <code>packages/coding-agent/src/core/sdk.ts</code>:</p>
 
-<p><strong>6. <code>ExtensionAPI</code> — the typed extension surface</strong> (<code>packages/coding-agent/src/core/extensions/types.ts</code>). This is the most direct product of the minimalist philosophy. Pi Agent has no runtime hook strings and no MCP; it concentrates extensibility into one strongly typed interface:</p>
-
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/extensions/types.ts">export type ExtensionFactory = (pi: ExtensionAPI) =&gt; void | Promise&lt;void&gt;;</pre>
-
-<p>An extension receives a <code>pi</code> object and can <code>on(event, handler)</code> to subscribe to 33 events, <code>registerTool(...)</code> to register tools, <code>registerCommand(...)</code> to register slash commands, <code>registerShortcut(...)</code> to register keybindings, and <code>registerFlag(...)</code> to register CLI flags. Because everything is TypeScript types, extensions get full compile-time type checking and autocompletion. Detailed in Chapter 14.</p>
-
-<hr class="sep">
-
-<h2 id="core-harness">Core and Harness: Two Layers in One Package</h2>
-
-<p>Inside the <code>pi-agent-core</code> package hides the key cut for understanding Pi Agent's design philosophy. It actually contains <strong>two layers</strong>:</p>
-
-<figure class="fig">
-  <div class="fig-box"><canvas data-fig="core-harness" data-w="820" data-h="430"></canvas></div>
-  <figcaption>Figure 3: The core/harness split inside the <code>pi-agent-core</code> package. The product layer bypasses the harness and builds its own orchestration directly on the minimal core.</figcaption>
-</figure>
-
-<p><strong>The core runtime</strong> (<code>src/agent.ts</code>, <code>src/agent-loop.ts</code>, <code>src/types.ts</code>) is a stateful <code>Agent</code> class wrapping a pure, event-emitting loop. It only maintains the in-memory transcript; it never touches the filesystem and does no persistence. This is "the minimal core" taken literally — it is small enough to run in any environment, including a browser.</p>
-
-<p><strong>The harness layer</strong> (<code>src/harness/**</code>) builds on top of the core, adding persistent session-tree storage, context compaction, branch summaries, skills, prompt templates, and the built-in file/Shell tools. It is the optional layer for "if you want a ready-to-use, persistable agent."</p>
-
-<p>The key insight: <strong>the product layer <code>pi-coding-agent</code> does not use the harness layer's <code>AgentHarness</code> class.</strong> In <code>packages/coding-agent/src/core/sdk.ts</code> it instantiates the core <code>Agent</code> directly:</p>
-
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/sdk.ts">import { Agent, type AgentMessage, setDefaultStreamFn } from "@earendil-works/pi-agent-core";
-// ...
-agent = new Agent({
-	initialState: { systemPrompt: "", model, thinkingLevel, tools: [] },
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/sdk.ts">const agent = new Agent({
+	initialState: {
+		systemPrompt: "",
+		model,
+		thinkingLevel,
+		tools: [],
+		messages: existingSession.messages,
+	},
 	convertToLlm: convertToLlmWithBlockImages,
-	streamFn: async (model, context, options) =&gt; modelRuntime.streamSimple(model, context, { ... }),
-	// ...
+	streamFn: async (model, context, options) =&gt; {
+		// ...（缓存预热与请求组装）
+		return modelRuntime.streamSimple(model, context, requestOptions);
+	},
+	// ...（onPayload / onResponse / transformContext 等）
 });</pre>
 
-<p>The product layer then builds <strong>its own</strong> orchestrator <code>AgentSession</code> (3,333 lines) and <strong>its own</strong> JSONL session management <code>SessionManager</code> on top of the core <code>Agent</code>.</p>
-
-<p>Why? Because the orchestration logic the product layer needs (the extension system, project trust, three run modes, slash commands, the model-switching UI) does not overlap with the concerns of the generic harness. <code>pi-agent-core</code> offers you both "a pure minimal loop" and "one generic persistence scheme," but it <strong>does not force</strong> you to use the latter — the product layer proves you can build a fully custom, product-specific orchestration layer on top of the minimal core alone.</p>
-
-<p>This is the second manifestation of "minimalism": <strong>even inside a single package, the core stays pure and leaves the freedom of "how to orchestrate" to the layer above.</strong> Chapter 6 goes deep into the harness layer; Chapter 9 goes deep into the product layer's own <code>AgentSession</code>.</p>
+<p>On top of the core <code>Agent</code> it then builds <strong>its own</strong> orchestrator <code>AgentSession</code> (4,616 lines) and <strong>its own</strong> JSONL session management <code>SessionManager</code> (2,055 lines). After the old Harness was deleted, the product layer vindicates the same principle even more thoroughly: <strong>the core provides mechanism; orchestration belongs to the caller.</strong></p>
 
 <hr class="sep">
 
 <h2 id="golden">The Golden Path: From Keystroke to Output</h2>
 
-<p>Now let's trace the complete flow of a single request. You type "add error handling to the login function" and press Enter.</p>
+<p>Now let's trace one request end to end. You type "add error handling to the login function" and press Enter.</p>
 
 <figure class="fig">
-  <div class="fig-box"><canvas data-fig="golden" data-w="920" data-h="760"></canvas></div>
-  <figcaption>Figure 4: The golden path of a single prompt. Model calls never throw, the loop is an event stream, and tool execution is orthogonal to the model boundary.</figcaption>
+  <div class="fig-box"><canvas data-fig="golden" data-w="920" data-h="810"></canvas></div>
+  <figcaption>Figure 3: The golden path of one prompt. Model calls never throw, the loop is an event stream, and tool execution is orthogonal to the model boundary.</figcaption>
 </figure>
 
-<p>Three points about this path are worth noting, each mapping to a later chapter.</p>
+<p>Three things about this path deserve attention, each mapping to a later chapter.</p>
 
-<p><strong>The loop is an event stream, not a callback chain.</strong> Inside <code>Agent.prompt()</code> drives <code>runLoop</code>, which emits <code>AgentEvent</code>s through an <code>emit</code> callback. The <code>Agent</code> class reduces these events into its own mutable state and then dispatches them to subscribers. Consumers process events at their own pace — the TUI renders, print mode writes to stdout, RPC mode serializes to JSON. Chapter 3 will show that the loop itself is a clean two-layer nested state machine, with none of the thousand-line error-recovery mazes of the monolith route.</p>
+<p><strong>The loop is an event stream, not a callback chain.</strong> Inside <code>Agent.prompt()</code>, <code>runAgentLoop</code> is driven and emits <code>AgentEvent</code>s through an <code>emit</code> callback; the <code>Agent</code> class reduces events into its own state and fans them out to subscribers. Consumers process events at their own pace — the TUI renders, print mode writes stdout, RPC mode serializes to JSON. Chapter 3 shows that the loop is a clean two-level nested state machine: the inner loop handles tool calls and steering messages; the outer loop catches "the agent was about to stop but a new message arrived" follow-ups.</p>
 
-<p><strong>Model calls never throw.</strong> Because of <code>StreamFn</code>'s contract, checking <code>message.stopReason === "error" | "aborted"</code> in the loop suffices to handle every model-layer failure. The complexity of error recovery is pushed out to <code>pi-ai</code> (two-layer retries) and to extensions (which can hook <code>before_provider_request</code>).</p>
+<p><strong>Model calls never throw.</strong> Thanks to the <code>StreamFn</code> contract, checking <code>stopReason === "error" | "aborted"</code> in the loop is enough to handle every model-layer failure. Error-recovery complexity is pushed out to <code>pi-ai</code> (retries and backoff) and extensions (which can hook around provider requests).</p>
 
-<p><strong>Tool execution is orthogonal to the model boundary.</strong> The loop doesn't know whether a tool reads files or runs a shell, nor whether it runs in parallel or sequentially — that information is cohesive inside <code>AgentTool</code>'s own <code>executionMode</code> field. Chapter 4 will show that the concurrency strategy is just reading this field and choosing <code>Promise.all</code> or a <code>for</code> loop — nothing more.</p>
+<p><strong>Tool execution is orthogonal to the model boundary.</strong> The loop does not know whether a tool reads files or runs a shell, nor whether it should run in parallel — that information is cohesive in the <code>AgentTool</code> fields themselves. Chapter 4 shows that the concurrency policy is just reading <code>executionMode</code> and choosing <code>Promise.all</code> or a sequential loop — nothing more.</p>
 
 <hr class="sep">
 
 <h2 id="trust">The Security Model: Project Trust, Not Per-Tool Approval</h2>
 
-<p>This is the most glaring divergence between Pi Agent and the monolith route, and the most thorough expression of the minimalist philosophy.</p>
+<p>This is the starkest divergence between Pi Agent and the monolith route, and the most thorough expression of the minimal philosophy.</p>
 
-<p>The monolith route ships an elaborate permission system: multiple permission modes, an approval dialog before every tool call, and an LLM classifier that evaluates the transcript. Pi Agent's <code>README.md</code> simply forgoes all of it:</p>
+<p>The monolith route builds an elaborate permission system: multiple permission modes, approval dialogs before every tool call, an LLM classifier evaluating the transcript. Pi Agent's <code>README.md</code> simply gives all that up (unchanged in v1.8.0):</p>
 
 <blockquote>
 <p>Pi does not include a built-in permission system for restricting filesystem, process, network, or credential access. By default, it runs with the permissions of the user and process that launched it.</p>
 <p>If you need stronger boundaries, containerize or sandbox Pi.</p>
 </blockquote>
 
-<p>It pushes <strong>isolation</strong> out to the operating system and containers (the README lists three containerization options: the Gondolin micro-VM, plain Docker, and the OpenShell sandbox).</p>
+<p>It pushes <strong>isolation</strong> out to the operating system and containers (the official docs give three containerization patterns: the Gondolin micro-VM, plain Docker, and the OpenShell sandbox).</p>
 
-<p>But that doesn't mean Pi Agent does nothing about security. It narrows the security concern down to <strong>one</strong> question: <em>do you trust the resources in the current project directory?</em> Because the project directory may contain <code>AGENTS.md</code>, custom extensions, and skills — all of which influence the agent's behavior and may come from untrusted third-party repositories.</p>
+<p>That does not mean Pi Agent ignores security entirely. It narrows the security concern down to <strong>one</strong> question: <em>do you trust the resources in the current project directory?</em> Because a project directory may contain <code>AGENTS.md</code>, custom extensions, or skills — all of which influence the agent's behavior and may come from an untrusted third-party repository.</p>
 
 <figure class="fig">
   <div class="fig-box"><canvas data-fig="trust" data-w="820" data-h="520"></canvas></div>
-  <figcaption>Figure 5: The project-trust decision flow. A trust decision is only entered when the project contains resources that need trust; otherwise it runs directly.</figcaption>
+  <figcaption>Figure 4: The project-trust decision flow. The trust decision only kicks in when the project actually contains resources that need trusting; otherwise it just runs.</figcaption>
 </figure>
 
-<p>This decision is persisted by <code>ProjectTrustStore</code> in <code>packages/coding-agent/src/core/trust-manager.ts</code> (recorded per cwd), resolved by <code>resolveProjectTrusted(...)</code> in <code>project-trust.ts</code>, mapped to the <code>--approve/-a</code> and <code>--no-approve/-na</code> flags on the CLI, and to the <code>/trust</code> command plus a <code>trust-selector</code> component in interactive mode. Extensions can even hook the <code>project_trust</code> event to participate in the decision.</p>
+<p>The decision is persisted by <code>ProjectTrustStore</code> in <code>packages/coding-agent/src/core/trust-manager.ts</code> (recorded per cwd), resolved by <code>resolveProjectTrusted(...)</code> in <code>project-trust.ts</code>, exposed on the CLI as the <code>--approve/-a</code> and <code>--no-approve/-na</code> flags, and interactively as the <code>/trust</code> command plus a <code>trust-selector</code> component. Extensions can even hook the <code>project_trust</code> event to take part in the decision.</p>
 
-<p>Tool-level "security" is expressed through <strong>allow/deny lists</strong> rather than approval dialogs: <code>--tools</code>, <code>--exclude-tools</code>, <code>--no-tools</code>, <code>--no-builtin-tools</code>, plus a "read-only tool group" (<code>grep</code>/<code>find</code>/<code>ls</code> are off by default).</p>
+<p>Tool-level "safety" is expressed as <strong>allow/deny lists</strong> rather than approval dialogs: <code>--tools</code>, <code>--exclude-tools</code>, <code>--no-tools</code>, <code>--no-builtin-tools</code>.</p>
 
-<p>This is a fundamentally different security posture: instead of a gate before every action, it makes <strong>one decision at the boundary and then makes the execution environment itself safe</strong>. The complexity of "judging each tool call for safety" is pushed out to containers and the user's trust decision. Chapter 14 will return to this model when discussing extensions.</p>
+<p>This is a fundamentally different security posture: instead of setting up checkpoints before every action, it <strong>decides once at the boundary and then makes the execution environment itself safe</strong>. The complexity of "judging each tool call one by one" is pushed out to containers and to the user's trust decision.</p>
 
 <hr class="sep">
 
-<h2 id="providers">Many Providers: Few Protocols, Many Endpoints</h2>
+<h2 id="providers">Multi-Provider: Few Protocols, Many Endpoints</h2>
 
-<p>Pi Agent supports about 38 LLM providers (OpenAI, Anthropic, Google, Bedrock, Vertex, OpenRouter, Groq, xAI, DeepSeek…). Writing a bespoke adapter for each provider would be an enormous maintenance burden. <code>pi-ai</code>'s solution introduces <strong>two layers</strong>:</p>
+<p>Pi Agent ships <strong>43 built-in providers</strong> (Anthropic, OpenAI, Google, Bedrock, Azure, Groq, xAI, DeepSeek, Xiaomi, Zhipu… counted from <code>builtinProviders()</code> in <code>packages/ai/src/providers/all.ts</code>). Writing one adapter per provider would be a maintenance nightmare. <code>pi-ai</code>'s solution introduces <strong>two levels</strong>:</p>
 
 <ul>
-<li><strong><code>Api</code> (wire protocol)</strong>: how to talk to a <em>family</em> of servers. About 10 of them: <code>openai-completions</code>, <code>openai-responses</code>, <code>anthropic-messages</code>, <code>google-generative-ai</code>, <code>bedrock-converse-stream</code>, <code>mistral-conversations</code>, and more.</li>
-<li><strong><code>Provider</code> (a configured endpoint)</strong>: one concrete runtime endpoint (id, baseUrl, auth, model catalog, which <code>Api</code>s it binds to). About 38 of them.</li>
+<li><strong><code>Api</code> (the wire protocol)</strong>: how to talk to <em>a family of</em> servers. There are 10 known chat protocols, plus 3 image protocols and 5 classifier protocols.</li>
+<li><strong><code>Provider</code> (a configured endpoint)</strong>: a concrete runtime endpoint (id, baseUrl, auth, model catalog, which <code>Api</code>s it binds to).</li>
 </ul>
 
-<p>The key point: <strong>many providers reuse the same <code>Api</code>.</strong> OpenRouter, Groq, Together, and xAI all speak <code>openai-completions</code>/<code>openai-responses</code>. So about 10 protocol adapters unify about 38 vendors — few protocols, many endpoints. Adding a provider that "speaks OpenAI's dialect" takes little more than a factory function and a model-catalog file. Detailed in Chapter 2.</p>
+<p>The key point: <strong>many providers reuse the same <code>Api</code>.</strong> OpenRouter, Groq, Together, and xAI all speak the <code>openai-completions</code>/<code>openai-responses</code> dialect. So 10 protocol adapters unify 43 vendors — protocols are few, endpoints are many:</p>
+
+<pre class="code" data-lang="ts" data-file="packages/ai/src/types.ts">export type KnownApi =
+	| "openai-completions"
+	| "mistral-conversations"
+	| "openai-responses"
+	| "azure-openai-responses"
+	| "openai-codex-responses"
+	| "anthropic-messages"
+	| "bedrock-converse-stream"
+	| "google-generative-ai"
+	| "google-vertex"
+	| "pi-messages";</pre>
+
+<p>The model catalog itself is generated data (<code>models.generated.ts</code> and each provider's <code>*.models.ts</code>), overlaid at runtime with fresher catalog data from pi.dev; heavyweight SDKs (Bedrock and friends) are lazy-loaded. Adding a provider that "speaks the OpenAI dialect" now takes roughly one factory function and one model catalog file. Chapter 2 goes deep.</p>
 
 <hr class="sep">
 
-<h2 id="wiring">How the Pieces Connect</h2>
+<h2 id="wiring">How the Components Connect</h2>
 
-<p>Put the six abstractions and nine packages together, and the system's dependencies and data flow look like this:</p>
+<p>Putting the abstractions and packages together, the system's dependencies and data flow look like this:</p>
 
 <figure class="fig">
-  <div class="fig-box"><canvas data-fig="wiring" data-w="900" data-h="560"></canvas></div>
-  <figcaption>Figure 6: How the pieces connect. <code>AgentSession</code> is the product-layer hub; the circular dependency between the core loop and the tool system is wrapped inside clean interfaces.</figcaption>
+  <div class="fig-box"><canvas data-fig="wiring" data-w="900" data-h="580"></canvas></div>
+  <figcaption>Figure 5: How the components connect. <code>AgentSession</code> is the product-layer hub; the model–tool–model heartbeat is wrapped in clean interfaces.</figcaption>
 </figure>
 
-<p><code>AgentSession</code> is the product-layer hub: it holds the core <code>Agent</code>, turns user input into <code>prompt()</code> calls, translates the <code>AgentEvent</code>s emitted by the <code>Agent</code> into higher-level <code>AgentSessionEvent</code>s dispatched to the run modes, and also owns persistence, compaction, model switching, and extension binding. The circular dependency between the core loop and the tool system — the model generates tool calls, tools produce results, results feed back in, the model decides again — is still the heartbeat of the system, only now it is wrapped inside the clean <code>StreamFn</code>/<code>AgentEvent</code> interfaces.</p>
+<p><code>AgentSession</code> is the product-layer hub: it holds the core <code>Agent</code>, turns user input into <code>prompt()</code> calls, translates the <code>AgentEvent</code>s into higher-level session events for the four operating modes, and takes care of persistence, compaction, model switching, and extension binding. The circular dependency between the core loop and the tool system — the model generates tool calls, tools produce results, results feed back, the model decides again — is still the heartbeat of the system; it is just wrapped inside the clean <code>StreamFn</code>/<code>AgentEvent</code> interfaces.</p>
 
-<p>Relationship to later chapters: Chapter 2 zooms into <code>pi-ai</code> (the implementation of <code>StreamFn</code>). Chapters 3–5 zoom into the core loop, tools, and state. Chapters 6–7 zoom into the optional harness and compaction. Chapters 8–11 zoom into how the product layer assembles all of this. Chapters 12–13 zoom into <code>pi-tui</code>. Chapters 14–15 zoom into extensions and remote. Chapter 16 looks at how evals verify that all of it actually works.</p>
+<p>Relationship to the chapters ahead: Chapter 2 zooms into <code>pi-ai</code> (the <code>StreamFn</code> implementation). Chapters 3–5 zoom into the core loop, tools, and state. Chapters 6–7 cover the Harness migration and compaction. Chapters 8–11 cover how the product layer assembles everything. Chapters 12–13 cover <code>pi-tui</code>. Chapters 14–16 cover extensions, MCP, and codemode. Chapter 17 checks with evals that all of this actually works.</p>
 
 <hr class="sep">
 
 <h2 id="practice">Practical Takeaways</h2>
 
-<p>If you're building an agent system, Pi Agent's architecture offers five transferable patterns.</p>
+<p>If you are building an agent system, Pi Agent's architecture offers five transferable patterns.</p>
 
-<p><strong>Use the dependency stack as a firewall.</strong> Split the system into layers with strictly one-way dependencies (model layer → runtime layer → product layer), with each layer depending only on the abstract interfaces of the layer below. The problem it solves: complexity spreading freely inside a monolith. When <code>pi-tui</code> doesn't even depend on <code>pi-ai</code>, you know the UI's complexity can never leak into agent logic. Layer boundaries are the firewalls of complexity.</p>
+<p><strong>Use the dependency stack as a firewall.</strong> Split the system into strictly one-way layers (foundation → capabilities → core → product), each depending only on the abstractions of the layer below. The problem it solves: complexity spreading freely through a monolith. When <code>pi-tui</code> doesn't even depend on <code>pi-ai</code>, you know UI complexity can never leak into agent logic. Layer boundaries are the firewall of complexity.</p>
 
-<p><strong>Make "whether to take on complexity" a choice.</strong> Permissions, remote, storage backends, extensions — none of these are forced into the core; they are optional packages or pushed-out responsibilities. The problem it solves: the core being held hostage by every edge-case requirement. When the core stays minimal, an SDK user who only wants to run an in-memory agent doesn't have to drag along an entire persistence and remote infrastructure.</p>
+<p><strong>Make "whether to carry the complexity" a choice.</strong> Permissions, remote access, session storage, MCP — none of these is forced into the core; they are optional packages or pushed-out responsibilities. The problem it solves: the core being held hostage by every edge need. With a minimal core, an SDK user who just wants an in-memory agent doesn't have to drag along a whole persistence and remote infrastructure.</p>
 
-<p><strong>Separate core from orchestration without forcing a binding.</strong> The same runtime package offers both a pure minimal loop and an optional persistable harness, but the product can use neither and build its own orchestration. The problem it solves: frameworks imposing their own orchestration assumptions on every user. Separate the "mechanism" (the loop) from the "policy" (how to orchestrate, how to persist), and policy can vary by product.</p>
+<p><strong>Separate mechanism from orchestration — and don't force the coupling.</strong> The core provides the pure loop (mechanism); orchestration (sessions, compaction, extensions, persistence) is left to callers, either self-built or taken from experimental packages. The problem it solves: a framework imposing its orchestration assumptions on every consumer. Pi proved the sincerity of this principle with action: when the generic Harness stopped matching product needs, it deleted its own Harness.</p>
 
-<p><strong>Encode failure into the stream instead of throwing.</strong> <code>StreamFn</code>'s convention is to never throw; failure is a terminal event at the end of the stream. The problem it solves: <code>try/catch</code> scattered throughout an async streaming pipeline, with consumers unsure when to disconnect. When failure is data rather than control flow, error handling reduces to a single field check.</p>
+<p><strong>Encode failures into the stream, don't throw them.</strong> <code>StreamFn</code> promises never to throw; a failure is a terminating event at the end of the stream. The problem it solves: <code>try/catch</code> scattered through async streaming pipelines, with consumers never knowing when to disconnect. When failures are data rather than control flow, error handling degrades into one field check.</p>
 
-<p><strong>Put the security decision at the boundary, not before every action.</strong> Don't pop a dialog before each tool call; make one trust decision when entering the project, then make the execution environment itself (the container) safe. The problem it solves: approval fatigue and the maintenance burden of permission systems. Of course, this pattern presupposes you actually control the execution environment — if your agent runs directly on the user's host and can't be containerized, per-action approval may still be necessary. The minimalist security model has its limits; understanding those limits matters more than imitating it.</p>
+<p><strong>Put security decisions at the boundary, not before every action.</strong> No approval dialog per tool call; instead, one trust decision on entering the project, then make the execution environment itself (the container) safe. The problem it solves: approval fatigue and the maintenance burden of permission systems. Of course, this pattern presumes you can control the execution environment — a minimal security model has its applicability boundary, and understanding that boundary matters more than imitating it.</p>
 
 <hr class="sep">
 
 <h2 id="summary">Summary</h2>
 
-<p>Pi Agent's architecture is an argument for restraint. It splits the system into nine packages with one-way dependencies, narrows the core to a pure two-layer loop, hands permissions to containers, extensions to a typed API, and storage to pluggable backends. It hasn't "done less" than the monolith route — it has simply placed every piece of extra complexity outside the core, letting users take it on as needed.</p>
+<p>Pi Agent's architecture is an argument for "restraint," and v1.8.0 supplies harder evidence than the earlier edition: it splits the system into twelve one-way packages, strips the core down to six files, asks its own experimental Harness out of the core, hands permissions to containers, hands extensibility to a typed API, and cuts the MCP client and the sandbox into standalone packages. It does not "do less" than the monolith route — it just places every extra piece of complexity outside the core, letting consumers carry what they need.</p>
 
-<p>This design is not without cost. Delegating isolation to containers means a bare <code>pi</code> running on the host genuinely has all of the user's permissions; not providing MCP means people who want to plug into the external tool ecosystem must write their own extensions. The rest of this book will not shy away from these trade-offs. But once you grasp the "conservation of complexity" thread, you can see the deliberate trade-off behind every seemingly missing feature of Pi Agent.</p>
+<p>This design has costs. Handing isolation to containers means a bare-metal <code>pi</code> really does have all of the user's permissions; pushing orchestration onto callers means every product rebuilds session management once. This book will not dodge those trade-offs. But with the "conservation of complexity" thread in hand, you can read the deliberate choice behind every feature Pi Agent appears to lack.</p>
 
-<p>Next chapter, we start at the bottom of the dependency stack: how <code>pi-ai</code> hides about 38 LLM providers behind a single unified streaming API using about 10 protocol adapters.</p>
+<p><strong>The core is small not because there are few features, but because every piece of extra complexity has been placed outside it.</strong></p>
+
+<p>Next chapter, we start at the bottom of the dependency stack: how <code>pi-ai</code> hides 43 LLM providers behind one unified streaming API with 10 chat protocol adapters.</p>
 
 <div id="pb-nav-holder"></div>
 </article>
@@ -309,64 +305,57 @@ agent = new Agent({
 PB.fig("packages", function (d) {
   var LY = { size: 11, color: d.theme.faint, align: "left" };
 
-  d.box({ id: "AI", x: 350, y: 40, w: 200, h: 58, title: "pi-ai", lines: ["Unified multi-provider LLM API"], tone: "accent", titleSize: 13 });
-  d.box({ id: "AGENT", x: 100, y: 150, w: 200, h: 58, title: "pi-agent-core", lines: ["Agent loop + tool execution"], tone: "teal", titleSize: 13 });
-  d.box({ id: "TUI", x: 600, y: 150, w: 200, h: 58, title: "pi-tui", lines: ["Terminal UI library"], tone: "teal", titleSize: 13 });
-  d.box({ id: "CA", x: 350, y: 260, w: 200, h: 58, title: "pi-coding-agent", lines: ["CLI product (pi command)"], tone: "gold", titleSize: 13 });
-  d.box({ id: "STORAGE", x: 60, y: 400, w: 190, h: 58, title: "pi-storage-sqlite-node", lines: ["SQLite session storage + FTS"], tone: "violet", titleSize: 12, size: 11.5 });
-  d.box({ id: "SERVER", x: 350, y: 400, w: 190, h: 58, title: "pi-server", lines: ["Daemon / supervisor"], tone: "violet", titleSize: 13 });
-  d.box({ id: "EVALS", x: 640, y: 400, w: 190, h: 58, title: "pi-evals", lines: ["Behavioral evals"], tone: "slate", titleSize: 13 });
-  d.box({ id: "PROTO", x: 60, y: 510, w: 190, h: 58, title: "pi-protocol", lines: ["CBOR remote protocol"], tone: "violet", titleSize: 13 });
-  d.box({ id: "CLIENT", x: 350, y: 510, w: 190, h: 58, title: "pi-client", lines: ["Remote client"], tone: "violet", titleSize: 13 });
+  d.box({ id: "SCHEMA", x: 120, y: 30, w: 180, h: 58, title: "pi-schema", lines: ["JSON Schema validation without eval"], tone: "slate", titleSize: 13 });
+  d.box({ id: "TELEM", x: 340, y: 30, w: 180, h: 58, title: "pi-telemetry", lines: ["Vendor-neutral telemetry contract"], tone: "slate", titleSize: 13 });
 
-  d.text("Foundation layer", 12, 69, LY);
-  d.text("Runtime layer", 12, 179, LY);
-  d.text("Product layer", 12, 289, LY);
-  d.text("Persistence & connectivity", 12, 429, LY);
-  d.text("Quality", 12, 539, LY);
+  d.box({ id: "AI", x: 40, y: 150, w: 220, h: 58, title: "pi-ai", lines: ["Unified multi-provider LLM API"], tone: "accent", titleSize: 13 });
+  d.box({ id: "CODEMODE", x: 330, y: 150, w: 200, h: 58, title: "pi-codemode", lines: ["QuickJS sandbox tool calls"], tone: "teal", titleSize: 13 });
+  d.box({ id: "TUI", x: 620, y: 150, w: 220, h: 58, title: "pi-tui", lines: ["Differential-rendering TUI library"], tone: "teal", titleSize: 13 });
 
-  d.arrow("AI", "AGENT", { from: "bottom", to: "top" });
-  d.path([[350, 98], [350, 122], [30, 122], [30, 400], [60, 400]]);
-  d.arrow("AGENT", "CA", { from: "bottom", to: "top" });
-  d.arrow("TUI", "CA", { from: "bottom", to: "top" });
-  d.path([[200, 208], [200, 230], [150, 230], [150, 400]]);
-  d.arrow("CA", "SERVER", { from: "bottom", to: "top" });
-  d.arrow("CA", "EVALS", { from: "right", to: "left", bend: -30 });
-  d.path([[550, 69], [580, 69], [580, 112], [840, 112], [840, 360], [760, 360], [760, 400]]);
-  d.arrow("PROTO", "CLIENT", { from: "right", to: "left" });
+  d.box({ id: "AC", x: 40, y: 280, w: 220, h: 58, title: "pi-agent-core", lines: ["Agent + two-level loop + proxy"], tone: "teal", titleSize: 13 });
+  d.box({ id: "MCP", x: 330, y: 280, w: 200, h: 58, title: "pi-mcp", lines: ["Standalone MCP client"], tone: "teal", titleSize: 13 });
+  d.box({ id: "CHORD", x: 620, y: 280, w: 220, h: 58, title: "chord", lines: ["Cross-process object runtime"], tone: "violet", titleSize: 13 });
 
-  d.text("Dependencies strictly one-way: model → runtime → product", 450, 610, { size: 12, color: d.theme.muted, halo: true });
+  d.box({ id: "CA", x: 40, y: 420, w: 220, h: 70, title: "pi-coding-agent", lines: ["The pi CLI product", "The one assembly shop"], tone: "gold", titleSize: 13 });
+  d.box({ id: "DURABLE", x: 330, y: 420, w: 200, h: 70, title: "pi-durable", lines: ["Experimental persistent harness", "No dependency on pi-agent-core"], tone: "violet", titleSize: 13, size: 11 });
+  d.box({ id: "ENV", x: 620, y: 420, w: 220, h: 70, title: "pi-env", lines: ["durable's remote execution env", "SSH + Rust daemon"], tone: "violet", titleSize: 13, size: 11 });
+
+  d.box({ id: "EVALS", x: 330, y: 560, w: 200, h: 58, title: "pi-evals", lines: ["Behavioral evaluation (zero deps)"], tone: "slate", titleSize: 13 });
+
+  d.text("Foundation", 14, 59, LY);
+  d.text("Models & general capabilities", 14, 179, LY);
+  d.text("Core & runtime", 14, 309, LY);
+  d.text("Product & experiments", 14, 455, LY);
+  d.text("Quality", 14, 589, LY);
+
+  d.path([[110, 150], [110, 110], [200, 110], [200, 88]]);
+  d.path([[230, 150], [230, 104], [420, 104], [420, 88]]);
+  d.arrow("AC", "AI", { from: "top", to: "bottom" });
+  d.arrow("CA", "AC", { from: "top", to: "bottom" });
+  d.path([[260, 435], [298, 435], [298, 195], [330, 195]]);
+  d.path([[250, 490], [250, 512], [595, 512], [595, 179], [620, 179]]);
+  d.path([[530, 445], [580, 445], [580, 320], [620, 320]]);
+  d.arrow("ENV", "DURABLE", { from: "left", to: "right" });
+  d.arrow("ENV", "CHORD", { from: "top", to: "bottom" });
+  d.path([[840, 300], [868, 300], [868, 59], [520, 59]]);
+
+  d.text("Dependencies are strictly one-way and acyclic. For legibility, some direct deps on pi-schema / pi-telemetry / pi-ai are omitted; the full list is in each package.json", 450, 660, { size: 11.5, color: d.theme.muted, halo: true });
 });
 
-PB.fig("abstracts", function (d) {
-  d.box({ id: "streamfn", x: 60, y: 60, w: 180, h: 64, title: "StreamFn", lines: ["LLM boundary", "Model → event stream"], tone: "accent", titleSize: 13 });
-  d.box({ id: "loop", x: 330, y: 220, w: 200, h: 80, title: "Agent loop", lines: ["Two nested loops"], tone: "gold", titleSize: 13.5 });
-  d.box({ id: "event", x: 620, y: 60, w: 180, h: 64, title: "AgentEvent", lines: ["The loop's output", "10 lifecycle events"], tone: "teal", titleSize: 13 });
-  d.box({ id: "tool", x: 620, y: 220, w: 180, h: 64, title: "AgentTool", lines: ["Self-describing tool", "schema + execute + concurrency"], tone: "teal", titleSize: 13 });
-  d.box({ id: "msg", x: 620, y: 380, w: 180, h: 64, title: "AgentMessage", lines: ["Extensible messages", "+ convertToLlm bridge"], tone: "teal", titleSize: 13 });
-  d.box({ id: "session", x: 60, y: 380, w: 180, h: 64, title: "Session tree", lines: ["Appendable, forkable", "persistent transcript"], tone: "violet", titleSize: 13 });
-  d.box({ id: "ext", x: 60, y: 220, w: 180, h: 64, title: "ExtensionAPI", lines: ["Typed extension surface", "33 events"], tone: "slate", titleSize: 13 });
+PB.fig("migration", function (d) {
+  d.box({ id: "old", x: 260, y: 26, w: 340, h: 64, title: "v0.83.0 · pi-agent-core", lines: ["Agent + loop + harness (sessions/compaction/skills/…)"], tone: "slate", titleSize: 13, size: 11.5 });
 
-  d.arrow("streamfn", "loop", { from: "bottom", to: "top" });
-  d.arrow("loop", "event", { from: "right", to: "left" });
-  d.arrow("loop", "tool", { from: "right", to: "left", label: "Execute" });
-  d.arrow("tool", "loop", { from: "left", to: "right", label: "Results" });
-  d.arrow("loop", "msg", { from: "right", to: "left" });
-  d.arrow("msg", "session", { from: "left", to: "right" });
-  d.arrow("ext", "loop", { from: "top", to: "bottom", dashed: true, label: "Register tools/commands" });
-});
+  d.box({ id: "newcore", x: 40, y: 240, w: 320, h: 92, title: "pi-agent-core · v1.8.0", lines: ["Only 6 files, 2,549 lines", "agent.ts / agent-loop.ts / proxy.ts", "stream-fn.ts / types.ts / index.ts"], tone: "teal", titleSize: 13, size: 11.5, align: "left" });
+  d.box({ id: "prod", x: 440, y: 160, w: 380, h: 84, title: "pi-coding-agent (product layer)", lines: ["Self-built AgentSession + SessionManager", "Compaction, skills, prompt templates, extensions"], tone: "gold", titleSize: 13, size: 11.5, align: "left" });
+  d.box({ id: "dur", x: 440, y: 280, w: 380, h: 92, title: "pi-durable (experimental)", lines: ["The new home of persistent sessions: write to disk first,", "show later; resume after a process death; built directly", "on pi-ai + chord, without pi-agent-core"], tone: "violet", titleSize: 13, size: 11.5, align: "left" });
 
-PB.fig("core-harness", function (d) {
-  d.group({ x: 40, y: 60, w: 740, h: 160, label: "pi-agent-core", tone: "gold", fill: d.theme.panel });
-  d.box({ id: "core", x: 80, y: 100, w: 300, h: 90, title: "Core runtime", lines: ["agent.ts / agent-loop.ts / types.ts", "Pure event-stream loop, in-memory transcript"], tone: "teal", titleSize: 13, align: "left" });
-  d.box({ id: "harness", x: 440, y: 100, w: 300, h: 90, title: "Harness layer", lines: ["harness/**", "Persistent session tree, compaction, branch summaries", "skills, built-in file/Shell tools"], tone: "accent", titleSize: 13, align: "left" });
-  d.arrow("core", "harness", { from: "right", to: "left" });
+  d.path([[360, 90], [200, 90], [200, 240]]);
+  d.path([[520, 90], [630, 90], [630, 160]], { dashed: true });
+  d.path([[600, 90], [800, 90], [800, 280]], { dashed: true });
+  d.text("keep the pure core", 214, 165, { size: 11.5, color: d.theme.fg, align: "left", halo: true });
+  d.text("orchestration moves out", 640, 128, { size: 11.5, color: d.theme.muted, align: "left", halo: true });
 
-  d.box({ id: "sdk", x: 80, y: 320, w: 300, h: 64, title: "SDK consumers", lines: ["Can use core Agent directly"], tone: "slate", titleSize: 13 });
-  d.box({ id: "prod", x: 440, y: 320, w: 300, h: 64, title: "pi-coding-agent", lines: ["Own AgentSession orchestration"], tone: "gold", titleSize: 13 });
-  d.arrow("core", "sdk", { from: "bottom", to: "top" });
-  d.arrow("core", "prod", { from: "bottom", to: "top" });
-  d.arrow("harness", "sdk", { from: "bottom", to: "right", dashed: true, label: "Optional reuse" });
+  d.text("commit 7fd478a2e · “remove the experimental harness from pi-agent-core”", 430, 412, { size: 11.5, color: d.theme.muted, mono: true, halo: true });
 });
 
 PB.fig("golden", function (d) {
@@ -376,36 +365,37 @@ PB.fig("golden", function (d) {
       { id: "U", label: "User / TUI", tone: "accent" },
       { id: "IM", label: "InteractiveMode", tone: "slate" },
       { id: "AS", label: "AgentSession", tone: "teal" },
-      { id: "A", label: "Agent (runLoop)", tone: "gold" },
+      { id: "A", label: "Agent (agentLoop)", tone: "gold" },
       { id: "AI", label: "pi-ai", tone: "violet" },
       { id: "T", label: "Tools", tone: "slate" }
     ],
     steps: [
-      { from: "U", to: "IM", label: "Type prompt, Enter" },
+      { from: "U", to: "IM", label: "Type and press Enter" },
       { from: "IM", to: "AS", label: "prompt(text)" },
-      { from: "AS", to: "AS", kind: "self", label: "Expand skills/templates, check compaction" },
+      { from: "AS", to: "AS", kind: "self", label: "Expand prompt templates, check compaction" },
       { from: "AS", to: "A", label: "agent.prompt(messages)" },
-      { from: "A", to: "A", kind: "self", label: "convertToLlm: AgentMessage[] → Message[]" },
-      { from: "A", to: "AI", label: "streamFn(model, context)" },
+      { from: "A", to: "A", kind: "self", label: "Append to transcript, convertToLlm → Message[]" },
+      { from: "A", to: "AI", label: "streamFn(model, transcript)" },
       { from: "AI", to: "A", kind: "return", label: "Streaming events (text_delta…)" },
       { from: "A", to: "AS", kind: "return", label: "AgentEvent (message_update)" },
+      { from: "AS", to: "AS", kind: "self", label: "Record into session tree (JSONL)" },
       { from: "AS", to: "IM", kind: "return", label: "Forward events" },
-      { from: "IM", to: "U", kind: "return", label: "Incremental render" },
-      { kind: "note", label: "Assistant emits toolCall" },
-      { from: "A", to: "T", label: "executeToolCalls (parallel/serial)" },
+      { from: "IM", to: "U", kind: "return", label: "Incremental rendering" },
+      { kind: "note", label: "Assistant response contains toolCall" },
+      { from: "A", to: "T", label: "executeToolCalls (parallel/sequential)" },
       { from: "T", to: "A", kind: "return", label: "ToolResultMessage" },
-      { from: "A", to: "AI", label: "Stream again with results" },
-      { kind: "note", label: "No more toolCall → stop" },
+      { from: "A", to: "AI", label: "Request again with results (next turn)" },
+      { kind: "note", label: "steering / follow-up messages inject at turn boundaries" },
+      { kind: "note", label: "No toolCall and empty queues → agent_end" },
       { from: "A", to: "AS", kind: "return", label: "agent_end" },
-      { from: "AS", to: "AS", kind: "self", label: "Persist into session tree" },
-      { from: "IM", to: "U", kind: "return", label: "Render final result" }
+      { from: "IM", to: "U", kind: "return", label: "Render the final result" }
     ]
   });
 });
 
 PB.fig("trust", function (d) {
-  d.box({ id: "a", x: 270, y: 30, w: 280, h: 60, title: "Launch pi, enter a project directory", tone: "accent", titleSize: 13 });
-  d.box({ id: "b", x: 270, y: 150, w: 280, h: 80, title: "Project has resources needing trust?", lines: ["(extensions / skills / AGENTS.md)"], tone: "gold", titleSize: 13 });
+  d.box({ id: "a", x: 270, y: 30, w: 280, h: 60, title: "Start pi in a project directory", tone: "accent", titleSize: 13 });
+  d.box({ id: "b", x: 270, y: 150, w: 280, h: 80, title: "Resources needing trust?", lines: ["(extensions / skills / AGENTS.md)"], tone: "gold", titleSize: 13 });
   d.box({ id: "c", x: 40, y: 290, w: 200, h: 60, title: "Run directly", tone: "teal", titleSize: 13 });
   d.box({ id: "dd", x: 270, y: 290, w: 280, h: 80, title: "Trust decision", lines: ["--approve / --no-approve / ask"], tone: "gold", titleSize: 13 });
   d.box({ id: "e", x: 40, y: 420, w: 200, h: 60, title: "Load project resources", tone: "teal", titleSize: 13 });
@@ -413,25 +403,25 @@ PB.fig("trust", function (d) {
   d.box({ id: "g", x: 270, y: 420, w: 280, h: 60, title: "Interactive trust-selector", tone: "violet", titleSize: 13 });
 
   d.arrow("a", "b", { from: "bottom", to: "top" });
-  d.arrow("b", "c", { from: "left", to: "top", label: "No" });
-  d.arrow("b", "dd", { from: "bottom", to: "top", label: "Yes" });
-  d.arrow("dd", "e", { from: "left", to: "top", label: "--approve / trusted" });
-  d.arrow("dd", "f", { from: "right", to: "top", label: "--no-approve / not trusted" });
-  d.arrow("dd", "g", { from: "bottom", to: "top", label: "Ask" });
+  d.arrow("b", "c", { from: "left", to: "top", label: "none" });
+  d.arrow("b", "dd", { from: "bottom", to: "top", label: "yes" });
+  d.arrow("dd", "e", { from: "left", to: "top", label: "--approve / already trusted" });
+  d.arrow("dd", "f", { from: "right", to: "top", label: "--no-approve / untrusted" });
+  d.arrow("dd", "g", { from: "bottom", to: "top", label: "ask" });
   d.arrow("g", "e", { from: "left", to: "right" });
   d.arrow("g", "f", { from: "right", to: "left" });
 });
 
 PB.fig("wiring", function (d) {
   d.box({ id: "user", x: 390, y: 20, w: 140, h: 50, title: "User", tone: "accent", titleSize: 13 });
-  d.box({ id: "mode", x: 360, y: 110, w: 200, h: 64, title: "Run modes", lines: ["Interactive / Print / RPC"], tone: "slate", titleSize: 13 });
-  d.box({ id: "as", x: 360, y: 220, w: 200, h: 64, title: "AgentSession", lines: ["Product orchestrator"], tone: "teal", titleSize: 13 });
+  d.box({ id: "mode", x: 350, y: 110, w: 240, h: 64, title: "Operating modes", lines: ["Interactive / Print / JSON / RPC"], tone: "slate", titleSize: 13 });
+  d.box({ id: "as", x: 360, y: 220, w: 220, h: 64, title: "AgentSession", lines: ["Product orchestrator"], tone: "teal", titleSize: 13 });
   d.box({ id: "agent", x: 60, y: 220, w: 220, h: 64, title: "Agent (core loop)", tone: "gold", titleSize: 13 });
-  d.box({ id: "ai", x: 60, y: 110, w: 220, h: 64, title: "pi-ai", lines: ["ModelRuntime"], tone: "accent", titleSize: 13 });
-  d.box({ id: "tools", x: 60, y: 330, w: 220, h: 64, title: "AgentTool[]", tone: "violet", titleSize: 13 });
+  d.box({ id: "ai", x: 60, y: 110, w: 220, h: 64, title: "pi-ai", lines: ["43 built-in providers"], tone: "accent", titleSize: 13 });
+  d.box({ id: "tools", x: 60, y: 330, w: 220, h: 64, title: "AgentTool[]", lines: ["8 core tools + extensions/MCP/codemode"], tone: "violet", titleSize: 12.5, size: 11 });
   d.box({ id: "tui", x: 640, y: 110, w: 200, h: 64, title: "pi-tui", tone: "teal", titleSize: 13 });
-  d.box({ id: "tree", x: 640, y: 330, w: 220, h: 64, title: "Session tree", lines: ["JSONL / SQLite"], tone: "violet", titleSize: 13 });
-  d.box({ id: "ext", x: 640, y: 440, w: 220, h: 64, title: "ExtensionAPI", lines: ["Extensions"], tone: "slate", titleSize: 13 });
+  d.box({ id: "tree", x: 640, y: 330, w: 220, h: 64, title: "Session tree", lines: ["JSONL (product layer)"], tone: "violet", titleSize: 13 });
+  d.box({ id: "ext", x: 640, y: 440, w: 220, h: 64, title: "ExtensionAPI", lines: ["41 event names"], tone: "slate", titleSize: 13 });
 
   d.arrow("user", "mode", { from: "bottom", to: "top" });
   d.arrow("mode", "as", { from: "bottom", to: "top" });
@@ -441,12 +431,12 @@ PB.fig("wiring", function (d) {
   d.arrow("ai", "agent", { from: "bottom", to: "top", label: "AssistantMessageEvent", labelDy: 10 });
   d.arrow("agent", "tools", { from: "bottom", to: "top", label: "execute" });
   d.arrow("tools", "agent", { from: "top", to: "bottom", label: "ToolResultMessage" });
-  d.arrow("as", "mode", { from: "top", to: "bottom", label: "AgentSessionEvent" });
+  d.arrow("as", "mode", { from: "top", to: "bottom", label: "session events" });
   d.arrow("mode", "tui", { from: "right", to: "left", label: "render" });
   d.arrow("tui", "user", { from: "left", to: "right" });
-  d.arrow("as", "tree", { from: "right", to: "left", label: "Persist" });
-  d.arrow("ext", "as", { from: "top", to: "right", dashed: true, label: "Register tools/commands/hooks" });
-  d.arrow("tree", "agent", { from: "bottom", to: "right", dashed: true, label: "buildContext" });
+  d.arrow("as", "tree", { from: "right", to: "left", label: "persist" });
+  d.arrow("ext", "as", { from: "top", to: "right", dashed: true, label: "register tools/commands/hooks" });
+  d.arrow("tree", "agent", { from: "bottom", to: "right", dashed: true, label: "rebuild context" });
 });
 </script>
 </body>

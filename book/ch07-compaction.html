@@ -18,51 +18,71 @@
   <p class="chapter-sub">压缩不是删除历史，而是往会话树里插入一个摘要节点——让有限的窗口装得下无限的任务</p>
 </header>
 
-<h2 id="window">有限的窗口，无限的任务</h2>
+<h2 id="window">搬家了的压缩器</h2>
 
-<p>每个模型都有一个上下文窗口——一次能"看到"的 token 上限。但真实的编码任务往往很长：读几十个文件、跑几十次命令、来回讨论几十轮。转录会膨胀，迟早撞上那堵墙。撞上之后怎么办？</p>
+<p>先补一句上一章的尾巴：AgentHarness 被请出 pi-agent-core 时，并不是所有东西都跟着搬走了——<strong>压缩留下来了，而且搬进了产品层</strong>。它的家在 <code>packages/coding-agent/src/core/compaction/</code>：三个文件，<code>compaction.ts</code>（1100 行）、<code>branch-summarization.ts</code>、<code>utils.ts</code>，加起来不到 1700 行。文件头的注释说得很直白：这里只放<strong>纯函数</strong>，I/O 归 SessionManager 管，压缩完之后会话重新加载。</p>
 
-<p>综合体路线的回答是"四层压缩"——snip、microcompact、collapse、autocompact，从轻到重逐级触发，外加 circuit breaker 防止无限重试。那是一个潜艇式的复杂系统。</p>
+<p>为什么这值得单独说一句？因为它印证了上一章的主题：<strong>压缩从来不属于 Agent 核心</strong>。旧的 AgentHarness 把它收编进 core，v1.x 把它搬回了产品层——「有限窗口怎么办」是编码 Agent 产品的问题，不是 agent loop 的问题。核心只管把消息序列发出去、把回复收回来；「发哪些消息」由产品层决定，压缩只是决定方式之一。</p>
 
-<p>Pi Agent 的回答简单得多，却有一个独特的 twists：<strong>压缩不删除历史。</strong> 回忆第 5 章：转录是一棵不可变的树。压缩不是从树里删节点，而是往树里<em>插入</em>一个摘要节点（<code>CompactionEntry</code>）。原始历史完好无损地留在树上——压缩只改变"发给模型的上下文视图"。这让压缩成为一个<strong>可逆的视图变换</strong>：用户可以回到压缩点之前，重新展开那段历史。</p>
+<p>机制本身没变，而且依然是全书最优雅的设计之一：<strong>压缩不删除历史。</strong> 回忆第 5 章：转录是一棵不可变的树。压缩不是从树里删节点，而是往树里<em>插入</em>一个摘要节点（<code>CompactionEntry</code>）。原始历史完好无损地留在树上——压缩只改变「发给模型的上下文视图」。这让压缩成为一个<strong>可逆的视图变换</strong>：用户可以回到压缩点之前，重新展开那段历史。</p>
 
-<p>本章拆解这个机制：何时压缩、在哪里切、摘要怎么写、以及它如何与那棵树咬合。</p>
+<p>本章拆解这个机制：何时压缩、在哪里切、摘要怎么写、以及它如何与那棵树咬合。你会看到一些 v1.x 的新面孔——会话投影（projection）、上下文编辑（context edit）——它们让压缩与「不删任何东西」的承诺咬合得更紧了。</p>
 
 <hr class="sep">
 
-<h2 id="when">何时压缩：阈值与估算</h2>
+<h2 id="when">何时压缩：三条入口</h2>
 
-<p>压缩的触发判断是一个简单的不等式。<code>shouldCompact</code>（<code>packages/agent/src/harness/compaction/compaction.ts</code>）：</p>
+<p>压缩的触发判断仍然是一个简单的不等式。<code>shouldCompact</code>（<code>packages/coding-agent/src/core/compaction/compaction.ts</code>，下同）：</p>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/compaction/compaction.ts">export function shouldCompact(contextTokens: number, contextWindow: number, settings: CompactionSettings): boolean {
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/compaction/compaction.ts">export function shouldCompact(contextTokens: number, contextWindow: number, settings: CompactionSettings): boolean {
 	if (!settings.enabled) return false;
 	return contextTokens &gt; contextWindow - settings.reserveTokens;
 }</pre>
 
-<p>当估算的上下文 token 数超过"窗口大小减去预留空间"时，就该压缩了。默认设置（<code>DEFAULT_COMPACTION_SETTINGS</code>）：</p>
+<p>当估算的上下文 token 数超过「窗口大小减去预留空间」时，就该压缩了。默认设置（<code>DEFAULT_COMPACTION_SETTINGS</code>）：</p>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/compaction/compaction.ts">export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/compaction/compaction.ts">export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
 	enabled: true,
-	reserveTokens: 16384,   // 为摘要提示词和输出预留
+	reserveTokens: 16384,   // 为摘要生成与输出预留
 	keepRecentTokens: 20000, // 压缩后大约保留多少近期 token
 };</pre>
 
+<p>v1.x 的变化在<strong>入口</strong>上。<code>AgentSession</code>（<code>src/core/agent-session.ts</code>）里压缩有三条进入路径：</p>
+
 <ul>
-<li><code>reserveTokens</code>（16,384）：在窗口顶部预留的空间，给摘要生成那次模型调用用，也作为安全边际。</li>
-<li><code>keepRecentTokens</code>（20,000）：压缩后希望保留的近期上下文量——切点选择围绕这个预算展开。</li>
+<li><strong>手动</strong>：用户敲 <code>/compact</code>，进入 <code>AgentSession.compact()</code>。它会先中止当前 agent 操作，且<strong>永不重试</strong>被打断的那一轮。</li>
+<li><strong>阈值（事前）</strong>：每次准备发 prompt 之前，<code>_compactBeforeNextAssistantResponse()</code> 检查当前会话投影是否已经越线——这能抓住「上一轮响应被中止、token 账本没更新」的情况。</li>
+<li><strong>响应后检查</strong>：每条助手响应回来后，<code>_checkCompaction()</code> 依次判断三种情况。</li>
 </ul>
+
+<p>第三种情况值得展开，因为它是 v1.x 里压缩最有产品味的部分。<code>_checkCompaction()</code> 的注释列了三种自动场景：</p>
+
+<ol>
+<li><strong>溢出 + 重试</strong>：模型报 context-overflow 错误（或可恢复的 length 截断）。此时先把失败的那条助手消息从上下文里持久化地省略掉（omit），压缩，然后<strong>重试这一轮一次</strong>。只给一次机会——<code>_overflowRecoveryAttempted</code> 标志保证「压缩-重试」不会变成无限循环，第二次再失败就报错让用户换大窗口模型。</li>
+<li><strong>溢出 + 不重试</strong>：响应其实成功了，但用量已经越过配置的窗口。压缩，但保留已完成的响应（agent loop 无法从「完成的响应」继续）。</li>
+<li><strong>阈值 + 不重试</strong>：正常路径。用量（真实的或估算的）越过阈值，压缩，不打断任何东西。</li>
+</ol>
+
+<p>还有一个防误触发的细节：<code>_checkCompaction()</code> 会跳过<strong>时间戳早于最新压缩边界</strong>的助手消息。没有这条，压缩刚结束、旧消息里那份「压缩前的巨大 usage」就会立刻再次触发压缩——账本被自己戳爆了。</p>
 
 <h3 id="estimate">token 估算：以权威用量为锚</h3>
 
-<p>判断"现在有多少 token"本身是个难题——你不可能每次都把整个转录发给模型去精确计数。<code>estimateContextTokens</code> 用了一个聪明的混合策略：</p>
+<p>判断「现在有多少 token」本身是个难题——你不可能每次都把整个转录发给模型去精确计数。<code>estimateContextTokens</code> 用了一个聪明的混合策略：</p>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/compaction/compaction.ts">export function estimateContextTokens(messages: AgentMessage[]): ContextUsageEstimate {
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/compaction/compaction.ts">export function estimateContextTokens(messages: AgentMessage[]): ContextUsageEstimate {
 	const usageInfo = getLastAssistantUsageInfo(messages);
 	if (!usageInfo) {
 		// 没有任何权威用量：全部用启发式估算
 		let estimated = 0;
-		for (const message of messages) estimated += estimateTokens(message);
-		return { tokens: estimated, usageTokens: 0, trailingTokens: estimated, lastUsageIndex: null };
+		for (const message of messages) {
+			estimated += estimateTokens(message);
+		}
+		return {
+			tokens: estimated,
+			usageTokens: 0,
+			trailingTokens: estimated,
+			lastUsageIndex: null,
+		};
 	}
 	// 有权威用量：用它做锚，只估算锚点之后的新增消息
 	const usageTokens = calculateContextTokens(usageInfo.usage);
@@ -70,28 +90,19 @@
 	for (let i = usageInfo.index + 1; i &lt; messages.length; i++) {
 		trailingTokens += estimateTokens(messages[i]);
 	}
-	return { tokens: usageTokens + trailingTokens, usageTokens, trailingTokens, lastUsageIndex: usageInfo.index };
+	return {
+		tokens: usageTokens + trailingTokens,
+		usageTokens,
+		trailingTokens,
+		lastUsageIndex: usageInfo.index,
+	};
 }</pre>
 
-<p>关键洞见：最近一次助手响应的 <code>usage</code> 字段是<strong>权威</strong>的——它是提供商真实报告的、包含那条消息为止整个上下文的 token 数。于是估算变成"权威锚点 + 锚点之后的启发式增量"。误差被限制在"最近一轮新增的内容"，而不是累积整个对话。这比从头估算整个转录精确得多。</p>
+<p>关键洞见：最近一次助手响应的 <code>usage</code> 字段是<strong>权威</strong>的——它是提供商真实报告的、包含那条消息为止整个上下文的 token 数。于是估算变成「权威锚点 + 锚点之后的启发式增量」。误差被限制在「最近一轮新增的内容」，而不是累积整个对话。取用量时会跳过 <code>aborted</code>、<code>error</code> 和全零 usage 的消息——它们没有有效的账本数据。</p>
 
-<p>锚点不存在时（比如会话刚开始），退回到纯启发式 <code>estimateTokens</code>——一个保守的"字符数 / 4"估算，图片按 <code>ESTIMATED_IMAGE_CHARS = 4800</code> 字符计：</p>
+<p>锚点不存在时（比如会话刚开始），退回到纯启发式 <code>estimateTokens</code>——一个保守的「字符数 / 4」估算，图片按 <code>ESTIMATED_IMAGE_CHARS = 4800</code> 字符计；<code>!!</code> 命令输出（不进 LLM 上下文的那类）直接按 0 计。</p>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/compaction/compaction.ts">export function estimateTokens(message: AgentMessage): number {
-	let chars = 0;
-	switch (message.role) {
-		case "user":
-			chars = estimateTextAndImageContentChars(message.content);
-			return Math.ceil(chars / 4);
-		case "assistant":
-			// 累加 text、thinking、toolCall（名字 + 参数 JSON）的字符
-			return Math.ceil(chars / 4);
-		// ... toolResult, bashExecution, branchSummary, compactionSummary
-	}
-	return 0;
-}</pre>
-
-<p><code>calculateContextTokens(usage)</code> 则从权威用量里取总数：<code>usage.totalTokens || usage.input + usage.output + usage.cacheRead + usage.cacheWrite</code>。</p>
+<p>v1.x 加了 <code>estimateProjectedContextTokens</code>，处理一个更刁钻的问题：<strong>锚点可能是陈旧的</strong>。如果最近一次 context edit（后面会讲）或压缩发生在用量快照之后，那份 usage 反映的是「编辑前的大上下文」，直接拿来用会误判。这个函数会检查锚点条目之后有没有「使其失效」的编辑，有就放弃锚点、退回纯估算。</p>
 
 <hr class="sep">
 
@@ -101,151 +112,117 @@
 
 <h3 id="valid-cuts">合法的切点</h3>
 
-<p>不是任何位置都能切。<code>findValidCutPoints</code> 筛选出合法的切点：</p>
+<p>不是任何位置都能切。哪些消息边界可以切，由 <code>isCutPointMessage</code> 说了算：</p>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/compaction/compaction.ts">function findValidCutPoints(entries: SessionTreeEntry[], startIndex: number, endIndex: number): number[] {
-	const cutPoints: number[] = [];
-	for (let i = startIndex; i &lt; endIndex; i++) {
-		const entry = entries[i];
-		switch (entry.type) {
-			case "message": {
-				const role = entry.message.role;
-				switch (role) {
-					case "bashExecution":
-					case "custom":
-					case "branchSummary":
-					case "compactionSummary":
-					case "user":
-					case "assistant":
-						cutPoints.push(i); // 这些消息边界可以切
-						break;
-					case "toolResult":
-						break; // 工具结果不能作为切点
-				}
-				break;
-			}
-			// 配置变更条目（model_change 等）不是切点
-		}
-		if (entry.type === "branch_summary" || entry.type === "custom_message") cutPoints.push(i);
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/compaction/compaction.ts">function isCutPointMessage(message: AgentMessage): boolean {
+	switch (message.role) {
+		case "user":
+		case "assistant":
+		case "bashExecution":
+		case "custom":
+		case "branchSummary":
+		case "compactionSummary":
+			return true;
+		case "toolResult":
+			return false;
 	}
-	return cutPoints;
+	return false;
 }</pre>
 
-<p>注意 <code>toolResult</code> <strong>不能</strong>作为切点。为什么？因为协议要求每个 <code>tool_use</code> 后面必须跟着对应的 <code>tool_result</code>（第 3 章的"孤立工具结果"问题）。如果在工具调用和它的结果之间切开，保留的后半段就会以一个孤立的 <code>toolResult</code> 开头，提供商会拒绝。把切点限制在 user/assistant 等消息边界，保证了切开后的两半各自都是合法的对话片段。</p>
+<p>注意 <code>toolResult</code> <strong>不能</strong>作为切点。为什么？因为协议要求每个 <code>tool_use</code> 后面必须跟着对应的 <code>tool_result</code>（第 3 章的「孤立工具结果」问题）。如果在工具调用和它的结果之间切开，保留的后半段就会以一个孤立的 <code>toolResult</code> 开头，提供商会拒绝。<code>findValidCutPoints</code> 把这条规则铺到整个条目序列上：跳过 compaction 条目，凡是能投影出「可切消息」的条目都算候选。</p>
 
 <h3 id="backward-budget">从尾部倒推预算</h3>
 
-<p><code>findCutPoint</code> 从尾部往前累积 token，直到达到 <code>keepRecentTokens</code> 预算，然后选那个位置之后最近的合法切点：</p>
+<p><code>findCutPoint</code> 从尾部往前累积 token，直到达到 <code>keepRecentTokens</code> 预算：</p>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/compaction/compaction.ts">export function findCutPoint(entries, startIndex, endIndex, keepRecentTokens): CutPointResult {
-	const cutPoints = findValidCutPoints(entries, startIndex, endIndex);
-	if (cutPoints.length === 0) {
-		return { firstKeptEntryIndex: startIndex, turnStartIndex: -1, isSplitTurn: false };
-	}
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/compaction/compaction.ts">	// Walk backwards from newest, accumulating estimated message sizes
 	let accumulatedTokens = 0;
-	let cutIndex = cutPoints[0];
+	let cutIndex = cutPoints[0]; // Default: keep from first message (not header)
 
-	// 从尾部往前累积，直到达到 keepRecentTokens
 	for (let i = endIndex - 1; i &gt;= startIndex; i--) {
 		const entry = entries[i];
-		if (entry.type !== "message") continue;
-		accumulatedTokens += estimateTokens(entry.message);
+		const messageTokens = sessionEntryToContextMessages(entry).reduce(
+			(sum, message) =&gt; sum + estimateTokens(message),
+			0,
+		);
+		if (messageTokens === 0) continue;
+		accumulatedTokens += messageTokens;
+
+		// Check if we've exceeded the budget
 		if (accumulatedTokens &gt;= keepRecentTokens) {
-			// 找到这个位置之后最近的合法切点
-			for (let c = 0; c &lt; cutPoints.length; c++) {
-				if (cutPoints[c] &gt;= i) { cutIndex = cutPoints[c]; break; }
-			}
+			// 优先取该位置之后最近的合法切点
+			cutIndex = cutPoints.find((candidate) =&gt; candidate &gt;= i) ?? cutPoints[cutPoints.length - 1];
 			break;
 		}
-	}
-	// 往前微调，避免切在 compaction 或 message 之前的"空档"
-	while (cutIndex &gt; startIndex) {
-		const prevEntry = entries[cutIndex - 1];
-		if (prevEntry.type === "compaction" || prevEntry.type === "message") break;
-		cutIndex--;
-	}
-	const cutEntry = entries[cutIndex];
-	const isUserMessage = cutEntry.type === "message" && cutEntry.message.role === "user";
-	const turnStartIndex = isUserMessage ? -1 : findTurnStartIndex(entries, cutIndex, startIndex);
-	return {
-		firstKeptEntryIndex: cutIndex,
-		turnStartIndex,
-		isSplitTurn: !isUserMessage && turnStartIndex !== -1,
-	};
-}</pre>
+	}</pre>
 
-<p>逻辑是：从最新的消息往前数，数到累计约 20,000 token 为止，然后对齐到最近的合法切点。这样保留的尾部大约是 <code>keepRecentTokens</code> 大小，切点之前的进摘要。</p>
+<p>然后向前微调：如果切点前面挨着不影响上下文的元数据条目（比如 label），就把切点挪过去，把它们一起保留——反正它们不占模型的上下文。</p>
 
 <h3 id="split-turn">split-turn：切在一轮中间</h3>
 
-<p>有一个微妙的情况：切点可能落在<strong>一轮对话的中间</strong>——比如一个用户请求触发了 10 次工具调用，切点恰好切在这 10 次调用的第 5 次之后。这时切点之后的"保留尾部"会以一个没有上下文的工具结果开头，模型会困惑。</p>
+<p>有一个微妙的情况：切点可能落在<strong>一轮对话的中间</strong>——比如一个用户请求触发了 10 次工具调用，切点恰好切在第 5 次之后。这时保留尾部会以一个「没有开头的工具调用」开场，模型会困惑。</p>
 
-<p><code>findCutPoint</code> 通过 <code>isSplitTurn</code> 标志检测这种情况：如果切点不是 user 消息，它会用 <code>findTurnStartIndex</code> 往前找到这一轮的起点（发起这轮的 user 消息）。<code>isSplitTurn: true</code> 意味着"切点把一轮切成了两半"。</p>
+<p><code>findCutPoint</code> 通过 <code>isSplitTurn</code> 标志检测这种情况：如果切点不是「轮次起点」消息（user、bashExecution 等），就用 <code>findTurnStartIndex</code> 往前找到这一轮的起点。<code>isSplitTurn: true</code> 意味着「切点把一轮切成了两半」。</p>
 
-<p>这种情况需要特殊处理——保留的尾部（一轮的后半）需要一段"前半发生了什么"的额外说明。我们马上会看到 <code>compact</code> 如何用一个独立的"turn prefix 摘要"来解决它。</p>
+<p>还有个更细的补丁，注释里写得清楚：一段「恢复尝试」及其省略编辑在上下文里是不可见的。如果切点之后正好跟着这样一段「只有被省略的助手尝试」的封闭后缀，切点会向前推进一格——不然保留尾部会以一段空无一物的区域开场。这类边缘情况的堆积，恰好说明这套机制是被真实会话反复磨出来的。</p>
 
 <hr class="sep">
 
 <h2 id="prepare">准备：<code>prepareCompaction</code></h2>
 
-<p><code>prepareCompaction</code> 把切点决策转化成一个 <code>CompactionPreparation</code>——压缩所需的一切输入：</p>
+<p>v1.x 的准备工作多了一步：<strong>投影</strong>。会话条目不再直接当消息用——<code>buildSessionProjection</code>（第 5 章讲过）把路径上的每个条目投影成「模型可见的消息」，并应用最新的 context edit（隐藏或替换某条历史消息的内容）。压缩的切点计算整个建立在投影之上，因为「要摘要什么」取决于「模型看到了什么」，而不是「树上记了什么」。</p>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/compaction/compaction.ts">export function prepareCompaction(pathEntries, settings): Result&lt;CompactionPreparation | undefined, CompactionError&gt; {
-	// 如果路径为空，或最后一个条目已经是 compaction，无需压缩
-	if (pathEntries.length === 0 || pathEntries[pathEntries.length - 1].type === "compaction") {
-		return ok(undefined);
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/compaction/compaction.ts">export function prepareCompaction(
+	pathEntries: SessionEntry[],
+	settings: CompactionSettings,
+): CompactionPreparation | undefined {
+	if (pathEntries.length &gt; 0 &amp;&amp; pathEntries[pathEntries.length - 1].type === "compaction") {
+		return undefined; // 最后一个条目已是压缩，无需再压
 	}
 
-	// 找到上一个 compaction（用于迭代更新摘要）
-	let prevCompactionIndex = -1;
-	for (let i = pathEntries.length - 1; i &gt;= 0; i--) {
-		if (pathEntries[i].type === "compaction") { prevCompactionIndex = i; break; }
-	}
-	let previousSummary: string | undefined;
-	let boundaryStart = 0;
-	if (prevCompactionIndex &gt;= 0) {
-		previousSummary = (pathEntries[prevCompactionIndex] as CompactionEntry).summary;
-		// 边界从上次压缩的 firstKeptEntry 开始
-		// ...
-	}
+	const projection = buildSessionProjection(pathEntries);
+	const projectedEntries = projection.entries;
+	// 找到最近一次「有消息贡献」的压缩条目，取它的摘要做增量更新
+	const prevCompactionIndex = projectedEntries.findIndex(
+		(entry) =&gt; entry.sourceEntry.type === "compaction" &amp;&amp; entry.messages.length &gt; 0,
+	);
+	// ...previousSummary / boundaryStart...
 
-	const tokensBefore = estimateContextTokens(buildSessionContext(pathEntries).messages).tokens;
-	const cutPoint = findCutPoint(pathEntries, boundaryStart, pathEntries.length, settings.keepRecentTokens);
-	const firstKeptEntryId = pathEntries[cutPoint.firstKeptEntryIndex].id;
+	const tokensBefore = estimateProjectedContextTokens(projection, pathEntries).tokens;
+	const cutPoint = findProjectedCutPoint(projectedEntries, boundaryStart, boundaryEnd, settings.keepRecentTokens);
 
-	// 三段消息：
 	const historyEnd = cutPoint.isSplitTurn ? cutPoint.turnStartIndex : cutPoint.firstKeptEntryIndex;
-	const messagesToSummarize = []; // 边界 → historyEnd：进主摘要
-	const turnPrefixMessages = [];  // turnStart → 切点：split-turn 的前半，单独摘要
-	const retainedTail = [];        // 切点 → 末尾：保留原文
-
-	const fileOps = extractFileOperations(messagesToSummarize, pathEntries, prevCompactionIndex);
-
-	return ok({ firstKeptEntryId, messagesToSummarize, turnPrefixMessages, retainedTail, isSplitTurn, tokensBefore, previousSummary, fileOps, settings });
+	const messagesToSummarize = projectedEntries
+		.slice(boundaryStart, historyEnd)
+		.flatMap(getMessagesFromProjectedEntryForCompaction);
+	const turnPrefixMessages = cutPoint.isSplitTurn
+		? projectedEntries
+				.slice(cutPoint.turnStartIndex, cutPoint.firstKeptEntryIndex)
+				.flatMap(getMessagesFromProjectedEntryForCompaction)
+		: [];
+	// ...fileOps...
 }</pre>
 
-<p>它把路径切成三段：</p>
+<p>它把路径切成三段（<code>CompactionPreparation</code>）：</p>
 
 <figure class="fig">
   <div class="fig-box"><canvas data-fig="segments" data-w="1020" data-h="440"></canvas></div>
-  <figcaption>图 1：准备压缩时把路径切成三段——主摘要、split-turn 的前缀摘要与保留原文的尾部。</figcaption>
+  <figcaption>图 1：压缩前的路径三分——中间段进主摘要，被切开的那轮前半单独摘要，尾部原文保留。</figcaption>
 </figure>
 
 <ul>
-<li><strong><code>messagesToSummarize</code></strong>：从边界到切点（或 split-turn 的轮次起点）的消息，将被压缩进主摘要。</li>
+<li><strong><code>messagesToSummarize</code></strong>：从边界（上次压缩点或会话起点）到切点（或 split-turn 的轮次起点）的消息，进主摘要。</li>
 <li><strong><code>turnPrefixMessages</code></strong>：仅 split-turn 时有——被切开的那一轮的前半段，需要单独摘要。</li>
-<li><strong><code>retainedTail</code></strong>：切点之后的近期消息，保留原文，直接存在压缩条目上。</li>
+<li><strong>保留尾部</strong>：切点之后的近期消息，原文保留（不在这个结构里传，由 <code>firstKeptEntryId</code> 在树上定位）。</li>
 </ul>
 
-<p>注意 <code>previousSummary</code>：如果之前已经压缩过，这次压缩不是从零开始，而是<strong>在上次摘要的基础上增量更新</strong>——这是一个重要的优化，我们下面会看到。</p>
-
-<p><code>fileOps</code> 则提取这段历史里读过的、改过的文件（<code>extractFileOperations</code>），存进压缩条目的 <code>details</code>。于是压缩后的上下文依然"记得"动过哪些文件——<code>CompactionDetails { readFiles, modifiedFiles }</code>。</p>
+<p>两个细节。其一，<code>previousSummary</code>：如果之前压缩过，这次不是从零开始，而是<strong>在上次摘要基础上增量更新</strong>——第二次压缩只读「上次摘要 + 新增消息」，成本不随会话长度线性涨。其二，<code>fileOps</code>：从要摘要的消息里提取读过的、改过的文件（<code>extractFileOperations</code>），还会从上次压缩的 details 里继承——文件足迹是<strong>累积</strong>的。v1.x 还多认一种来源：codemode 脚本发起的工具调用记录在脚本结果的 <code>nestedCalls</code> 里，同样会被提取。压缩后模型依然「记得」自己动过哪些文件。</p>
 
 <hr class="sep">
 
 <h2 id="summarizing">摘要怎么写：结构化提示词</h2>
 
-<p>摘要的质量决定了压缩后 agent 还能不能接着干活。Pi Agent 用一个高度结构化的提示词来约束摘要格式。系统提示词（<code>SUMMARIZATION_SYSTEM_PROMPT</code>）先把模型钉死在"只输出摘要"的角色上：</p>
+<p>摘要的质量决定了压缩后 agent 还能不能接着干活。Pi 用一个高度结构化的提示词约束摘要格式。系统提示词（<code>SUMMARIZATION_SYSTEM_PROMPT</code>，<code>compaction/utils.ts</code>）先把模型钉死在「只输出摘要」的角色上：</p>
 
 <blockquote>
 <p>You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.</p>
@@ -255,16 +232,19 @@
 <p>然后用户提示词（<code>SUMMARIZATION_PROMPT</code>）规定了精确的输出格式：</p>
 
 <pre class="code" data-lang="text">## Goal
-[What is the user trying to accomplish?]
+[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]
 
 ## Constraints &amp; Preferences
 - [Any constraints, preferences, or requirements mentioned by user]
+- [Or "(none)" if none were mentioned]
 
 ## Progress
 ### Done
 - [x] [Completed tasks/changes]
+
 ### In Progress
 - [ ] [Current work]
+
 ### Blocked
 - [Issues preventing progress, if any]
 
@@ -276,149 +256,169 @@
 
 ## Critical Context
 - [Any data, examples, or references needed to continue]
+- [Or "(none)" if not applicable]
 
 Keep each section concise. Preserve exact file paths, function names, and error messages.</pre>
 
-<p>这个格式的设计很讲究。它不是"把对话缩写成一段话"，而是把对话<strong>重构成一份交接文档</strong>——目标、约束、进度（已完成/进行中/受阻）、关键决策、下一步、关键上下文。最后一句"Preserve exact file paths, function names, and error messages"尤其关键：摘要可以丢失措辞，但不能丢失精确的标识符，因为接下来的工作要靠它们。</p>
+<p>这个格式不是「把对话缩写成一段话」，而是把对话<strong>重构成一份交接文档</strong>——目标、约束、进度、关键决策、下一步、关键上下文。最后一句「Preserve exact file paths, function names, and error messages」尤其关键：摘要可以丢失措辞，但不能丢失精确的标识符，因为接下来的工作要靠它们。</p>
+
+<h3 id="serialize">先把历史序列化成文本</h3>
+
+<p>v1.x 的一个值得注意的做法：待摘要的历史<strong>不作为消息列表发送，而是序列化成纯文本</strong>，包在 <code>&lt;conversation&gt;</code> 标签里（<code>serializeConversation</code>，<code>compaction/utils.ts</code>）。为什么？源码注释说了：防止模型把它当成一段要续写的对话。三条序列化规则：</p>
+
+<ul>
+<li>工具结果截断到 <code>TOOL_RESULT_MAX_CHARS = 2000</code> 字符——摘要不需要完整的大输出。</li>
+<li><strong>thinking 完全省略</strong>。注释给的理由很实在：提供商返回的 thinking 摘要与真实推理有出入，且重放的 thinking 常常本就不在模型的活跃上下文里——把它带上，可能让摘要请求比它要摘要的上下文还大。</li>
+<li>工具调用压成一行 <code>name(arg=value, ...)</code>。</li>
+</ul>
+
+<p>留下的只有「发生了什么」：用户说了什么、助手答了什么、调了哪些工具、结果长什么样。</p>
 
 <h3 id="iterative-update">迭代更新：<code>UPDATE_SUMMARIZATION_PROMPT</code></h3>
 
-<p>如果已有 <code>previousSummary</code>（之前压缩过），就用 <code>UPDATE_SUMMARIZATION_PROMPT</code> 代替。它把旧摘要放在 <code>&lt;previous-summary&gt;</code> 标签里，要求模型<strong>增量更新</strong>而非重写：</p>
+<p>如果已有 <code>previousSummary</code>，就换用更新提示词。它把旧摘要放在 <code>&lt;previous-summary&gt;</code> 标签里，要求增量更新而非重写：</p>
 
 <blockquote>
 <p>Update the existing structured summary with new information. RULES:</p>
 <p>- PRESERVE all existing information from the previous summary</p>
 <p>- ADD new progress, decisions, and context from the new messages</p>
 <p>- UPDATE the Progress section: move items from "In Progress" to "Done" when completed</p>
+<p>- UPDATE "Next Steps" based on what was accomplished</p>
 <p>- PRESERVE exact file paths, function names, and error messages</p>
+<p>- If something is no longer relevant, you may remove it</p>
 </blockquote>
 
-<p>这避免了"每次压缩都把整个历史重新摘要一遍"的浪费。第二次压缩时，模型只需要读"上次摘要 + 上次之后新增的消息"，而不是"全部原始历史"。压缩的成本因此不会随会话长度线性增长。</p>
+<h3 id="generation">生成与验收</h3>
 
-<h3 id="generation">生成：<code>generateSummaryWithUsage</code></h3>
+<p>实际的 LLM 调用收口在 <code>completeSummarization</code>——所有压缩与分支摘要调用共享的唯一咽喉点。它做两件事：</p>
 
-<p>实际的生成调用（<code>generateSummaryWithUsage</code>）有几个细节：</p>
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/compaction/compaction.ts">	// 一次性摘要不写缓存；无调用方 session id 时用新的路由 id
+	const requestOptions: SimpleStreamOptions = {
+		...options,
+		cacheRetention: "none",
+		sessionId: options.sessionId ?? uuidv7(),
+	};
+	const produce = async (): Promise&lt;AssistantMessage&gt; =&gt;
+		streamFn
+			? (await streamFn(model, context, requestOptions)).result()
+			: completeSimple(model, context, requestOptions);
+	return retryAssistantCall(produce, retry, requestOptions.signal, callbacks);</pre>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/compaction/compaction.ts">const maxTokens = Math.min(
-	Math.floor(0.8 * reserveTokens),
-	model.maxTokens &gt; 0 ? model.maxTokens : Number.POSITIVE_INFINITY,
-);
-// ...
-const response = await completeSimpleWithRetries(models, model, {
-	systemPrompt: SUMMARIZATION_SYSTEM_PROMPT,
-	messages: summarizationMessages,
-}, completionOptions, retry, callbacks);</pre>
+<p>隔离路由的理由和旧版一样：摘要请求的内容跟正常对话的 prompt 前缀完全不同，为它写 prompt cache 是浪费。外面套的 <code>retryAssistantCall</code>（第 2 章的助手级重试）让摘要生成对临时的流断开有韧性——确定性错误和中止立即返回，不浪费重试。</p>
 
-<ul>
-<li><strong>输出上限</strong>：<code>maxTokens</code> 取 <code>0.8 * reserveTokens</code> 和模型上限的较小值——摘要输出被约束在预留空间内，不会自己撑爆窗口。</li>
-<li><strong>隔离的请求</strong>：<code>completeSimpleWithRetries</code> 给摘要调用一个全新的 <code>sessionId</code> 和 <code>cacheRetention: "none"</code>：</li>
-</ul>
+<p>生成之后还有一道<strong>验收</strong>，这是旧版没有强调的。<code>getSummarizationFailure</code> 检查响应的终止原因：</p>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/compaction/compaction.ts">export async function completeSimpleWithRetries(models, model, context, options, retry?, callbacks?) {
-	// 摘要是独立请求：隔离路由，避免写入无法复用的缓存
-	const requestOptions = { ...options, cacheRetention: "none", sessionId: uuidv7() };
-	return retryAssistantCall(() =&gt; models.completeSimple(model, context, requestOptions), retry, requestOptions.signal, callbacks);
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/compaction/compaction.ts">export function getSummarizationFailure(response: AssistantMessage, label: string): string | undefined {
+	if (response.stopReason === "error") {
+		return `${label} failed: ${response.errorMessage || "Unknown error"}`;
+	}
+	if (response.stopReason === "length") {
+		return `${label} failed: generation hit the token cap and the summary is incomplete`;
+	}
+	return undefined;
 }</pre>
 
-<p>为什么隔离？因为摘要请求的内容（序列化的历史 + 摘要提示词）跟正常对话的 prompt 前缀完全不同，为它写 prompt cache 是浪费——那个缓存永远不会被复用。用 fresh sessionId + no cache，避免污染主对话的缓存统计。它还套了 <code>retryAssistantCall</code>（第 2 章的助手级重试），让摘要生成对临时失败有韧性。</p>
+<p>注释一语道破：<strong>length 截断的摘要是不完整的文本，绝不能成为一个会话检查点</strong>。生成会宁缺毋滥地失败，而不是把半份摘要写进树里。此外，如果摘要响应里出现了工具调用，直接抛错——摘要模型不许调工具。另外，输出上限用的是模型自身的输出限制（<code>generateSummaryWithUsage</code> 的注释标明 <code>_reserveTokens</code> 参数已废弃保留）——摘要不再被 <code>reserveTokens</code> 掐着脖子限长。</p>
 
 <hr class="sep">
 
 <h2 id="compact">落地：<code>compact</code> 与 split-turn</h2>
 
-<p><code>compact</code> 把准备和生成串起来，产出最终的 <code>CompactionResult</code>：</p>
-
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/compaction/compaction.ts">export async function compact(preparation, models, model, customInstructions?, signal?, thinkingLevel?, retry?, callbacks?): Promise&lt;Result&lt;CompactionResult, CompactionError&gt;&gt; {
-	const { firstKeptEntryId, messagesToSummarize, turnPrefixMessages, retainedTail, isSplitTurn, tokensBefore, previousSummary, fileOps, settings } = preparation;
-
-	let summary: string;
-	let summaryUsage: Usage;
-
-	if (isSplitTurn &amp;&amp; turnPrefixMessages.length &gt; 0) {
-		// split-turn：先摘要历史，再单独摘要这一轮的前半
-		let historyText = "No prior history.";
-		if (messagesToSummarize.length &gt; 0) {
-			const historyResult = await generateSummaryWithUsage(messagesToSummarize, ...);
-			if (!historyResult.ok) return err(historyResult.error);
-			historyText = historyResult.value.text;
-		}
-		const turnPrefixResult = await generateTurnPrefixSummary(turnPrefixMessages, ...);
-		if (!turnPrefixResult.ok) return err(turnPrefixResult.error);
-		summary = `${historyText}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult.value.text}`;
-		summaryUsage = combineUsage(...);
-	} else {
-		// 普通情况：一次摘要
-		const summaryResult = await generateSummaryWithUsage(messagesToSummarize, ...);
-		if (!summaryResult.ok) return err(summaryResult.error);
-		summary = summaryResult.value.text;
-		summaryUsage = summaryResult.value.usage;
-	}
-	// 返回 { summary, firstKeptEntryId, tokensBefore, usage, retainedTail, details: fileOps }
-}</pre>
-
-<p>split-turn 的处理是亮点：当切点把一轮切成两半，<code>compact</code> 会做<strong>两次</strong>摘要——一次是常规的历史摘要（<code>SUMMARIZATION_PROMPT</code>），一次是专门的"轮次前缀摘要"（<code>TURN_PREFIX_SUMMARIZATION_PROMPT</code>），后者用另一个格式：</p>
+<p><code>compact</code> 把准备和生成串起来，产出 <code>CompactionResult</code>。split-turn 时它会做<strong>两次</strong>摘要——先常规历史摘要（<code>SUMMARIZATION_PROMPT</code>），再专门摘要被切开那一轮的前半（<code>TURN_PREFIX_SUMMARIZATION_PROMPT</code>）：</p>
 
 <blockquote>
-<p>This is the PREFIX of a turn that was too large to keep. The SUFFIX (recent work) is retained.</p>
-<p>## Original Request / ## Early Progress / ## Context for Suffix</p>
+<p>The messages above are earlier context from an ongoing conversation. Later messages are stored separately and do not need to be reconstructed.</p>
+<p>## Original Request / ## Progress So Far / ## Context Needed to Continue</p>
+<p>Only summarize information explicitly present above. Do not infer or recreate later messages.</p>
 </blockquote>
 
-<p>然后把两段拼起来。这样保留的尾部（一轮的后半）就有了一段"前半发生了什么"的说明，模型不会看到一个没头没尾的工具结果。</p>
+<p>两段用一条分隔线和 <code>**Turn Context (split turn):**</code> 标题拼成一份摘要。这样保留尾部（一轮的后半）就有了一段「前半发生了什么」的说明，模型不会看到一个没头没尾的工具序列。</p>
 
-<p><code>CompactionResult</code> 携带 <code>summary</code>、<code>firstKeptEntryId</code>（保留历史从哪里开始）、<code>tokensBefore</code>、<code>usage</code>、<code>retainedTail</code>（保留的尾部消息）、<code>details</code>（文件操作）。</p>
+<p>最后一步：<code>computeFileLists(fileOps)</code> 算出「只读过」和「改过」两个文件列表，以 <code>&lt;read-files&gt;</code> / <code>&lt;modified-files&gt;</code> XML 块的形式<strong>追加到摘要正文末尾</strong>，同时存进 <code>details</code>。模型读到的摘要自带文件足迹清单。</p>
+
+<p><code>CompactionResult</code> 携带 <code>summary</code>、<code>firstKeptEntryId</code>（保留历史从哪里开始）、<code>tokensBefore</code>、<code>usage</code>、<code>details</code>（文件列表）。</p>
 
 <hr class="sep">
 
 <h2 id="tree">与树咬合：压缩如何生效</h2>
 
-<p><code>compact</code> 产出的结果，最终被 <code>AgentHarness</code>（或产品层）写成一个 <code>CompactionEntry</code> 追加进会话树。回忆第 5 章的 <code>defaultContextEntryTransform</code>：之后每次构建上下文时，如果路径里有这个 <code>compaction</code> 条目，上下文就变成"<code>[compaction]</code> + 保留的尾部"。</p>
+<p><code>compact</code> 的结果由 <code>AgentSession</code> 交给 <code>SessionManager.appendCompaction()</code>（<code>src/core/session-manager.ts</code>）落盘。这里有个 v1.x 的新动作——<strong>快照系统提示词</strong>：</p>
 
-<p>于是整个压缩流程闭环了：</p>
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/session-manager.ts">		const timestamp = new Date().toISOString();
+		const systemMessage = getCurrentSystemMessage(this.buildSessionProjection().messages);
+		// ...
+		const entry: CompactionEntry&lt;T&gt; = {
+			type: "compaction",
+			id,
+			parentId: this.leafId,
+			timestamp,
+			summary,
+			firstKeptEntryId: firstKeptEntryId ?? id,
+			tokensBefore,
+			details,
+			usage,
+			fromHook,
+			...(systemMessage ? { systemMessage: { ...systemMessage, timestamp: ... } } : {}),
+		};</pre>
+
+<p>压缩发生时的完整系统提示词（连同工具状态）被冻结进压缩条目。之后重建上下文时，这个快照会被<strong>重放</strong>——哪怕压缩之后系统提示词又变了（换了模型、改了设置），压缩点之前的系统状态依然按当时的样子恢复。检查点检查的就是「当时的一切」，不只是消息。</p>
+
+<p>之后每次构建上下文，<code>buildContextEntries</code> 把路径变成「<strong>最新压缩条目 + 从 <code>firstKeptEntryId</code> 起的保留条目</strong>」：更早的条目被略过，更早的旧压缩条目即使物理上还在保留范围内也不再贡献消息（只有 index 0 的那个压缩条目投影出检查点）。整个闭环长这样：</p>
 
 <figure class="fig">
   <div class="fig-box"><canvas data-fig="pipeline" data-w="780" data-h="950"></canvas></div>
-  <figcaption>图 2：压缩闭环。从估算、选切点到追加 CompactionEntry 进树，之后构建上下文用"摘要 + 尾部"替代压缩点之前。</figcaption>
+  <figcaption>图 2：压缩闭环。从用量锚点估算、选切点，到插入带系统提示词快照的 CompactionEntry——此后构建上下文用「摘要 + 尾部」替代压缩点之前。</figcaption>
 </figure>
 
-<p>而原始历史——<code>messagesToSummarize</code> 对应的那些条目——<strong>从未被删除</strong>。它们还在树上。用户 <code>moveTo</code> 回压缩点之前，<code>defaultContextEntryTransform</code> 就看不到那个 <code>compaction</code> 条目（因为它在路径之外），原始历史重新展开。压缩是可逆的。</p>
+<p>而原始历史——<code>messagesToSummarize</code> 对应的那些条目——<strong>从未被删除</strong>。它们还在树上。用户导航回压缩点之前，<code>buildContextEntries</code> 就看不到那个压缩条目（因为它在路径之外），原始历史重新展开。压缩是可逆的。</p>
 
-<p>这是 Pi Agent 与"删除式压缩"的根本区别。删除式压缩（从数组里 splice 掉旧消息）简单但不可逆，且丢失了"回看历史"的能力。Pi Agent 用树结构把"存储"和"视图"分离，代价是多一层抽象，收益是压缩、分支、回溯全都自然且可逆。</p>
+<p>这是 Pi 与「删除式压缩」的根本区别。删除式压缩（从数组里 splice 掉旧消息）简单但不可逆，且丢失了「回看历史」的能力。Pi 用树结构把「存储」和「视图」分离，代价是多一层抽象，收益是压缩、分支、回溯全都自然且可逆。v1.x 的 context edit 把这件事推得更远：连「视图」本身都是可追加修改的——树上一本账，视图随你怎么摆。</p>
+
+<h3 id="hooks">扩展的插手点</h3>
+
+<p>压缩前后都有扩展钩子：<code>session_before_compact</code> 在准备完成后触发，扩展可以<strong>取消</strong>这次压缩，或者干脆<strong>自己提供</strong>一份 <code>CompactionResult</code>（<code>fromHook: true</code> 标记）；完成后触发 <code>session_compact</code>，失败触发 <code>session_compact_failed</code>。会话层面还有 <code>compaction_start</code> / <code>compaction_end</code> 事件供 UI 消费。也就是说，「摘要怎么写」在 Pi 这里默认是内建的，但<strong>永远可以被替换</strong>——第 14 章会看到扩展系统如何消费这些钩子。</p>
 
 <hr class="sep">
 
 <h2 id="branch">分支摘要：换分支时的交接</h2>
 
-<p>除了压缩，还有一种摘要：分支摘要（branch summarization，<code>packages/agent/src/harness/compaction/branch-summarization.ts</code>）。</p>
+<p>除了压缩，还有一种摘要：分支摘要（branch summarization，<code>compaction/branch-summarization.ts</code>）。回忆第 5 章：会话是一棵树，用户可以在树上导航。当你从分支 A 切到分支 B 时，A 上发生的事对 B 可能是有用的上下文（「我刚才在另一个分支试过 X 方案，不行」）。<code>generateBranchSummary</code> 在离开一个分支时，为被离开的部分生成一段摘要。</p>
 
-<p>回忆第 5 章：用户可以在会话树上 <code>moveTo</code> 到另一个分支。当你从分支 A 切到分支 B 时，分支 A 上发生的事对分支 B 的后续工作可能是有用的上下文（"我刚才在另一个分支试过 X 方案，不行"）。<code>generateBranchSummary</code> 在你离开一个分支时，为它生成一段摘要（<code>BranchSummaryEntry</code>），这样切回来或切过去时，那段探索的精华不会丢失。</p>
+<p>收集范围由 <code>collectEntriesForBranchSummary</code> 决定：从旧叶子往回走，走到新旧位置的<strong>公共祖先</strong>为止——只摘「这次导航要离开的那段」，不是整条旧分支。它不停在压缩边界上：旧压缩条目的摘要也一并作为上下文带上。</p>
 
-<p><code>collectEntriesForBranchSummary</code> 收集要摘要的分支条目，<code>generateBranchSummary</code> 用类似的结构化提示词生成摘要。它和压缩摘要共享"把对话重构成结构化交接文档"的理念，只是触发时机不同：压缩是"上下文太满了"，分支摘要是"我要离开这个分支了"。</p>
+<p><code>prepareBranchEntries</code> 做预算控制：从最新往最旧走，装到 <code>contextWindow - reserveTokens</code>（默认 16384）为止；分支太长时保近弃远。有个例外——压缩条目和分支摘要条目哪怕超预算也尽量塞（用量不到预算的 90% 时）：它们是嵌套摘要，丢了就真断了。文件足迹同样跨分支累积：旧的 <code>BranchSummaryEntry</code> details 里记过的文件会被继承。</p>
 
-<p><code>AgentHarness.navigateTree</code>（第 6 章）在分支导航时会触发它，phase 切到 <code>branch_summary</code>，并触发 <code>session_before_tree</code>/<code>session_tree</code> hook。</p>
+<p>提示词（<code>BRANCH_SUMMARY_PROMPT</code>）与压缩摘要同构——同样的 Goal / Progress / Next Steps 结构，只是目标换成「这个分支想干什么」。生成完还要加一段前言（<code>BRANCH_SUMMARY_PREAMBLE</code>）：</p>
+
+<blockquote>
+<p>The user explored a different conversation branch before returning here. Summary of that exploration:</p>
+</blockquote>
+
+<p>然后是一个和压缩不同的落点决定：<strong>摘要挂在导航目标（新叶子）上，不是挂在旧分支上</strong>（<code>branchWithSummary</code>）。你回到分支 B 时，B 的路径上多了一个「刚才在 A 试过什么」的检查点条目。整个过程包在 <code>session_before_tree</code> / <code>session_tree</code> 钩子里——扩展可以取消导航、替换摘要、改标签。</p>
 
 <hr class="sep">
 
 <h2 id="practice">实践应用</h2>
 
-<p>Pi Agent 的压缩为"如何管理 Agent 的有限上下文"提供了四条可迁移的模式。</p>
+<p>Pi 的压缩为「如何管理 Agent 的有限上下文」提供了四条可迁移的模式。</p>
 
-<p><strong>以权威用量为锚，只估算增量。</strong> 用最近一次提供商报告的真实 token 数做锚点，只对其后新增的消息做启发式估算。它解决的问题是：对整个转录做启发式估算会累积误差，而精确计数又太贵。锚点法把误差限制在"最近一轮"，在成本与精度之间取得平衡。</p>
+<p><strong>以权威用量为锚，只估算增量。</strong> 用最近一次提供商报告的真实 token 数做锚点，只对其后新增的消息做启发式估算；锚点若被后续编辑或压缩作废，就退回纯估算。它解决的问题是：对整个转录做启发式估算会累积误差，精确计数又太贵。锚点法把误差限制在「最近一轮」。</p>
 
-<p><strong>切点对齐到协议合法的边界。</strong> 切点不能落在工具调用和它的结果之间，否则保留的后半段会以孤立结果开头。它解决的问题是：天真的"按 token 数切"会切出协议非法的片段。把切点约束在合法边界（user/assistant），保证切开后的两半各自合法。</p>
+<p><strong>切点对齐到协议合法的边界。</strong> 切点不能落在工具调用和它的结果之间。把切点约束在合法边界（user/assistant 等），保证切开后的两半各自都是合法的对话片段；切在一轮中间时，用独立的「轮次前缀摘要」补上缺失的开头。</p>
 
-<p><strong>把摘要写成结构化交接文档，而非缩写。</strong> 用固定格式（目标/约束/进度/决策/下一步/关键上下文）约束摘要，并强制保留精确的标识符。它解决的问题是：自由形式的摘要会丢失继续工作所需的关键细节（文件路径、函数名、错误信息）。结构化格式让摘要成为一份可用的交接文档，而不是一段模糊的概括。</p>
+<p><strong>把摘要写成结构化交接文档，并验收它。</strong> 固定格式（目标/约束/进度/决策/下一步/关键上下文）+ 强制保留精确标识符 + 文件足迹清单；length 截断的摘要宁可失败也不落盘。摘要不是「缩写」，是下一轮工作的输入——那就该按输入的质量标准验收它。</p>
 
-<p><strong>压缩是视图变换，不是数据删除。</strong> 把"存储完整历史"和"发给模型什么"分离——压缩插入一个摘要节点，原始历史保留，上下文构建时按需替代。它解决的问题是：删除式压缩不可逆，丢失了回看和回溯的能力。当压缩可逆，用户就能在"省 token"和"看历史"之间自由切换。代价是需要树状的存储模型——又一次，第 5 章的树结构在这里兑现了它的价值。</p>
+<p><strong>压缩是视图变换，不是数据删除。</strong> 存储与视图分离：压缩插入摘要节点（连同系统提示词快照），原始历史保留，上下文构建时按需替代。可逆性让用户在「省 token」和「看历史」之间自由切换。代价是需要树状存储模型——又一次，第 5 章的树在这里兑现了价值。</p>
 
 <hr class="sep">
 
 <h2 id="summary">总结</h2>
 
-<p>Pi Agent 的压缩是一个围绕"树状转录"设计的机制：<code>shouldCompact</code> 用"权威锚点 + 增量估算"判断时机，<code>findCutPoint</code> 在协议合法的边界上保留约 <code>keepRecentTokens</code> 的近期上下文（并检测 split-turn），<code>prepareCompaction</code> 把路径切成三段，<code>generateSummary</code> 用结构化提示词把历史重构成一份交接文档（支持迭代更新与 split-turn 的双段摘要），最后 <code>compact</code> 产出的 <code>CompactionEntry</code> 被追加进树——原始历史永不删除，压缩只是上下文视图的可逆替换。分支摘要则在切换分支时保存探索的精华。</p>
+<p>Pi 的压缩住在产品层而不是核心里，这本身就是它态度的表达：<code>shouldCompact</code> 用「权威锚点 + 增量估算」判断时机，<code>findCutPoint</code> 在协议合法的边界上保留约 <code>keepRecentTokens</code> 的近期上下文并检测 split-turn，<code>prepareCompaction</code> 在会话投影上把路径切成三段，生成端把历史序列化成文本、用结构化提示词重构成交接文档、并对结果做终止原因验收，最后 <code>appendCompaction</code> 把带着系统提示词快照的 <code>CompactionEntry</code> 追加进树。分支摘要则在切换分支时，把被离开的那段探索浓缩成挂在目标位置的检查点。</p>
 
-<p>它比综合体路线的"四层压缩"简单一个数量级，却没有牺牲核心能力——因为复杂性被那棵树吸收了。当你理解了第 5 章的树，这里的压缩几乎是水到渠成的。这正是好的底层抽象的价值：它让上层的功能变得简单。</p>
+<p><strong>压缩从不删历史，它只是给视图换了个页码——树还记得一切。</strong> 与综合体路线的「多层压缩 + 熔断器」相比，这里少一个数量级的机械结构，却多了一样东西：可逆。当你理解了「树上一本账、视图随便摆」，压缩和分支摘要就只是同一棵树上的两种便当。</p>
 
-<p>下一章，我们离开 <code>pi-agent-core</code>，进入产品层 <code>pi-coding-agent</code>——看 <code>pi</code> 命令如何从一行 <code>cli.ts</code> 启动，一路装配出完整的 Agent。</p>
+<p>持久化编排的故事讲完了。下一章，我们进入第四部分——编码 Agent 产品，看 <code>pi</code> 命令如何从一行 <code>cli.ts</code> 启动，一路装配出这套系统。</p>
 
 <div id="pb-nav-holder"></div>
 </article>
@@ -432,7 +432,7 @@ PB.fig("segments", function (d) {
   d.box({ id: "B", x: 260, y: 190, w: 230, h: 70, title: "messagesToSummarize", lines: ["→ 进主摘要"], tone: "teal", titleSize: 13 });
   d.box({ id: "C", x: 540, y: 190, w: 160, h: 70, title: "split-turn?", tone: "gold", titleSize: 13 });
   d.box({ id: "D", x: 760, y: 60, w: 230, h: 70, title: "turnPrefixMessages", lines: ["→ 单独摘要"], tone: "violet", titleSize: 13 });
-  d.box({ id: "E", x: 760, y: 300, w: 230, h: 70, title: "retainedTail", lines: ["→ 保留原文"], tone: "slate", titleSize: 13 });
+  d.box({ id: "E", x: 760, y: 300, w: 230, h: 70, title: "retainedTail", lines: ["→ 原文保留"], tone: "slate", titleSize: 13 });
 
   d.arrow("A", "B", { from: "right", to: "left" });
   d.arrow("B", "C", { from: "right", to: "left" });
@@ -442,15 +442,15 @@ PB.fig("segments", function (d) {
 });
 
 PB.fig("pipeline", function (d) {
-  d.box({ id: "A", x: 140, y: 30, w: 420, h: 84, title: "estimateContextTokens", lines: ["估算当前 token"], tone: "accent", titleSize: 13 });
+  d.box({ id: "A", x: 140, y: 30, w: 420, h: 84, title: "estimateContextTokens", lines: ["用量锚点 + 增量估算"], tone: "accent", titleSize: 13 });
   d.box({ id: "B", x: 140, y: 144, w: 420, h: 84, title: "shouldCompact?", lines: ["超过窗口-预留"], tone: "gold", titleSize: 13 });
   d.box({ id: "Z", x: 600, y: 144, w: 150, h: 84, title: "不压缩", tone: "slate", titleSize: 13 });
-  d.box({ id: "C", x: 140, y: 258, w: 420, h: 84, title: "findCutPoint", lines: ["选切点（保留 keepRecentTokens）"], tone: "teal", titleSize: 13 });
-  d.box({ id: "D", x: 140, y: 372, w: 420, h: 84, title: "prepareCompaction", lines: ["切三段消息"], tone: "teal", titleSize: 13 });
-  d.box({ id: "E", x: 140, y: 486, w: 420, h: 84, title: "generateSummary", lines: ["结构化摘要（可迭代更新）"], tone: "violet", titleSize: 13 });
-  d.box({ id: "F", x: 140, y: 600, w: 420, h: 84, title: "compact", lines: ["处理 split-turn，产出结果"], tone: "violet", titleSize: 13 });
-  d.box({ id: "G", x: 140, y: 714, w: 420, h: 84, title: "追加 CompactionEntry 进树", tone: "gold", titleSize: 13 });
-  d.box({ id: "H", x: 140, y: 828, w: 420, h: 84, title: "之后 buildSessionContext", lines: ["用 摘要+尾部 替代压缩点之前"], tone: "accent", titleSize: 13 });
+  d.box({ id: "C", x: 140, y: 258, w: 420, h: 84, title: "findCutPoint", lines: ["保留 keepRecentTokens"], tone: "teal", titleSize: 13 });
+  d.box({ id: "D", x: 140, y: 372, w: 420, h: 84, title: "prepareCompaction", lines: ["在投影上切三段"], tone: "teal", titleSize: 13 });
+  d.box({ id: "E", x: 140, y: 486, w: 420, h: 84, title: "generateSummary", lines: ["序列化 + 结构化提示词"], tone: "violet", titleSize: 13 });
+  d.box({ id: "F", x: 140, y: 600, w: 420, h: 84, title: "compact", lines: ["split-turn 双摘要 + 文件清单"], tone: "violet", titleSize: 13 });
+  d.box({ id: "G", x: 140, y: 714, w: 420, h: 84, title: "appendCompaction", lines: ["含系统提示词快照"], tone: "gold", titleSize: 13 });
+  d.box({ id: "H", x: 140, y: 828, w: 420, h: 84, title: "之后 buildContextEntries", lines: ["摘要+尾部 替代压缩点之前"], tone: "accent", titleSize: 13 });
 
   d.arrow("A", "B", { from: "bottom", to: "top" });
   d.arrow("B", "C", { from: "bottom", to: "top", label: "是" });

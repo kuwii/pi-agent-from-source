@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 15 章 · MCP：那个曾经「不做」的协议 | Pi Agent 源码解析</title>
+<link rel="stylesheet" href="style.css?v=__CACHE_BUST__">
+</head>
+<body data-chapter="ch15">
+
+<div id="pb-main">
+<div class="pb-content-col">
+<article class="chapter">
+
+<header class="chapter-head">
+  <p class="chapter-kicker">第六部分 · 扩展与连接</p>
+  <h1>第 15 章：MCP——那个曾经「不做」的协议</h1>
+  <p class="chapter-sub">从「不提供」到独立客户端包、内置扩展与曝光策略：一个协议的三次搬家</p>
+</header>
+
+<h2 id="hook">被删除的承诺</h2>
+
+<p>这本书的旧版里有一张表，列出 Pi Agent 把哪些复杂性「外推」到了核心之外。其中一行如今读来像是打脸自己的预言：「外部工具协议」一栏，综合体路线的做法是「内置 MCP（8 种传输）」，而 Pi Agent 的外推处写着——<strong>不提供</strong>；由扩展自行集成。</p>
+
+<p>「不提供」三个字，曾经是对 Model Context Protocol 的正式态度：MCP 是别人家的协议，Pi 的核心不碰它，谁想用，自己写扩展去适配。这个立场在 v0.83.0 时代是成立的——那时仓库里确实没有一个字节与 MCP 有关。</p>
+
+<p>而在 v1.8.0 里，仓库里多了一个 <code>packages/mcp</code>：一个近千行的客户端核心、四种传输实现、一整套 OAuth 流程，外加产品层里一个超过一千四百行的内置扩展。MCP 不但来了，还住得很讲究。</p>
+
+<p>这一章要讲的就是这次态度反转的完整路径。值得注意的是：Pi Agent 并没有推翻自己的设计哲学，它只是把同一个哲学又执行了一遍——<strong>一个协议，三次搬家，每一次都把复杂性挡在核心之外</strong>。</p>
+
+<hr class="sep">
+
+<h2 id="move1">第一次搬家：客户端独立成包</h2>
+
+<p>面对「要不要支持 MCP」这个问题，最省事的回答是把协议塞进核心；最坚决的回答是永远不做。Pi 选了第三条路：<strong>做，但先住出去</strong>。</p>
+
+<p><code>packages/mcp</code> 的 README 第一句就是一句宣言：</p>
+
+<blockquote>
+<p>A small, standalone Model Context Protocol client. It does not depend on the official MCP SDK or other pi packages.</p>
+</blockquote>
+
+<p>一个独立的、小型的 MCP 客户端——不依赖官方 MCP SDK，也不依赖 Pi 家族的任何其他包。这句话里有两个克制：</p>
+
+<p><strong>不依赖官方 SDK</strong>，意味着协议层完全自持。MCP 协议本身的 JSON-RPC 消息结构、初始化握手、取消与超时语义，都在 <code>packages/mcp/src/protocol/</code> 里自己实现了一遍（<code>jsonrpc.ts</code>、<code>content.ts</code>、<code>types.ts</code>，以及处理无状态修订版的 <code>stateless.ts</code>）。少一个依赖，就少一份被上游协议变更牵着走的命运。</p>
+
+<p><strong>不依赖其他 pi 包</strong>，意味着它可以被任何应用拿去用——Pi 的编码 Agent 是它的用户之一，而不是它的宿主。客户端核心 <code>McpClient</code>（<code>packages/mcp/src/client.ts</code>）对传输方式一无所知，它只负责请求关联、初始化、超时、取消、处理服务器反向请求这些协议级事务；收发字节是传输层的事。</p>
+
+<p>传输层放在 <code>packages/mcp/src/transports/</code>，四种传输，外加一个按行分帧的底层设施：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>传输</th><th>文件</th><th>用途</th></tr></thead>
+<tbody>
+<tr><td>stdio</td><td><code>stdio.ts</code></td><td>最经典的一种：启动子进程，走标准输入输出</td></tr>
+<tr><td>Streamable HTTP</td><td><code>streamable-http.ts</code></td><td>远程服务器；Fetch 可注入，便于代理与自定义网络</td></tr>
+<tr><td>pipe</td><td><code>pipe.ts</code></td><td>连接到「别处启动的程序」的管道——stdio 的变体</td></tr>
+<tr><td>lines</td><td><code>lines.ts</code></td><td>按行分帧的底层设施</td></tr>
+<tr><td>in-memory</td><td><code>in-memory.ts</code></td><td>内存传输，专为测试而生</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>对比旧版书里那句「Claude Code 内置 MCP（8 种传输）」，Pi 的答案是 5 种，而且每一种都可替换、可注入。这不是数量的竞争，而是归属权的差异：Claude Code 的 MCP 是产品的一个功能，Pi 的 MCP 是一个包，产品只是它的用户。</p>
+
+<p>搬家第一站还留下一个能看出工程品味的细节：<strong>协议版本协商</strong>。MCP 在 2026-07-28 引入了一个无状态修订版——没有 <code>initialize</code> 握手、没有会话，每个请求自带协议版本与客户端能力。Pi 的客户端先发 <code>initialize</code>（照顾所有老服务器），被拒绝才改发 <code>server/discover</code>，发现对方会说无状态修订版才切换过去；连 <code>discover</code> 都失败，才抛出 <code>McpInitializeRejectedError</code>。更麻烦的是某些只说新修订版的 stdio 服务器，会在拒绝 <code>initialize</code> 后直接退出进程——Pi 的应对是换参数重启一次进程（<code>runtime.ts</code> 里的 <code>RESTART_CONNECT_TIMEOUT_MS</code>）。一个「不做」的协议不会遇到这些坑，这正是做了才知道的事。</p>
+
+<h2 id="move2">第二次搬家：集成做成内置扩展</h2>
+
+<p>客户端包解决了「协议谁来执行」，但编码 Agent 还需要回答「协议怎么接进产品」：服务器配置从哪来？工具怎么注册进模型的工具列表？连接失败怎么报告？用户在哪里管理这些服务器？</p>
+
+<p>按旧版的哲学，这些应该由第三方扩展自行集成。但 Pi 现在的答案是：<strong>把集成本身做成内置扩展</strong>。看 <code>packages/coding-agent/src/extensions/index.ts</code>，整个文件就是产品的「内置外设清单」：</p>
+
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/extensions/index.ts">
+import type { InlineExtension } from "../core/extensions/types.ts";
+import codemodeExtension from "./codemode/index.ts";
+import llamaExtension from "./llama/index.ts";
+import mcpExtension from "./mcp/index.ts";
+import toolSearchExtension from "./tool-search/index.ts";
+
+export const builtInExtensions: InlineExtension[] = [
+	{ name: "llama.cpp", factory: llamaExtension, builtin: true },
+	// Replaceable: an extension that registers `codemode`, `tool_search`, or `/mcp` (such as a third-party
+	// MCP extension) takes over instead of running alongside the built-in one.
+	{ name: "codemode", factory: codemodeExtension, replaceable: true, builtin: true },
+	{ name: "tool-search", factory: toolSearchExtension, replaceable: true, builtin: true },
+	{ name: "mcp", factory: mcpExtension, replaceable: true, builtin: true },
+];
+</pre>
+
+<p>注意 <code>replaceable: true</code> 上面的注释：如果第三方扩展注册了同名的 <code>codemode</code>、<code>tool_search</code> 或 <code>/mcp</code>，它会<strong>接管</strong>内置实现，而不是与它并存。内置扩展是「可替换的默认值」——这比「核心功能」又退后了一步：连产品自带的 MCP 集成，在架构地位上也只是一个出厂预装的扩展。</p>
+
+<p>MCP 集成的本体在 <code>packages/coding-agent/src/extensions/mcp/</code>，十个文件各管一摊：<code>runtime.ts</code>（526 行，连接、传输、OAuth、懒重连）、<code>tools.ts</code>（工具注册与调用）、<code>resources.ts</code>（资源工具）、<code>oauth.ts</code>（登录流程）、<code>ui.ts</code>（<code>/mcp</code> 管理器界面）、<code>cli.ts</code>（<code>pi mcp</code> 命令）、<code>config.ts</code> 与 <code>log.ts</code>。</p>
+
+<p>这个扩展的入口文件头部注释，是全书「扩展即架构」主题最好的一段源码自白：</p>
+
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/extensions/mcp/index.ts">
+/**
+ * Built-in MCP integration.
+ *
+ * Connects the servers from `mcp.json` and the servers extensions register with
+ * `pi.registerMcpServer()` when a session starts, and servers registered later right away. ...
+ * Every call runs through pi's tool pipeline, so `tool_call`/`tool_result` hooks and permission
+ * extensions apply to MCP tools the same way they do to built-in tools.
+ */
+</pre>
+
+<p>最后一句是整章的题眼：<strong>每个 MCP 调用都走 Pi 自己的工具管线</strong>。<code>tool_call</code> / <code>tool_result</code> 钩子照常触发，权限扩展照常生效——外部协议的工具在门禁处与内置工具一视同仁。核心没有为 MCP 开任何后门；MCP 也没有能力绕过核心。Guest 走正门，这是「最小化核心」在协议接入问题上的具体形状。</p>
+
+<figure class="fig">
+  <div class="fig-box"><canvas data-fig="fig-mcp-stack" data-w="880" data-h="500"></canvas></div>
+  <figcaption>图 1：MCP 的三次搬家落在同一条栈上——协议在独立包里，集成在产品扩展里，而模型永远只看到工具管线这一层。</figcaption>
+</figure>
+
+<h2 id="config">两级配置与信任边界</h2>
+
+<p>服务器从哪来？两个文件，两级配置：</p>
+
+<ul>
+<li><strong>用户级</strong>：<code>~/.pi/agent/mcp.json</code>——个人服务器与带凭据的服务器放这里。</li>
+<li><strong>项目级</strong>：<code>.pi/mcp.json</code>——只放项目必需的服务器，而且<strong>只在项目信任（project trust）授予之后才读取</strong>。</li>
+</ul>
+
+<p>第二条是安全设计上的一以贯之：项目仓库里的配置文件可能携带任意命令（stdio 服务器的 <code>command</code> 就是要在你机器上启动的程序），所以它必须和「信任这个项目」绑定——你还没表态信任，Pi 连看都不看它。同名服务器项目级覆盖用户级；更细地，项目条目若只有 <code>enabled</code> / <code>exposure</code> / <code>toolExposure</code> 而没有 <code>command</code> / <code>url</code>，则视为对用户级条目的「字段级覆盖」——比如只在某个项目里关掉某个服务器。</p>
+
+<p>配置格式刻意与其他 MCP 客户端保持一致（迁移表里列了 Claude Desktop、Cursor、VS Code、Codex、OpenCode 的转换方式），两个细节值得注意：</p>
+
+<ul>
+<li><code>env</code> 与 <code>headers</code> 的值支持 <code>${VAR}</code> 环境变量插值，还支持 <code>!command</code> 形式——命令必须构成整个值，例如 <code>"Authorization": "!echo Bearer $(gh auth token)"</code>。</li>
+<li><code>command</code> 是单个可执行文件加 <code>args</code> 数组，<strong>不是 shell 命令字符串</strong>；legacy SSE 传输被明确拒绝（<code>sse</code> 会报错，文档建议你找对方的 streamable HTTP 端点）。</li>
+</ul>
+
+<p>工具命名规则在 <code>packages/mcp/src/naming.ts</code>，短小但每条都有来历：</p>
+
+<pre class="code" data-lang="ts" data-file="packages/mcp/src/naming.ts">
+/** Provider tool names are limited to 64 characters of `[A-Za-z0-9_-]`. */
+const MAX_TOOL_NAME_LENGTH = 64;
+
+export function createMcpToolName(
+	server: string,
+	tool: string,
+	isTaken: (name: string) =&gt; boolean = () =&gt; false,
+): string {
+	const name = `mcp__${server}__${tool}`.replace(/[^A-Za-z0-9_]/g, "_");
+	if (name.length &lt;= MAX_TOOL_NAME_LENGTH &amp;&amp; !isTaken(name)) return name;
+	const hash = createHash("sha256").update(`${server}\0${tool}`).digest("hex").slice(0, 8);
+	return `${name.slice(0, MAX_TOOL_NAME_LENGTH - hash.length - 1)}_${hash}`;
+}
+</pre>
+
+<p>工具名是 <code>mcp__&lt;server&gt;__&lt;tool&gt;</code>，除字母数字下划线外一律替换成 <code>_</code>，超过 64 字符或重名时追加 8 位 sha256 哈希后缀。注释里点破了原因：这个命名同时是 codemode 脚本调用工具时用的标识符——名字既是给模型看的，也是给代码用的，所以必须安全到可以当变量名。</p>
+
+<p>还有一处容易忽略的装配：每个服务器可以写一句 <code>description</code>，它会被渲染进系统提示词的 <code>mcp_servers</code> 段（上限 4096 字符，<code>MCP_SERVERS_SECTION</code> 与 <code>renderServersSection</code> 在扩展入口文件里）；没写 <code>description</code> 就用服务器自报的 instructions 第一行。也就是说，<strong>MCP 服务器不是隐身接入的——它以一行简介的形式向模型自我介绍</strong>，但仅此一行。</p>
+
+<h2 id="exposure">第三次搬家：曝光策略</h2>
+
+<p>前两次搬家解决了「协议在哪」和「集成在哪」，但还有一个更根本的问题：<strong>模型需要知道所有 MCP 工具吗？</strong></p>
+
+<p>算一笔账。一个重度用户挂五个 MCP 服务器，每个带二三十个工具，就是上百个工具声明要塞进每次请求——而其中绝大多数，这一轮对话根本用不上。工具声明膨胀的代价不只是 token：模型面对上百个相似工具的select 质量也会下降。综合体路线的答案是全盘内置、全盘声明；Pi 的答案是把「工具以什么形态到达模型」做成一个显式策略——<strong>曝光（exposure）</strong>：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>曝光</th><th>到达模型的方式</th><th>典型场景</th></tr></thead>
+<tbody>
+<tr><td><code>direct</code></td><td>立即声明进模型的工具列表</td><td>少数高频工具（如文件搜索）</td></tr>
+<tr><td><code>codemode</code>（默认）</td><td>不出现在工具声明里；由 codemode 脚本经 <code>searchTools()</code> / <code>describeNamespace()</code> 发现并调用</td><td>大多数服务器</td></tr>
+<tr><td><code>deferred</code></td><td>由 <code>tool_search</code> 工具按需声明，并激活 <code>tool_search</code></td><td>中频工具</td></tr>
+<tr><td><code>hidden</code></td><td>注册但不可达</td><td>临时下线某服务器</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>每个服务器可以设 <code>exposure</code>，单个工具还可以用 <code>toolExposure</code> 覆盖。默认值是 <code>codemode</code>——这个默认值本身就是 Pi 的态度：<strong>MCP 工具的常态归宿不是模型的上下文，而是脚本的运行时</strong>。模型想用一个 MCP 工具时，它写的不是工具调用，而是一段调用工具的 JavaScript（这是下一章的主角）；脚本先 <code>searchTools()</code> 找到工具，再并行调用、过滤结果，只有最终输出回到模型上下文。</p>
+
+<p>补一句层级关系：这里是配置层的曝光；工具层（<code>ToolExposure</code>）还有第五档 <code>model-only</code>——向模型声明但永不可调用，专给 codemode、tool_search 这类「调用别的工具的工具」用。两层之间是映射关系：MCP 的 <code>codemode</code> 在工具层映射为 <code>deferred</code>，二者的差别只在激活哪个入口（codemode 还是 tool_search）。工具层的完整五档见第 4 章。</p>
+
+<figure class="fig">
+  <div class="fig-box"><canvas data-fig="fig-mcp-exposure" data-w="880" data-h="470"></canvas></div>
+  <figcaption>图 2：同一个 MCP 工具的四条路。默认那条路（codemode）上，模型甚至看不见这个工具的名字——它只在脚本运行时存在。</figcaption>
+</figure>
+
+<p>曝光策略还决定了<strong>连接时机</strong>。会话启动时 Pi 在后台连接所有启用的服务器，但第一个 prompt 只等待拥有 <code>direct</code> 工具的服务器，且最多等 10 秒；其余服务器的连接结果在「被需要时」才兑现——codemode 脚本点名了 <code>mcp__&lt;server&gt;</code>，就等那个服务器；脚本调用 <code>searchTools()</code> 或读取 <code>ALL_TOOLS</code>，才等所有服务器；<code>tool_search</code> 与资源工具同理。HTTP 的瞬时错误（408、429、5xx）重试两次；断线标记为 disconnected，下次调用时懒重连；服务器推送工具列表变更时，新工具加入、被撤回的工具变为不可达。</p>
+
+<p>这套「按需等待」的调度让 MCP 的接入成本与使用成本解耦：你可以挂十个服务器而开机速度不变，因为开机只为 <code>direct</code> 工具买单。</p>
+
+<p>顺带一提资源的处理：MCP 服务器还能暴露 resources，Pi 用三个工具覆盖它们——<code>list_mcp_resources</code>、<code>list_mcp_resource_templates</code>、<code>read_mcp_resource</code>（<code>resources.ts</code> 的注释点名这是 Codex 与 opencode 也在用的工具名）。资源不叫 <code>mcp__</code> 前缀，也不参与曝光模型——它们是读多写少的只读面，单独走一条直路。</p>
+
+<h2 id="operations">运维面：命令行、管理器与日志</h2>
+
+<p>一个协议集成好不好用，三分看协议，七分看运维。Pi 给 MCP 配了一整套出口：</p>
+
+<ul>
+<li><strong>命令行</strong>：<code>pi mcp add / remove / list / login / logout</code> 不需要会话即可操作；<code>pi mcp list</code> 会真连一遍所有启用的服务器并打印状态、工具与错误，有条目无效或未连接时以退出码 1 结束——可以直接进 CI。</li>
+<li><strong>会话内管理器</strong>：<code>/mcp</code> 列出所有服务器的状态、工具数、曝光与配置来源，需要关注的排前面；选中一个可以查看工具、重连、登录登出、改曝光、启停。曝光与启停的修改会写回定义它的那个文件（且不破坏无关内容）；在受信项目里还能「仅在本项目启用/禁用」，写入项目级覆盖。</li>
+<li><strong>诊断</strong>：启动后的配置错误、连接失败、待登录各报告一次；std IO 服务器的日志通知追加进 <code>~/.pi/agent/mcp.log</code>（超过 5 MB 轮转为 <code>mcp.log.1</code>）；<code>/mcp</code> 里能看到完整连接错误与失败 stdio 服务器的 stderr 尾部。</li>
+<li><strong>生命周期</strong>：停止 stdio 服务器时关 stdin、发 SIGTERM、再对进程组发 SIGKILL——经 <code>npx</code>、<code>uvx</code> 这类包装器启动的服务器也能被干净地关掉。</li>
+</ul>
+
+<p>OAuth 是远程服务器的常见门槛：服务器拒绝未认证连接时，<code>/mcp</code> 会标出需要登录，选中后打开浏览器授权页等待回调；浏览器在另一台机器上（比如 SSH 场景）时，把重定向 URL 粘贴回来也能完成。凭据存好后，运行中的会话下一轮就用上新凭据。</p>
+
+<h2 id="meaning">立场的迁徙：守恒的是答案的形状</h2>
+
+<p>回头看这次反转。旧版书说「不提供 MCP」，新版仓库里 MCP 无处不在——这算不算自我打脸？</p>
+
+<p>对照三次搬家，答案是否定的。第一次搬家，协议客户端住进独立包，与官方 SDK 和其他 pi 包零耦合——<strong>协议复杂性不碰核心</strong>。第二次搬家，集成住进可替换的内置扩展，工具经正门进入管线，核心没有为它开一行特例代码——<strong>集成复杂性不碰核心</strong>。第三次搬家，曝光策略把「工具声明污染模型上下文」这个 MCP 最大的副作用挡在了默认值之外——<strong>使用复杂性不碰模型</strong>。</p>
+
+<p>复杂性守恒定律在这里的表述要更新一格：守恒的不是「做与不做」的选择，而是「复杂性永远住在核心之外」的形状。Claude Code 把 MCP 做成产品的一个功能，Pi 把 MCP 做成一个包、一个扩展、一条策略——功能还是那个功能，归属权完全不同。</p>
+
+<p>而这条策略的默认值 <code>codemode</code>，把故事讲到了下一章：当 MCP 工具默认只被脚本发现与调用，「脚本」本身就成了工具生态的一等入口。那个沙箱里跑的是什么、它凭什么敢让模型写代码来调工具——这是 Codemode 的故事。</p>
+
+<hr class="sep">
+
+<h2 id="practice">实践应用</h2>
+
+<p><strong>接入一个外部协议，先问「它该住在哪一层」。</strong> Pi 的三次搬家是一个可复制的拆分：协议实现（独立包，零依赖）、产品集成（扩展，可替换）、到达最终用户的形态（策略，可配置）。三层各自可以独立演化——MCP 修订版升级不动产品代码，产品换集成方式不动协议实现。</p>
+
+<p><strong>「内置」与「核心」是两回事。</strong> <code>builtInExtensions</code> 里的 <code>replaceable: true</code> 是一个值得偷来的设计：出厂预装但不享有核心地位，第三方可以整体接管。这让产品既有了开箱即用的体验，又保住了扩展系统的最高承诺——核心永远可以被替换。</p>
+
+<p><strong>危险配置跟着信任走。</strong> 项目级 <code>mcp.json</code> 只在 project trust 之后读取，stdio 服务器的 <code>command</code> 拒绝 shell 字符串形态——把「配置文件可能执行任意命令」这件事交给显式的信任决策，而不是交给用户的小心。</p>
+
+<p><strong>默认值是态度最响亮的表达。</strong> MCP 工具默认 <code>exposure: "codemode"</code> 而不是 <code>"direct"</code>，等于产品替你回答了「模型该看见什么」：默认少看见，按需多看见。设计一个暴露面时，先想清楚默认值替用户做了哪个决定。</p>
+
+<hr class="sep">
+
+<h2 id="summary">总结</h2>
+
+<p>v0.83.0 时代「Pi 不提供 MCP」的承诺，在 v1.8.0 被一个三层结构取代：独立的 <code>pi-mcp</code> 客户端包（不依赖官方 SDK，五种传输，含无状态修订版的协商与重启兜底）、可替换的内置扩展 <code>src/extensions/mcp/</code>（两级配置与信任绑定、<code>mcp__&lt;server&gt;__&lt;tool&gt;</code> 命名、系统提示词一行简介、工具走统一管线），以及四档曝光策略（direct / codemode 默认 / deferred / hidden）加上与曝光联动的按需连接调度。</p>
+
+<p>态度反转的不是「做不做」，而是「住在哪」：协议、集成、使用三层复杂性各自住在核心之外，核心与模型都只看到被过滤后的形状。<strong>所谓立场，不过是复杂性搬了几次家——而每搬一次，都得住在核心外面。</strong></p>
+
+<p>曝光策略的默认值把 MCP 工具藏进了脚本的运行时。那么脚本从哪来、沙箱是什么做的、模型写代码调工具为什么反而更安全？下一章，我们打开 <code>codemode</code> 的沙箱。</p>
+
+<div id="pb-nav-holder"></div>
+</article>
+</div>
+</div>
+
+<script src="common.js?v=__CACHE_BUST__"></script>
+<script>
+PB.fig("fig-mcp-stack", function (d) {
+  d.box({ id: "model", x: 320, y: 20, w: 240, h: 52, title: "模型", lines: ["只看到工具管线这一层"], tone: "accent", titleSize: 13 });
+  d.box({ id: "pipeline", x: 320, y: 110, w: 240, h: 56, title: "工具管线", lines: ["registerTool / tool_call 钩子 / 权限"], tone: "gold", titleSize: 13 });
+  d.box({ id: "ext", x: 60, y: 220, w: 300, h: 70, title: "内置扩展 src/extensions/mcp/", lines: ["runtime · tools · resources", "oauth · ui · cli · config"], tone: "teal", titleSize: 12 });
+  d.box({ id: "client", x: 420, y: 220, w: 220, h: 70, title: "pi-mcp 客户端包", lines: ["client.ts · 983 行", "协议自持，零依赖"], tone: "violet", titleSize: 12 });
+  d.box({ id: "transports", x: 150, y: 350, w: 240, h: 56, title: "传输 ×4", lines: ["stdio / HTTP / pipe / 内存（+分帧设施）"], tone: "slate", titleSize: 12 });
+  d.box({ id: "servers", x: 460, y: 350, w: 240, h: 56, title: "外部 MCP 服务器", lines: ["本地进程或远程 URL"], tone: "slate", titleSize: 12 });
+
+  d.arrow("model", "pipeline", { from: "bottom", to: "top", label: "工具声明", labelDy: -8, bend: 30 });
+  d.arrow("pipeline", "model", { from: "top", to: "bottom", label: "工具结果", labelDy: 10, bend: 30 });
+  d.arrow("pipeline", "ext", { from: "bottom", to: "top", label: "注册 / 调用" });
+  d.arrow("ext", "client", { from: "right", to: "left", label: "连接与请求", labelDy: -8 });
+  d.arrow("client", "transports", { from: "bottom", to: "top" });
+  d.arrow("transports", "servers", { from: "right", to: "left", label: "JSON-RPC", labelDy: 10 });
+});
+
+PB.fig("fig-mcp-exposure", function (d) {
+  d.box({ id: "tools", x: 40, y: 180, w: 180, h: 70, title: "MCP 工具", lines: ["mcp__server__tool"], tone: "violet", titleSize: 13 });
+  d.box({ id: "direct", x: 330, y: 20, w: 240, h: 78, title: "direct", lines: ["立即声明进模型", "首个 prompt 最多等 10 秒"], tone: "gold", titleSize: 13 });
+  d.box({ id: "codemode", x: 330, y: 110, w: 240, h: 60, title: "codemode（默认）", lines: ["不进声明，只被脚本发现与调用"], tone: "accent", titleSize: 13 });
+  d.box({ id: "deferred", x: 330, y: 200, w: 240, h: 60, title: "deferred", lines: ["tool_search 按需声明并激活"], tone: "teal", titleSize: 13 });
+  d.box({ id: "hidden", x: 330, y: 290, w: 240, h: 60, title: "hidden", lines: ["注册但不可达"], tone: "slate", titleSize: 13 });
+  d.box({ id: "model", x: 660, y: 60, w: 180, h: 60, title: "模型上下文", lines: ["只看见被允许的部分"], tone: "accent", titleSize: 13 });
+  d.box({ id: "script", x: 660, y: 190, w: 180, h: 60, title: "codemode 脚本", lines: ["searchTools() 发现"], tone: "gold", titleSize: 13 });
+
+  d.arrow("tools", "direct", { from: "top", to: "left" });
+  d.arrow("tools", "codemode", { from: "right", to: "left" });
+  d.arrow("tools", "deferred", { from: "right", to: "left" });
+  d.arrow("tools", "hidden", { from: "bottom", to: "left" });
+  d.arrow("direct", "model", { from: "right", to: "left" });
+  d.arrow("deferred", "model", { from: "right", to: "left", dashed: true });
+  d.arrow("codemode", "script", { from: "right", to: "left" });
+});
+</script>
+</body>
+</html>

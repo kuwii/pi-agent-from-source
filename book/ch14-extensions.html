@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>第 14 章 · 扩展系统：最小化核心的延伸 | Pi Agent 源码解析</title>
+<title>第 14 章 · 扩展系统 | Pi Agent 源码解析</title>
 <link rel="stylesheet" href="style.css?v=__CACHE_BUST__">
 </head>
 <body data-chapter="ch14">
@@ -15,26 +15,26 @@
 <header class="chapter-head">
   <p class="chapter-kicker">第六部分 · 扩展与连接</p>
   <h1>第 14 章：扩展系统——最小化核心的延伸</h1>
-  <p class="chapter-sub">一个工厂函数、约 40 种类型化事件与四组注册面——核心把"多做一件事"的需求全部外推给扩展</p>
+  <p class="chapter-sub">一个工厂函数、41 种类型化事件与一整套注册面——以及本书最有力的架构证据：连 MCP、codemode、tool_search 自己都住在这里</p>
 </header>
 
 <h2 id="cost">最小化的代价与答案</h2>
 
-<p>走到这里，你应该已经注意到 Pi Agent "缺"了很多东西：没有内置的逐工具权限审批，没有 MCP，没有 Claude Code 那种 27 种运行时钩子。第 1 章把这称为"复杂性守恒"——这些能力没有消失，只是被推出了核心。</p>
+<p>走到这里，你已经注意到 Pi 的克制：8 个核心工具、没有逐工具审批、没有把任何「生态相关」的能力焊进核心。第 1 章把这称为「复杂性守恒」——这些能力没有消失，只是被推出了核心。</p>
 
-<p>本章揭示它们被推到了哪里：<strong>扩展系统</strong>。这是最小化哲学的 payoff。核心之所以能保持最小，是因为几乎所有"我想要 Agent 多做一件事"的需求，都可以通过扩展满足，而不需要改动核心。工具、命令、快捷键、CLI flag、消息渲染、生命周期拦截——扩展可以注册这一切。</p>
+<p>本章揭示它们被推到了哪里：<strong>扩展系统</strong>。这是最小化哲学的 payoff，也是 v1.x 最有力的架构证据——看一眼 <code>packages/coding-agent/src/extensions/</code> 的目录：<strong>codemode、mcp、tool-search、llama.cpp，四个「看起来最该进核心」的功能，全部以随产品分发的内置扩展形态住着</strong>。MCP 客户端在独立包里（第 15 章），codemode 沙箱在独立包里（第 16 章），但把它们接入产品的代码，就是普通扩展。</p>
 
-<p>更重要的是，Pi Agent 的扩展不是运行时钩子字符串（<code>hooks.on("PreToolUse", ...)</code>），而是一个<strong>强类型的 TypeScript API</strong>。这个选择背后是对"扩展性"与"可维护性"如何兼得的深思。本章拆解这个系统，并回答那个贯穿全书的问题：为什么 Pi Agent 宁愿没有 MCP，也要把扩展性做成现在这个样子？</p>
+<p>如果扩展系统撑不起这些功能，「最小化核心」就是空话。它撑起了。本章拆解这个系统，并回答贯穿全书的问题：为什么 Pi 宁愿用扩展机制承接 MCP 和 codemode，也不把它们做进核心？</p>
 
 <hr class="sep">
 
 <h2 id="shape">一个扩展长什么样</h2>
 
-<p>扩展就是一个工厂函数（<code>packages/coding-agent/src/core/extensions/types.ts</code>）：</p>
+<p>扩展就是一个工厂函数（<code>packages/coding-agent/src/core/extensions/types.ts</code>，2,379 行）：</p>
 
 <pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/extensions/types.ts">export type ExtensionFactory = (pi: ExtensionAPI) =&gt; void | Promise&lt;void&gt;;</pre>
 
-<p>它接收一个 <code>pi</code> 对象（<code>ExtensionAPI</code>），在上面注册各种东西。一个最小的扩展可能是：</p>
+<p>它接收一个 <code>pi</code> 对象（<code>ExtensionAPI</code>），在上面注册各种东西。一个最小的扩展：</p>
 
 <pre class="code" data-lang="ts">export default function myExtension(pi: ExtensionAPI) {
 	pi.registerTool({
@@ -48,205 +48,198 @@
 	});
 }</pre>
 
-<p>这就是全部。把它放进项目的 <code>.pi/extensions/</code> 目录，pi 启动时会发现并加载它，于是模型多了一个 <code>hello</code> 工具。没有配置文件，没有清单，没有注册表——一个导出工厂函数的 TypeScript 文件就是一个扩展。</p>
+<p>放进 <code>.pi/extensions/</code>，pi 启动时发现并加载，模型就多了一个 <code>hello</code> 工具。没有配置文件，没有清单，没有注册表——一个导出工厂函数的 TypeScript 文件就是扩展。</p>
+
+<p>加载用 <strong>jiti</strong>（<code>loader.ts</code>，911 行）——一个即时编译 TypeScript 的加载器，扩展文件不需要预编译。发现的位置（<code>docs/extensions.md</code>）：</p>
+
+<ul>
+<li><code>~/.pi/agent/extensions/*.ts|*.js</code> 与子目录（全局）</li>
+<li><code>.pi/extensions/...</code>（项目本地，同布局）——<strong>信任门控</strong></li>
+<li>settings.json 的 <code>packages</code> / <code>extensions</code> 声明（npm:、git:、本地路径）</li>
+<li><code>-e/--extension</code> flag 与内置扩展（<code>builtin:&lt;name&gt;</code>）</li>
+</ul>
+
+<p>扩展的 import 被映射到 Pi 自己的包副本（<code>@earendil-works/pi-coding-agent</code>、<code>pi-agent-core</code>、<code>pi-ai</code>、<code>pi-tui</code>、typebox……），「所以扩展与 Pi 共享类和注册表」——扩展注册的工具与内置工具是同一个类系统的实例。npm 依赖也行：扩展旁边放 <code>package.json</code>，<code>node_modules/</code> 自动解析。</p>
 
 <hr class="sep">
 
-<h2 id="extension-api"><code>ExtensionAPI</code>：约 40 种事件 + 注册面</h2>
+<h2 id="events">41 种类型化事件</h2>
 
-<p><code>ExtensionAPI</code>（<code>packages/coding-agent/src/core/extensions/types.ts:1193</code>）是扩展能做的全部事情。它分几大类。</p>
+<p><code>ExtensionAPI</code> 是扩展能做的全部事情。第一大类是事件订阅——从源码数出来，<strong>整整 41 种</strong>，每种都有精确的类型化 payload 与返回值。按生命周期分组：</p>
 
-<h3>事件订阅：<code>on(...)</code></h3>
+<ul>
+<li><strong>引导与资源</strong>：<code>project_trust</code>、<code>resources_discover</code>、<code>mcp_servers_change</code></li>
+<li><strong>会话</strong>：<code>session_start</code>、<code>session_info_changed</code>、<code>session_before_switch</code>、<code>session_before_fork</code>、<code>session_before_compact</code>、<code>session_compact</code>、<code>session_compact_failed</code>、<code>session_shutdown</code>、<code>session_before_tree</code>、<code>session_tree</code></li>
+<li><strong>上下文与提供商</strong>：<code>context</code>、<code>context_with_system</code>、<code>cache_warming_decision</code>、<code>before_provider_request</code>、<code>before_provider_headers</code>、<code>after_provider_response</code>、<code>provider_stream_event</code></li>
+<li><strong>Agent 与轮次</strong>：<code>before_agent_start</code>、<code>agent_start</code>、<code>agent_end</code>、<code>agent_before_settle</code>、<code>agent_settled</code>、<code>ui_prompt_start</code>、<code>ui_prompt_end</code>、<code>turn_start</code>、<code>turn_end</code></li>
+<li><strong>消息与工具</strong>：<code>message_start</code>、<code>message_update</code>、<code>message_end</code>、<code>tool_execution_start</code>、<code>tool_execution_update</code>、<code>tool_execution_end</code>、<code>tool_call</code>、<code>tool_result</code></li>
+<li><strong>选择与输入</strong>：<code>model_select</code>、<code>thinking_level_select</code>、<code>user_bash</code>、<code>input</code></li>
+</ul>
 
-<p>扩展可以订阅约 40 种事件，每种都有精确的类型化 payload 和返回值。<code>on</code> 是一组重载：</p>
+<p>订阅的形态是重载链，每个重载精确约束事件类型与返回类型：</p>
 
 <pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/extensions/types.ts">export interface ExtensionAPI {
-	// 会话生命周期
-	on(event: "project_trust", handler: ProjectTrustHandler): void;
-	on(event: "session_start", handler: ExtensionHandler&lt;SessionStartEvent&gt;): void;
-	on(event: "session_before_switch", handler: ExtensionHandler&lt;SessionBeforeSwitchEvent, SessionBeforeSwitchResult&gt;): void;
-	on(event: "session_before_fork", handler: ExtensionHandler&lt;SessionBeforeForkEvent, SessionBeforeForkResult&gt;): void;
-	on(event: "session_before_compact", handler: ExtensionHandler&lt;SessionBeforeCompactEvent, SessionBeforeCompactResult&gt;): void;
-	on(event: "session_shutdown", handler: ExtensionHandler&lt;SessionShutdownEvent&gt;): void;
-	// 提供商层
-	on(event: "context", handler: ExtensionHandler&lt;ContextEvent, ContextEventResult&gt;): void;
-	on(event: "before_provider_request", handler: ExtensionHandler&lt;BeforeProviderRequestEvent, BeforeProviderRequestEventResult&gt;): void;
-	on(event: "before_provider_headers", handler: ExtensionHandler&lt;BeforeProviderHeadersEvent&gt;): void;
-	on(event: "after_provider_response", handler: ExtensionHandler&lt;AfterProviderResponseEvent&gt;): void;
-	// Agent / 轮次 / 消息
-	on(event: "before_agent_start", handler: ExtensionHandler&lt;BeforeAgentStartEvent, BeforeAgentStartEventResult&gt;): void;
-	on(event: "agent_start", handler: ExtensionHandler&lt;AgentStartEvent&gt;): void;
-	on(event: "turn_start", handler: ExtensionHandler&lt;TurnStartEvent&gt;): void;
-	on(event: "message_end", handler: ExtensionHandler&lt;MessageEndEvent, MessageEndEventResult&gt;): void;
-	// 工具
-	on(event: "tool_call", handler: ExtensionHandler&lt;ToolCallEvent, ToolCallEventResult&gt;): void;
-	on(event: "tool_result", handler: ExtensionHandler&lt;ToolResultEvent, ToolResultEventResult&gt;): void;
-	// 输入
-	on(event: "input", handler: ExtensionHandler&lt;InputEvent, InputEventResult&gt;): void;
-	on(event: "user_bash", handler: ExtensionHandler&lt;UserBashEvent, UserBashEventResult&gt;): void;
-	// ... 共约 40 种
+	on(event: "project_trust", handler: ProjectTrustHandler): () =&gt; void;
+	on(event: "session_before_compact", handler: ExtensionHandler&lt;SessionBeforeCompactEvent, SessionBeforeCompactResult&gt;): () =&gt; void;
+	// ...
+	on(event: "tool_call", handler: ExtensionHandler&lt;ToolCallEvent, ToolCallEventResult&gt;): () =&gt; void;
+	on(event: "tool_result", handler: ExtensionHandler&lt;ToolResultEvent, ToolResultEventResult&gt;): () =&gt; void;
+	on(event: "input", handler: ExtensionHandler&lt;InputEvent, InputEventResult&gt;): () =&gt; void;
+	// ... 共 41 种，全部返回退订函数
 }</pre>
 
-<p>注意 <code>ExtensionHandler&lt;Event, Result&gt;</code> 这个泛型：每种事件的 payload 类型和返回值类型都是精确约束的。订阅 <code>tool_call</code> 事件时，你的 handler 收到的 <code>event</code> 是 <code>ToolCallEvent</code> 类型，返回 <code>ToolCallEventResult</code>（可以 <code>{ block: true, reason }</code> 阻止工具）。写错事件名、payload 字段、返回类型，都会在<strong>编译期</strong>报错。</p>
+<p>注意每个 <code>on</code> 都返回退订函数——v1.x 的细节进步。订阅 <code>tool_call</code> 时，handler 收到 <code>ToolCallEvent</code>、可返回 <code>{ block: true, reason, terminate? }</code>（阻止执行；<code>terminate</code> 还能<em>提示</em> agent 在本批工具后停下——只有批内每个最终结果都置 true 才提前终止）。写错事件名、payload 字段、返回类型，都在<strong>编译期</strong>报错。</p>
 
-<p>这与运行时钩子字符串形成鲜明对比。回忆第 6 章 Harness 的 <code>AgentHarnessEventResultMap</code>——产品层的扩展系统继承了那个"类型化扩展"的品味，并把它发扬光大。约 40 种事件覆盖了会话、提供商、Agent、轮次、消息、工具、输入的整个生命周期。</p>
-
-<p>这些事件很多是我们在前几章见过的接缝的产品化暴露：</p>
-
-<ul>
-<li><code>context</code> → 第 3 章的 <code>transformContext</code> 槽位</li>
-<li><code>tool_call</code>/<code>tool_result</code> → 第 4 章的 <code>beforeToolCall</code>/<code>afterToolCall</code></li>
-<li><code>input</code> → 第 9 章 <code>prompt()</code> 漏斗的扩展拦截</li>
-<li><code>before_provider_headers</code> → 第 8 章 <code>streamFn</code> 里的 <code>transformHeaders</code></li>
-<li><code>session_before_compact</code>/<code>session_before_tree</code> → 第 7 章的压缩/分支 hook</li>
-</ul>
-
-<p>核心和 Harness 提供机制（槽位），产品层的扩展系统把这些机制暴露成约 40 个类型化事件给扩展。这是分层的又一次体现。</p>
-
-<h3>工具注册：<code>registerTool</code></h3>
-
-<pre class="code" data-lang="ts">registerTool&lt;TParams extends TSchema, TDetails, TState&gt;(tool: ToolDefinition&lt;TParams, TDetails, TState&gt;): void;</pre>
-
-<p>扩展注册的工具用的是第 4 章的 <code>ToolDefinition</code>——带 <code>promptSnippet</code>、<code>promptGuidelines</code>、<code>renderCall</code>、<code>renderResult</code> 的丰富接口。于是自定义工具天然获得：进入系统提示词（snippet/guidelines，第 10 章）、在终端里被渲染（renderCall/renderResult，第 12 章）、被循环执行（第 4 章）。<code>registerTool</code> 内部把 <code>ToolDefinition</code> 包成 <code>AgentTool</code>（<code>wrapToolDefinition</code>）交给核心。</p>
-
-<p>自定义工具和内置工具在系统里是完全平等的——模型不知道也不关心一个工具是内置的还是扩展注册的。这是工具自描述设计的终极收益：扩展工具不需要任何特殊处理。</p>
-
-<h3>命令、快捷键、flag 注册</h3>
-
-<pre class="code" data-lang="ts">registerCommand(name: string, options: Omit&lt;RegisteredCommand, "name" | "sourceInfo"&gt;): void;
-registerShortcut(shortcut: KeyId, options: { description?; handler: (ctx) =&gt; void | Promise&lt;void&gt; }): void;
-registerFlag(name: string, options: { description?; type: "boolean" | "string"; default? }): void;
-getFlag(name: string): boolean | string | undefined;</pre>
-
-<p>扩展可以注册：</p>
-
-<ul>
-<li><strong>斜杠命令</strong>（<code>registerCommand</code>）：加入第 10 章的 <code>/</code> 命令面，与 22 个内置命令并列。</li>
-<li><strong>快捷键</strong>（<code>registerShortcut</code>）：<code>shortcut</code> 是第 13 章的类型安全 <code>KeyId</code>，绑定一个 handler。</li>
-<li><strong>CLI flag</strong>（<code>registerFlag</code>）：回忆第 8 章——核心 CLI 把未知 <code>--flag</code> 收集进 <code>unknownFlags</code>，扩展通过 <code>registerFlag</code> 声明自己的 flag、用 <code>getFlag</code> 读取。于是扩展能拥有自己的命令行参数。</li>
-</ul>
-
-<p>这三个注册面让扩展可以接入产品的每一个交互入口：命令、键盘、命令行。</p>
-
-<h3>渲染注册</h3>
-
-<pre class="code" data-lang="ts">registerMessageRenderer&lt;T&gt;(customType: string, renderer: MessageRenderer&lt;T&gt;): void;
-registerEntryRenderer&lt;T&gt;(customType: string, renderer: EntryRenderer&lt;T&gt;): void;
-registerMarkdownTransformer(transformer: MarkdownTransformer): void;</pre>
-
-<p>回忆第 5 章：<code>AgentMessage</code> 可通过声明合并扩展自定义类型。扩展可以注册自定义消息类型，并用 <code>registerMessageRenderer</code>/<code>registerEntryRenderer</code> 提供它们在终端里的渲染器（返回 <code>pi-tui</code> 组件）。<code>registerMarkdownTransformer</code> 则可以在 pi 渲染前变换用户/助手的 Markdown。</p>
-
-<p>于是扩展不仅能影响 Agent 的行为，还能影响它的<strong>呈现</strong>——自定义消息类型 + 自定义渲染，让扩展可以往转录里加任何它想显示的东西。</p>
-
-<h3>动作：跨进程的 UI</h3>
-
-<p><code>ExtensionAPI</code> 还提供一组"动作"方法（节选）：<code>select</code>、<code>confirm</code>、<code>input</code>、<code>notify</code>、widget 等。扩展可以弹一个选择框、要一个确认、请求输入、发一个通知。</p>
-
-<p>这些 UI 动作在交互模式下由 TUI 直接渲染。但在 RPC 模式下（第 11 章），它们通过 <code>extension_ui_request</code>/<code>extension_ui_response</code> 机制跨越进程边界——UI 请求被序列化发给对端（IDE），对端渲染并把用户选择发回来。于是同一个扩展，在交互模式和 RPC 模式下都能弹 UI，只是渲染的位置不同。这是"事件流即契约"在扩展 UI 上的延伸。</p>
+<p>这 41 种事件大多是前几章见过的接缝的产品化：<code>context</code> → 第 9 章 <code>transformContext</code> 槽位；<code>tool_call</code>/<code>tool_result</code> → 第 4 章的工具钩子；<code>input</code> → 第 9 章 <code>prompt()</code> 漏斗；<code>before_provider_headers</code> → 第 8 章 <code>streamFn</code>；<code>session_before_compact</code>/<code>session_before_tree</code> → 第 7 章的压缩与分支钩子；<code>agent_before_settle</code>/<code>agent_settled</code> → 第 9 章的外层循环边界；<code>cache_warming_decision</code> → 第 2 章的缓存预热；<code>tool_execution_*</code> 带 <code>parentToolCallId</code> → 第 16 章 codemode 的嵌套调用。<strong>核心提供机制，扩展系统把机制暴露成事件。</strong></p>
 
 <hr class="sep">
 
-<h2 id="loading">扩展的加载与信任</h2>
+<h2 id="register">注册面：工具、命令、快捷键、flag、渲染、提供商</h2>
 
-<p>扩展从哪里来？由 <code>ResourceLoader</code>（第 10 章）发现，<code>discoverAndLoadExtensions</code>（<code>packages/coding-agent/src/core/extensions/loader.ts</code>）加载，<code>ExtensionRunner</code>（<code>runner.ts</code>）运行。发现的位置包括：</p>
+<p>事件之外，<code>ExtensionAPI</code> 的注册面覆盖了产品的每个交互入口：</p>
 
-<ul>
-<li>项目的 <code>.pi/extensions/</code></li>
-<li>用户全局的 <code>~/.pi/extensions/</code></li>
-<li><code>--extension/-e</code> flag 指定的路径</li>
-<li>内置扩展（<code>builtInExtensions</code>）</li>
-</ul>
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/extensions/types.ts">	// 工具：第 4 章的 ToolDefinition——自带 snippet/guidelines/renderCall/renderResult
+	registerTool&lt;TParams extends TSchema, TDetails, TState&gt;(tool: ToolDefinition&lt;...&gt;): void;
 
-<p>加载受<strong>项目信任</strong>门控（第 1 章）。这是安全模型的关键落点：项目目录里的扩展来自可能不可信的第三方仓库，它们能注册工具、拦截事件、影响 Agent 行为——这是巨大的攻击面。所以 pi 在加载项目扩展前会问："你信任这个项目吗？"不信任（<code>--no-approve</code>）就不加载其扩展。</p>
+	// 命令 / 快捷键 / CLI flag
+	registerCommand(name: string, options: Omit&lt;RegisteredCommand, "name" | "sourceInfo"&gt;): void;
+	registerShortcut(shortcut: KeyId, options: { description?; handler }): void;
+	registerFlag(name: string, options: { description?; type: "boolean" | "string"; default? }): void;
+	getFlag(name: string): boolean | string | undefined;
 
-<p>回忆第 1 章：Pi Agent 没有逐工具审批，把隔离交给容器。但扩展加载这个项目信任决策，是它在"边界处一次性把关"的具体体现——不在每个工具调用前设卡，但在加载可能恶意的扩展前问你一次。<code>project_trust</code> 事件甚至允许扩展参与这个决策（<code>ProjectTrustHandler</code>）。</p>
+	// 渲染
+	registerMessageRenderer&lt;T&gt;(customType: string, renderer: MessageRenderer&lt;T&gt;): void;
+	registerEntryRenderer&lt;T&gt;(customType: string, renderer: EntryRenderer&lt;T&gt;): void;
+	registerMarkdownTransformer(transformer: MarkdownTransformer, options?): void;
+	registerToolRenderer(resolver: ToolRendererResolver): void;
 
-<p><code>--no-extensions</code> 可以完全禁用扩展，<code>--extension</code> 可以显式加载特定扩展。未知 flag 通过 <code>unknownFlags</code> 转交给扩展（第 8 章）。</p>
+	// 提供商与 MCP
+	registerProvider(provider: Provider | string, config?): void;
+	registerMcpServer(name: string, config: McpServerConfig): void;   // 任何扩展都能注册 MCP 服务器
+
+	// 会话动作与只读视图
+	sendMessage&lt;T&gt;(message, options?): void;
+	exec(command: string, args: string[], options?): Promise&lt;ExecResult&gt;;
+	getSettings(): Settings;
+	getCommands(): SlashCommandInfo[];</pre>
+
+<p>几个值得展开的点。</p>
+
+<p><strong>自定义工具与内置工具完全平等。</strong> <code>registerTool</code> 用的是第 4 章的 <code>ToolDefinition</code>——扩展工具自动获得系统提示词曝光（snippet/guidelines）、终端渲染（renderCall/renderResult）、循环执行的全部待遇。模型不知道也不关心一个工具是内置还是扩展注册的。</p>
+
+<p><strong>连「新增提供商」都是注册面。</strong> <code>registerProvider</code> 的注释给了三个用例：注册全新提供商、<em>覆盖</em>内置的 <code>anthropic</code>（比如企业代理）、注册自定义 API。llama.cpp 内置扩展走的就是这条路（下面细讲）。</p>
+
+<p><strong>工具执行上下文里有 <code>executeTool</code>。</strong> 扩展工具的 <code>execute()</code> 收到一个带 <code>executeTool(name, args)</code> 的上下文——工具可以调用其他工具，产生的嵌套调用记录在结果的 <code>nestedCalls</code> 上（第 7 章文件足迹、第 9 章事件记账认的就是它）。注释直接点名：<strong>「就像 <code>codemode</code> 工具那样」</strong>——codemode 的嵌套调用模型就是从这个扩展 API 长出来的。</p>
+
+<p><strong>渲染注册面覆盖到「工具怎么画」。</strong> 除了自定义消息/条目渲染器，<code>registerToolRenderer</code> 让扩展按「解析器链」决定工具调用的绘制方式——按扩展加载顺序运行。产品 UI 的最后一段也是可扩展的。</p>
+
+<h3 id="ui">跨进程 UI：<code>ExtensionUIContext</code></h3>
+
+<p>扩展弹窗靠 <code>ctx.ui</code>：<code>select</code>、<code>confirm</code>、<code>input</code>、<code>notify</code>、<code>onTerminalInput</code>、<code>setStatus</code>、<code>setWorkingMessage</code>/<code>setWorkingVisible</code>、<code>setWidget</code>、<code>setFooter</code>——以及一个狠的：<code>setEditorComponent(factory)</code>，<strong>整个替换输入框组件</strong>（第 13 章的 <code>EditorComponent</code> 契约在这里兑现：vim 模式扩展可以接管用户输入框）。</p>
+
+<p>这些 UI 在交互模式下由 TUI 渲染；在 RPC 模式下（第 11 章）通过 <code>extension_ui_request</code>/<code>extension_ui_response</code> 跨越进程边界——IDE 渲染、用户选择发回。同一个扩展，两种宿主，同一套代码。</p>
 
 <hr class="sep">
 
-<h2 id="llama">内置扩展：llama.cpp</h2>
+<h2 id="builtin">内置扩展：扩展系统即产品架构</h2>
 
-<p>最有趣的例子是内置扩展。<code>packages/coding-agent/src/extensions/index.ts</code>：</p>
+<p>现在到本章的高潮。看随产品分发的内置扩展清单（<code>src/extensions/index.ts</code>）：</p>
+
+<figure class="fig">
+  <div class="fig-box"><canvas data-fig="ext-architecture" data-w="900" data-h="560"></canvas></div>
+  <figcaption>图 1：扩展系统即产品架构。核心只发事件、接受注册；连 codemode、MCP、tool_search、llama.cpp 这些「最像核心功能」的东西，都是从 ExtensionAPI 这条总线住进来的普通乘客。</figcaption>
+</figure>
 
 <pre class="code" data-lang="ts" data-file="packages/coding-agent/src/extensions/index.ts">export const builtInExtensions: InlineExtension[] = [
-	{ name: "llama.cpp", factory: llamaExtension, hidden: true },
+	{ name: "llama.cpp", factory: llamaExtension, builtin: true },
+	// Replaceable: an extension that registers `codemode`, `tool_search`, or `/mcp` (such as a third-party
+	// MCP extension) takes over instead of running alongside the built-in one.
+	{ name: "codemode", factory: codemodeExtension, replaceable: true, builtin: true },
+	{ name: "tool-search", factory: toolSearchExtension, replaceable: true, builtin: true },
+	{ name: "mcp", factory: mcpExtension, replaceable: true, builtin: true },
 ];</pre>
 
-<p>Pi Agent 把 <strong>llama.cpp 本地模型支持</strong>做成了一个扩展（<code>src/extensions/llama/</code>）！这个扩展包含 <code>provider.ts</code>（注册一个本地模型提供商）、<code>client.ts</code>（与 llama.cpp 服务器通信）、<code>huggingface.ts</code>（下载模型）、<code>ui.ts</code>（模型管理界面）。</p>
+<p>四个内置扩展，各管一段「本来最像核心功能」的东西：</p>
 
-<p>这个例子完美诠释了扩展系统的表达力：<strong>连"新增一个 LLM 提供商"都可以是扩展，而不必进核心。</strong> 回忆第 2 章，<code>pi-ai</code> 的提供商是核心能力；但 llama.cpp 这种"小众、可选、需要额外依赖"的提供商，被放在扩展里，按需加载。核心的提供商列表保持精简，长尾需求由扩展承接。</p>
+<ul>
+<li><strong><code>codemode</code></strong>（<code>extensions/codemode/</code>）：注册 <code>codemode</code> 工具——QuickJS 沙箱里跑模型写的 JS。注意它的注释：「<code>codemode</code> 以<strong>未激活</strong>状态注册。用 <code>--tools</code>、<code>defaultTools</code> 设置或 <code>setActiveTools()</code> 激活；当 MCP 工具只能从脚本触达时，MCP 扩展会激活它。」第 16 章详述。</li>
+<li><strong><code>tool-search</code></strong>（<code>extensions/tool-search/</code>）：注册 <code>tool_search</code> 工具，同样未激活——按需声明工具给模型。第 15 章详述。</li>
+<li><strong><code>mcp</code></strong>（<code>extensions/mcp/</code>，11 个文件）：连接 <code>mcp.json</code> 里的服务器与扩展经 <code>pi.registerMcpServer()</code> 注册的服务器；工具命名为 <code>mcp__&lt;server&gt;__&lt;tool&gt;</code>；默认曝光 <code>codemode</code>——「这把 MCP 工具挡在模型的工具声明之外」。它还提供 <code>/mcp</code> 管理器、<code>pi mcp</code> CLI 子命令（懒加载）、OAuth、资源工具。第 15 章详述。</li>
+<li><strong><code>llama.cpp</code></strong>（<code>extensions/llama/</code>）：注册本地模型提供商、下载 HuggingFace 模型、模型管理 UI——「新增一个 LLM 提供商」这件事本身就住在扩展里。</li>
+</ul>
 
-<p><code>hidden: true</code> 意味着它不出现在扩展列表里（它是内置的，不需要用户管理）。第 8 章的 <code>main()</code> 通过 <code>MainOptions.extensionFactories</code> 把它注入。</p>
+<p>两个设计细节值得玩味。</p>
+
+<p><strong><code>replaceable: true</code>：内置扩展可被顶替。</strong> 注释写得明白：注册了同名 <code>codemode</code>、<code>tool_search</code> 或 <code>/mcp</code> 的第三方扩展会<strong>接管</strong>而不是与内置并存。也就是说，连「内置」都不是终身的——内置扩展与第三方扩展走的是同一套加载与替换规则。核心对这些功能的「拥有」，比普通扩展多不了多少。</p>
+
+<p><strong>未激活注册：能力存在，曝光为零。</strong> codemode 与 tool_search 注册了就在那，但默认不激活、不进模型的工具声明——激活是用户/设置/其他扩展的决定。第 4 章的「工具曝光模型」在这里有了实现形态：曝光不是核心写死的清单，而是运行时由扩展协作决定的状态。</p>
+
+<p>这就是「扩展系统即产品架构」的完整证据链：MCP 客户端是独立包（<code>pi-mcp</code>），沙箱是独立包（<code>pi-codemode</code>），而把它们变成产品能力的那段代码——连接、命名、曝光、激活、UI——全部是普通扩展，与社区扩展没有任何机制上的差别。</p>
 
 <hr class="sep">
 
-<h2 id="lighter">skills、模板、主题：更轻的扩展点</h2>
+<h2 id="loading">加载与信任</h2>
 
-<p>扩展系统（TypeScript 代码）是最强大的扩展点，但不是唯一的。第 10 章介绍的几个机制是更轻量的扩展方式：</p>
+<p>扩展加载受<strong>项目信任</strong>门控（第 1、8 章）——项目 <code>.pi/extensions/</code> 里的代码来自可能不可信的仓库，信任授予前不加载。<code>docs/extensions.md</code> 开头的安全警告直白得罕见：「扩展以你的完整系统权限运行，可以执行任意代码。只从你信任的来源安装。」</p>
+
+<p>Pi 没有逐工具审批，把把关放在两处：<strong>加载扩展前问一次信任</strong>，以及<strong>容器隔离</strong>（第 1 章）。<code>project_trust</code> 事件允许扩展参与信任决策本身。</p>
+
+<p>包的分发走 <strong>Pi packages</strong>（<code>docs/packages.md</code>）：一个目录或 npm 包，把扩展、skills、prompt 模板、主题作为一个单元分发。安装源支持 npm、git、本地路径；个人安装写入 <code>~/.pi/agent/settings.json</code>，项目安装（<code>--local</code>）写入 <code>.pi/settings.json</code>——且只在信任授予后读取。启动时某个包安装失败（比如 npm 不可达），Pi 警告、跳过该包资源、继续运行，下次启动或 <code>/reload</code> 再试。<strong>一个坏包拖不垮整个产品</strong>——资源系统的容错原则在包层面同样成立。</p>
+
+<hr class="sep">
+
+<h2 id="ecosystem">资源生态：门槛与能力成正比</h2>
+
+<p>TypeScript 扩展是最强的扩展点，但不是唯一的。完整的分层：</p>
 
 <div class="table-wrap">
 <table>
 <thead><tr><th>扩展点</th><th>形式</th><th>能力</th><th>门槛</th></tr></thead>
 <tbody>
-<tr><td><strong>扩展</strong></td><td>TypeScript 代码</td><td>工具、事件、命令、UI、提供商……一切</td><td>高（要写代码）</td></tr>
-<tr><td><strong>skills</strong></td><td><code>SKILL.md</code> 文件</td><td>给模型的任务指令</td><td>低（写 Markdown）</td></tr>
-<tr><td><strong>prompt 模板</strong></td><td>模板文件</td><td>用户提示词快捷方式</td><td>低</td></tr>
-<tr><td><strong>主题</strong></td><td>JSON 文件</td><td>终端配色</td><td>低</td></tr>
-<tr><td><strong>自定义提供商</strong></td><td>扩展 + <code>pi-ai</code> API</td><td>接入新 LLM</td><td>中</td></tr>
+<tr><td><strong>扩展</strong></td><td>TypeScript 代码</td><td>工具、41 种事件、命令、快捷键、flag、UI、提供商、MCP……一切</td><td>高（写代码）</td></tr>
+<tr><td><strong>Pi packages</strong></td><td>npm/git 包</td><td>把上述资源打包分发</td><td>中（打包）</td></tr>
+<tr><td><strong>skills</strong></td><td><code>SKILL.md</code></td><td>给模型的任务指令（两阶段加载）</td><td>低（写 Markdown）</td></tr>
+<tr><td><strong>prompt 模板</strong></td><td>模板文件</td><td>用户的提示词快捷方式（参数语法）</td><td>低</td></tr>
+<tr><td><strong>主题</strong></td><td>JSON 文件</td><td>终端配色（OKLCH 可用）</td><td>低</td></tr>
 </tbody>
 </table>
 </div>
 
-<p>这是一个<strong>分层的扩展体系</strong>：简单的需求（加一段任务指令）用 skill 这种纯文本方式，复杂的需求（注册工具、拦截事件）用 TypeScript 扩展。门槛与能力成正比。用户不必为了"给模型加一条规则"而写一个扩展——那是 skill 的工作。</p>
-
-<p>这种分层本身就是最小化哲学的体现：核心不内置一堆"规则配置""模板配置"的复杂机制，而是提供从纯文本到代码的渐进扩展点，让用户按需选择最轻的那个。</p>
+<p>简单的需求用纯文本，复杂的需求用代码，中间的用包。用户不必为了「给模型加一条规则」写扩展——那是 skill 的工作。这种分层本身就是最小化哲学的体现：核心不内置「规则配置」「模板配置」这些机制，而是提供从轻到重的渐进扩展点，让用户按需选最轻的那个。</p>
 
 <hr class="sep">
 
-<h2 id="mcp">为什么没有 MCP</h2>
+<h2 id="mcp">MCP 回来了，但形式变了</h2>
 
-<p>现在回答那个问题：为什么 Pi Agent 不支持 MCP（Model Context Protocol）？</p>
+<p>旧版书写到这里时，答案是「Pi 不做 MCP，扩展可以实现」。v1.8.0 的答案变了，而且变得漂亮：<strong>MCP 做了——客户端独立成包（<code>pi-mcp</code>），集成做成内置扩展（<code>extensions/mcp/</code>），默认曝光策略把 MCP 的工具声明污染挡在模型上下文之外。</strong></p>
 
-<p>MCP 是一个标准化的"外部工具协议"——它定义了 Agent 如何连接外部工具服务器（8 种传输方式、OAuth、工具封装）。综合体路线（如 Claude Code）内置 MCP，让 Agent 能接入庞大的 MCP 工具生态。</p>
+<p>复杂性守恒没有失效，它换了答案。守恒的不是「不做 MCP」，而是「<strong>复杂性不进核心</strong>」：协议实现（stdio/HTTP、OAuth）在独立包，产品集成在扩展，核心的工具管线一行没改——MCP 工具走的就是 pi 自己的 <code>tool_call</code>/<code>tool_result</code> 管线，权限扩展对它们同样生效。</p>
 
-<p>Pi Agent 的选择是：<strong>不内置，但扩展可以实现。</strong> 它的逻辑是：</p>
-
-<ol>
-<li>MCP 是一个<strong>可选的、外部生态相关</strong>的能力，不属于"最小核心"。</li>
-<li>扩展系统足够强大，完全可以写一个"连接 MCP 服务器、把 MCP 工具注册成 pi 工具"的扩展（用 <code>registerTool</code> + 一个 MCP 客户端）。</li>
-<li>内置 MCP 会把 8 种传输、OAuth、协议版本管理这些复杂性吸进核心——违背最小化原则。</li>
-</ol>
-
-<p>于是 Pi Agent 把"是否支持 MCP"变成了一个扩展决策，而非核心决策。想要 MCP 的用户，装一个 MCP 扩展即可；不想要的用户，核心里根本没有这份代码。</p>
-
-<p>这与第 2 章"llama.cpp 作为扩展"是同一个逻辑：<strong>长尾的、可选的、生态相关的能力，交给扩展；核心只保留普遍的、必需的。</strong> 这是最小化核心保持最小的根本方法——不是不做这些事，而是让它们成为可插拔的边缘。</p>
-
-<p>当然，这个选择有代价：Pi Agent 开箱即用地接入 MCP 生态不如内置 MCP 的方案方便，需要社区提供扩展。这是"最小化"与"开箱即用"之间的权衡，Pi Agent 明确选择了前者。</p>
+<p>而「曝光污染」这个问题——几百个 MCP 工具声明塞满模型上下文——的答案是 codemode 与 tool_search，它们同样住在扩展里。这三个机制互相引用、共同构成一个完整的设计。MCP 与 codemode 的深入分析分别属于第 15、16 章；本章只需要记住一个事实：<strong>它们能以扩展形态存在，本身就是扩展系统表达力的证明。</strong></p>
 
 <hr class="sep">
 
 <h2 id="practice">实践应用</h2>
 
-<p>Pi Agent 的扩展系统为"如何设计可扩展系统"提供了四条可迁移的模式。</p>
+<p>Pi 的扩展系统为「如何设计可扩展系统」提供了四条可迁移的模式。</p>
 
-<p><strong>扩展性用类型化 API，而非钩子字符串。</strong> 扩展面对一个强类型的 <code>ExtensionAPI</code>，约 40 种事件的 payload 和返回值都有精确类型，写错编译报错。它解决的问题是：运行时钩子字符串（事件名、payload 形状）要到运行时才暴露错误，且没有自动补全。当扩展面是类型化的，扩展开发就有了编译期安全和 IDE 支持，可维护性大幅提升。</p>
+<p><strong>扩展性用类型化 API，而非钩子字符串。</strong> 41 种事件的 payload 与返回值都有精确类型，写错编译报错，每个订阅返回退订函数。它解决的问题是：运行时钩子字符串的错误要到运行时才暴露，且没有自动补全。类型化让扩展开发获得编译期安全与 IDE 支持。</p>
 
-<p><strong>扩展与内置在系统里平等。</strong> 扩展注册的工具用同一个 <code>ToolDefinition</code>，与内置工具被同样对待；连新增提供商都可以是扩展。它解决的问题是：扩展是"二等公民"，能力受限或需要特殊路径。当扩展和内置走同一套机制，扩展的表达力就没有人为上限，核心也无需为扩展开特例。</p>
+<p><strong>让内置功能住在扩展里，并允许被顶替。</strong> codemode、tool_search、MCP、llama.cpp 都是内置扩展，且标着 <code>replaceable</code>。它解决的问题是：「内置」与「扩展」两套机制，扩展永远是二等公民。当内置功能走同一套加载与替换规则，扩展的表达力没有人为上限，核心也无需为扩展开特例——这是「最小化核心」最 hard 的验证方式。</p>
 
-<p><strong>分层扩展点，门槛与能力成正比。</strong> 纯文本的 skill/模板/主题给简单需求，TypeScript 扩展给复杂需求。它解决的问题是：只有一种重量级的扩展方式，导致"加一条规则"也要写代码。当扩展点从轻到重分层，用户总能选到最轻的那个，核心也不必内置各种配置机制。</p>
+<p><strong>注册即曝光，曝光即状态。</strong> 工具注册了不等于模型看得见——激活集、白名单、MCP 曝光策略共同决定模型看到什么。它解决的问题是：能力注册与能力曝光耦合，加一个工具就是给模型加一次噪音。把「存在」与「可见」分开，工具生态的规模才不再惩罚上下文质量。</p>
 
-<p><strong>把可选生态能力外推为扩展。</strong> MCP、llama.cpp 这类可选/生态相关的能力不进核心，而由扩展承接。它解决的问题是：核心被长尾需求绑架，越来越臃肿。当核心只保留普遍必需的能力，把长尾交给可插拔扩展，核心就能长期保持最小——这是"复杂性守恒"在扩展维度的落地。</p>
+<p><strong>分层扩展点，门槛与能力成正比。</strong> skill/模板/主题给纯文本需求，包给分发，代码扩展给一切。它解决的问题是：只有一种重量级扩展方式，「加一条规则」也要写代码。从轻到重分层，用户总能选到最轻的那个。</p>
 
 <hr class="sep">
 
 <h2 id="summary">总结</h2>
 
-<p>Pi Agent 的扩展系统是最小化哲学的 payoff：核心保持最小，是因为几乎所有"多做一件事"的需求都能通过扩展满足。扩展是一个工厂函数 <code>(pi: ExtensionAPI) =&gt; void</code>，<code>ExtensionAPI</code> 提供约 40 种类型化事件订阅、工具/命令/快捷键/flag 注册、自定义消息渲染、以及跨进程的 UI 动作。扩展加载受项目信任门控——这是"边界处一次性把关"安全模型的落点。内置的 llama.cpp 扩展证明了连"新增提供商"都可以是扩展；skills/模板/主题则是更轻的扩展点。</p>
+<p>Pi 的扩展系统是最小化哲学的 payoff：扩展是一个工厂函数 <code>(pi: ExtensionAPI) =&gt; void</code>，<code>ExtensionAPI</code> 提供 41 种类型化事件、工具/命令/快捷键/flag/渲染器/提供商/MCP 服务器注册、嵌套工具执行（<code>executeTool</code>）、以及跨进程的 UI 上下文——连输入框组件都可以整体替换。加载用 jiti 即时编译，发现覆盖全局、项目、settings、包与 flag 五个来源，项目来源受信任门控。最有力的证据是内置扩展清单：codemode、tool_search、MCP、llama.cpp 全部以普通扩展的形态住进产品，其中三个可被第三方顶替，两个默认未激活。skills、模板、主题与 Pi packages 构成从轻到重的完整生态。</p>
 
-<p>它没有 MCP，也没有运行时钩子字符串——这不是缺失，而是选择：MCP 这类可选生态能力交给扩展实现，扩展性本身用强类型 API 而非字符串钩子来表达。理解了这一点，你就理解了 Pi Agent 如何在"不内置一切"的前提下，依然拥有近乎无限的扩展能力。</p>
+<p>旧书问「为什么 Pi 不做 MCP」，新书的答案是「做了，但每一个组成部分都住在核心之外」。<strong>衡量一个扩展系统是否成功，不看它开放了什么，而看官方自己敢不敢住进去。</strong> Pi 敢——它把 MCP、codemode 和自己最先锋的两个实验都住了进去。</p>
 
-<p>下一章，我们看 Pi Agent 如何延伸到 localhost 之外：守护进程、RPC 子进程、远程中继，以及两套截然不同的远程控制设计。</p>
+<p>下一章，我们走进那个「曾经不做」的协议：MCP 客户端如何独立成包、如何以扩展形态接入、以及曝光模型如何驯服工具生态的规模。</p>
 
 <div id="pb-nav-holder"></div>
 </article>
@@ -254,5 +247,24 @@ registerMarkdownTransformer(transformer: MarkdownTransformer): void;</pre>
 </div>
 
 <script src="common.js?v=__CACHE_BUST__"></script>
+<script>
+PB.fig("ext-architecture", function (d) {
+  d.box({ id: "core", x: 300, y: 30, w: 300, h: 64, title: "核心", lines: ["pi-agent-core · AgentSession · 工具管线"], tone: "accent", titleSize: 13 });
+  d.box({ id: "bus", x: 150, y: 170, w: 600, h: 76, title: "ExtensionAPI", lines: ["41 种类型化事件 + 工具/命令/快捷键/flag/渲染/提供商注册面"], tone: "gold", titleSize: 13.5 });
+  d.box({ id: "b1", x: 20, y: 340, w: 200, h: 88, title: "内置扩展", lines: ["codemode · tool-search", "mcp · llama.cpp", "（可被第三方顶替）"], tone: "violet", titleSize: 12.5 });
+  d.box({ id: "b2", x: 240, y: 340, w: 200, h: 88, title: "第三方扩展", lines: [".pi/extensions/", "~/.pi/agent/extensions/"], tone: "teal", titleSize: 12.5 });
+  d.box({ id: "b3", x: 460, y: 340, w: 200, h: 88, title: "资源生态", lines: ["skills · 模板 · 主题"], tone: "teal", titleSize: 12.5 });
+  d.box({ id: "b4", x: 680, y: 340, w: 200, h: 88, title: "Pi packages", lines: ["npm: · git: · 本地路径"], tone: "slate", titleSize: 12.5 });
+
+  d.arrow("core", "bus", { from: "bottom", to: "top", label: "41 种事件" });
+  d.arrow("bus", "core", { from: "left", to: "left", bend: 90, label: "注册面" });
+  d.arrow("b1", "bus", { from: "top", to: "bottom" });
+  d.arrow("b2", "bus", { from: "top", to: "bottom" });
+  d.arrow("b3", "bus", { from: "top", to: "bottom" });
+  d.arrow("b4", "bus", { from: "top", to: "bottom" });
+
+  d.text("内置与第三方走同一套加载与替换规则——「官方自己住进去了」", 450, 490, { size: 12, color: d.theme.muted, halo: true });
+});
+</script>
 </body>
 </html>

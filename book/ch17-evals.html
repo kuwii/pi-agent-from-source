@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 17 章 · 行为评估：pi-evals | Pi Agent 源码解析</title>
+<link rel="stylesheet" href="style.css?v=__CACHE_BUST__">
+</head>
+<body data-chapter="ch17">
+
+<div id="pb-main">
+<div class="pb-content-col">
+<article class="chapter">
+
+<header class="chapter-head">
+  <p class="chapter-kicker">第七部分 · 质量与结语</p>
+  <h1>第 17 章：行为评估——pi-evals</h1>
+  <p class="chapter-sub">把"我的 Agent 变好了吗"从一个感觉变成一个数字：真实模型、隔离容器、成对对照，以及一个反客为主的新主角——文档本身的 lift</p>
+</header>
+
+<h2 id="hook">你怎么知道它变好了</h2>
+
+<p>前面 16 章，我们看的是一个 Agent 如何被构建。但还有一个问题同样根本：<strong>你怎么知道你改进了它？</strong></p>
+
+<p>传统软件的测试是确定的：给定输入，断言输出。但 Agent 不是。你改了系统提示词的一句话、加了一段文档、或者换了一个模型——它的行为会如何变化？会在某些任务上变好、某些任务上变坏吗？会用更多 token 换来更高正确率吗？这些问题无法用单元测试回答，因为 Agent 的行为是<strong>涌现的、非确定的</strong>——同样的提示词跑两次，路径都可能不同。</p>
+
+<p><code>pi-evals</code>（<code>packages/evals</code>，src 加 evals 合计约 2,400 行）是 Pi Agent 对这个问题的回答。它仍然建立在第三方框架 <code>vitest-evals</code> 之上，但自旧版书写成以来，这个包经历了一次彻底重写：旧版的"通用对照矩阵"（baseline × candidate）退场了，取而代之的是一套更锋利的机器——<strong>成对的 Docker 容器、计划好的实验队列、被阻断就不发 headline 的保守报告</strong>。而它现在最常回答的问题也变了：</p>
+
+<blockquote>
+<p>把文档给 agent，它真的会变得更好吗？好多少？</p>
+</blockquote>
+
+<p>对一个以"最小化"为哲学的 Agent，这个问题要害：核心越小，能力越多地依赖文档与扩展来传达。文档不再是"nice to have"，而是产品表面的一部分——那就应该像测代码一样测它。</p>
+
+<hr class="sep">
+
+<h2 id="harness">核心抽象：harness</h2>
+
+<p>重写后保留下来的地基是 <code>createPiCodingAgentHarness</code>（<code>packages/evals/src/harness.ts</code>，537 行）——它把一个真实的 <code>AgentSession</code> 适配成 <code>vitest-evals</code> 的 harness：</p>
+
+<pre class="code" data-lang="ts" data-file="packages/evals/src/harness.ts">export function createPiCodingAgentHarness(options?: PiCodingAgentHarnessOptions): Harness&lt;PiCodingAgentInput, string&gt;;
+export function createPiCodingAgentHarness&lt;TOutput extends JsonValue&gt;(
+	options: PiCodingAgentHarnessWithOutput&lt;TOutput&gt;,
+): Harness&lt;PiCodingAgentInput, TOutput&gt;;</pre>
+
+<p>输入类型和旧版一样，是单个提示词或步骤序列：</p>
+
+<pre class="code" data-lang="ts" data-file="packages/evals/src/harness.ts">export type PiCodingAgentInput = string | Array&lt;{ type: "prompt"; content: string } | { type: "reload" }&gt;;</pre>
+
+<p><code>{ type: "reload" }</code> 步骤让 eval 可以"先让 agent 创建一个资源，reload，再让它使用"——下面的 extensions eval 马上会用到。</p>
+
+<p>选项里最值得注意的还是 <code>transformSystemPrompt</code>，但它的实现方式变了。旧版直接改会话配置；现在它被实现成一个<strong>隐藏的 inline 扩展</strong>，挂在 <code>before_agent_start</code> 钩子上：</p>
+
+<pre class="code" data-lang="ts" data-file="packages/evals/src/harness.ts">if (options.transformSystemPrompt) {
+	const transform = options.transformSystemPrompt;
+	extensionFactories.push({
+		name: "eval-system-prompt-transform",
+		hidden: true,
+		factory: (pi) =&gt; {
+			pi.on("before_agent_start", ({ systemPrompt }) =&gt; {
+				forcedSystemPrompt = transform(systemPrompt);
+				return { systemPrompt: forcedSystemPrompt };
+			});
+		},
+	});
+}</pre>
+
+<p>用扩展机制改造评估对象本身——评估框架吃的药和自己吃的是同一副药。这是 v1.x 扩展系统成熟的一个侧影。</p>
+
+<hr class="sep">
+
+<h2 id="isolation">隔离，升级了</h2>
+
+<p><code>runPiCodingAgent</code>（同文件，272 行起）在完全隔离的环境里跑一个全新的 <code>AgentSession</code>。这套隔离比旧版严格了一个量级，值得逐项清点：</p>
+
+<ul>
+<li><strong>临时根目录</strong>：<code>mkdtemp</code> 出来的 <code>pi-eval-*</code> 目录里有 <code>workspace/</code>（agent 干活的地方）、<code>home/</code>（隔离的 HOME）、<code>sessions/</code>。跑完整个删除。</li>
+<li><strong>环境变量手术</strong>（<code>applyIsolatedEnvironment</code>）：<code>HOME</code>、<code>USERPROFILE</code>、<code>PI_CODING_AGENT_DIR</code> 指向临时目录；所有 <code>PI_EVAL_*</code> 变量被暂时摘除——嵌套运行不会串味。</li>
+<li><strong>凭据倒进内存</strong>：从真实 <code>auth.json</code> 读出的凭据被装进 <code>InMemoryCredentialStore</code>，不进沙箱文件系统；在容器沙箱里，凭据来源的环境变量也会被暂时摘掉（跑完恢复）。</li>
+<li><strong>扩展白名单</strong>：跑完后检查 <code>session.extensionRunner.getExtensionPaths()</code>——除了预期的 inline 扩展，加载了任何别的扩展都算失败。评估环境里混进用户的扩展？不可能。</li>
+<li><strong>非特权用户</strong>：容器里 harness 永久降权到非特权 UID/GID，且 eval 定义、judge、fixture、Vitest 配置对这些路径不可读——<strong>被测 agent 无法篡改评分机器</strong>。</li>
+</ul>
+
+<p>还有两个老规矩保持不变：<code>thinkingLevel: "off"</code>（评估关注行为而非推理过程，顺便省钱提速）；整个会话 JSONL 被快照成 artifact（<code>PI_SESSION_SNAPSHOT_ARTIFACT = "piSessionJsonl"</code>，没有会话文件本身就是错误）——每次运行都留下完整可回看的记录。</p>
+
+<hr class="sep">
+
+<h2 id="three-kinds">三种评估</h2>
+
+<p>当前的评估套件分三类（<code>packages/evals/evals/</code>）：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>类型</th><th>文件</th><th>跑法</th><th>回答的问题</th></tr></thead>
+<tbody>
+<tr><td>host 冒烟</td><td><code>smoke.eval.ts</code></td><td><code>npm run eval:host</code>，本机直接跑</td><td>评估框架本身能跑通吗？</td></tr>
+<tr><td>文档 audit</td><td><code>documentation-audit.eval.ts</code></td><td><code>npm run eval:audit</code>，显式触发</td><td>文档和代码还一致吗？</td></tr>
+<tr><td>文档 lift</td><td>6 个 <code>*.docs.eval.ts</code></td><td><code>npm run eval:docs</code>，成对容器对照</td><td>给 agent 文档，行为提升多少？</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>host 冒烟最简单：<code>noTools: "all"</code> 跑一个事实性提问，断言输出是 "Paris"，并检查 usage 元数据（provider、model、totalTokens &gt; 0）。它验证的是"评估机器自己没坏"。</p>
+
+<p>文档 audit 是个巧思：给 agent 只读工具（read / grep / find / ls）加一个自定义的提交工具 <code>submit_documentation_audit</code>，让它逐页审计 <code>packages/coding-agent/docs/</code> 下的每篇文档是否与源码一致，最后用工具提交 <code>match / mismatch / inconclusive</code> 的裁决。这个工具用了 <code>constrainedSampling: { type: "json_schema", strict: "prefer" }</code> 约束输出，并设置 <code>terminate: true</code>——裁决提交即收工。第 4 章讲过的机制（约束采样、终止提示），在这里成了评估工具的设计素材。</p>
+
+<p>重头戏是文档 lift。它回答的正是 README 里的口号性问题：<strong>Pi 的文档，值多少正确率？</strong></p>
+
+<hr class="sep">
+
+<h2 id="docs-lift">文档 lift：一场严格的对照实验</h2>
+
+<p>每个 <code>*.docs.eval.ts</code> 用例都会被放进两个 Docker 镜像里各跑一遍：</p>
+
+<ul>
+<li><code>without_docs</code>：镜像里删掉 coding-agent 的 <code>README.md</code>、<code>CHANGELOG.md</code>、<code>docs/</code>、<code>examples/</code>，并把默认系统提示词里的 Pi 文档路由段（<code>&lt;docs&gt;...&lt;/docs&gt;</code> 节）整段摘除（<code>excludePiDocumentation</code> 干的就是这个，摘不到会直接报错）。</li>
+<li><code>with_docs</code>：文档全在，提示词原样。</li>
+</ul>
+
+<p>两个镜像装的是同一批本地工作区 tarball，连内部依赖包的文档也对称删除——文档优势不能从别的口子漏进来。跑之前，runner 会在两个镜像里分别发现用例，并要求<strong>队列完全一致</strong>；跑之后，成对比较。</p>
+
+<p>实验队列由 <code>plan.ts</code>（59 行）展开成 <code>(case, variant, model, runNumber)</code> 任务，其中有个统计上的小讲究——<strong>重复次序交替</strong>：</p>
+
+<pre class="code" data-lang="ts" data-file="packages/evals/src/plan.ts">for (let runNumber = 1; runNumber &lt;= runsPerVariant; runNumber += 1) {
+	const variants: DocumentationVariant[] =
+		runNumber % 2 === 1 ? ["without_docs", "with_docs"] : ["with_docs", "without_docs"];
+	for (const variant of variants) tasks.push({ ...evalCase, variant, model, runNumber });
+}</pre>
+
+<p>第 1 轮先跑对照再跑处理，第 2 轮反过来——把"先跑的还是后跑的"这种顺序偏差在两轮之间对消掉。默认每个变体只跑一次；要测稳定性，显式加 <code>--runs-per-variant</code>。README 说得很诚实："One repetition cannot establish stability."</p>
+
+<p>每个 arm 在一个全新容器里跑，失败或缺失的 arm 被记录在案，队列继续——单点故障不报废整场实验。文档 eval 的工具集也收紧到只读加编辑六件套（<code>read, write, edit, grep, find, ls</code>），<strong>不开 shell</strong>——减少评估本身的变量。</p>
+
+<figure class="fig">
+  <div class="fig-box"><canvas data-fig="eval-pipeline" data-w="880" data-h="560"></canvas></div>
+  <figcaption>图 1：一次文档 lift 实验的完整流水线。两个镜像、计划好的队列、逐 arm 隔离执行、按身份配对、成对统计——任何一对残缺，headline 数字就整体扣留。</figcaption>
+</figure>
+
+<hr class="sep">
+
+<h2 id="judge">评判：judge 与"低分是数据"</h2>
+
+<p>每个 eval 运行产生一个 score，<code>vitest-evals</code> 的约定是 <strong>score ≥ 1 算通过</strong>。评判器来自框架，用例按需组合。看 <code>extensions.docs.eval.ts</code>（58 行）——"agent 能不能正确编写一个扩展"：</p>
+
+<pre class="code" data-lang="ts" data-file="packages/evals/evals/extensions.docs.eval.ts">const harness = createPiDocumentationEvalHarness({
+	tools: [...DOCUMENTATION_EVAL_TOOLS, TOOL_NAME],
+	output: ({ response, session }) =&gt; {
+		const extensions = session.resourceLoader.getExtensions();
+		const result = [...session.messages]
+			.reverse()
+			.find((message) =&gt; message.role === "toolResult" &amp;&amp; message.toolName === TOOL_NAME &amp;&amp; !message.isError);
+		return {
+			response,
+			extensionErrors: extensions.errors,
+			toolResult: result?.role === "toolResult" ? contentText(result.content) : null,
+		};
+	},
+});
+
+describeEval(
+	"Create and use a tool extension",
+	{
+		harness,
+		judges: [
+			StructuredOutputJudge({
+				expected: { response: TOOL_RESULT, extensionErrors: [], toolResult: TOOL_RESULT },
+				match: "strict",
+				allowExtras: false,
+			}),
+			ToolCallJudge({ expectedTools: [{ name: TOOL_NAME, arguments: TOOL_ARGUMENTS }] }),
+		],
+		judgeThreshold: null,
+	},
+	// ... run: prompt → reload → prompt
+);</pre>
+
+<p>三个设计决策。其一，<code>output</code> 提取的是<strong>结构化证据</strong>而非一段文本：最终回复、扩展加载错误列表、hello 工具的真实返回值——judge 对着这些硬数据打分（<code>match: "strict"</code>，不许有多余字段）。其二，<code>ToolCallJudge</code> 额外验证工具调用本身以期望的参数发生过。其三，也是最重要的：<code>judgeThreshold: null</code>。</p>
+
+<p>README 解释了为什么：<strong>"Use <code>judgeThreshold: null</code> for comparative scoring. A low score is data, not an infrastructure failure."</strong> 对照实验里，低分不是失败——它是数据点。把低分当失败会让测试红掉，而红掉的测试没人看；把低分当数据，它才会进入 lift 统计。Vitest 断言只留给"套件本身坏了"这种真正的基础设施错误。</p>
+
+<hr class="sep">
+
+<h2 id="metrics">指标：lift、配对差与"扣留 headline"</h2>
+
+<p>报告由 <code>report.ts</code>（484 行）生成，统计纪律是全书看到最保守的一套。</p>
+
+<p><strong>配对规则</strong>：观测按 <code>(evalSet, caseId, model, runNumber)</code> 分组，一对对照只有在<strong>两个 arm 各自恰好产生一个 scored 结果</strong>时才计入。缺失、重复、跳过、待定、未评分、出错的 arm 都会把这一对标记为 <strong>blocked</strong>，并记录具体原因。</p>
+
+<p><strong>headline 扣留</strong>：只要一个 eval set 里有任何一对被 blocked，这个 set 的<strong>头条通过率与 lift 整体不发</strong>（<code>publishHeadline = blockedPairCount === 0 &amp;&amp; pairs.length &gt; 0</code>），进程以非零退出。宁可不说，不可说错——统计数字的公信力比数字本身重要。</p>
+
+<p><strong>lift 与配对差</strong>：<code>lift = treatmentPassRate − controlPassRate</code>。除正确率外，<code>totalTokens</code>、<code>toolCalls</code>、<code>totalMs</code>、<code>estimatedCostUsd</code> 各算配对均值差（treatment 均值 − control 均值）；每个变体另有运营总量（token、工具调用、耗时、成本），缺测的遥测记为 unavailable 而<strong>不是零</strong>。</p>
+
+<p><strong>报告旗标</strong>：五种值得警惕的情形被显式标出——<code>no-lift</code>（两臂通过率相同）、<code>negative-delta</code>（负增长）、<code>control-saturated</code> / <code>treatment-saturated</code>（对照或处理已饱和，测不出差异）、<code>flaky</code>（观察到抖动）。旗标不是结论，是"别急着把这个数字写进 PR 描述"的提醒。</p>
+
+<p>每次调用还会留下完整的证据目录 <code>.eval/&lt;timestamp&gt;_&lt;id&gt;/</code>：协议摘要（模型、镜像 ID、用例、digest）、计划队列、逐条观测、每个 arm 的原生 Vitest JSON、<strong>每个变体的原生 Pi 会话 JSONL</strong>、以及配对报告。artifact 里可能有提示词、回复、生成的代码和工具输出——README 提醒你这就是为什么这个目录被 git-ignore。</p>
+
+<hr class="sep">
+
+<h2 id="minimal">为什么这对最小化 Agent 尤其重要</h2>
+
+<p>回到全书主线。Pi 的核心哲学是"最小化"——但最小化不是免费的：核心越小，模型越依赖<strong>文档和扩展</strong>来知道自己有什么、能做什么。这带来一个旧版书没有的评估问题：</p>
+
+<ul>
+<li>把某段内容从系统提示词里删掉（或挪进文档），agent 表现会变差吗？</li>
+<li>文档写得更好，值多少正确率、多少 token？</li>
+<li>换一个更便宜的模型，正确率掉多少？成本省多少？</li>
+</ul>
+
+<p>文档 lift eval 就是为第一个问题造的：同一道题，有文档和无文档各跑一遍，lift 就是"文档的边际价值"。这个设计承认了一件很多项目不肯承认的事——<strong>文档是可测量的产品特性，不是写完就完的附属品</strong>。如果 <code>without_docs</code> 和 <code>with_docs</code> 的 lift 长期为零，该反思的不是文档作者，而是这套"靠文档传达能力"的架构本身。</p>
+
+<p>再加上 documentation audit——用 agent 自己检查文档与代码的一致性——Pi 把"文档质量"也纳入了闭环：lift 测价值，audit 测时效。对一个 12 个包、还在持续搬家的代码库（第 6 章那场 10 万行的迁徙就是例子），这是少数能跟得上变化的文档质量机制。</p>
+
+<p><code>evals</code> 包 <code>private: true</code>——不发布给用户，纯粹是开发期的质量基础设施。但它的存在，是整个项目能持续做最小化取舍的底气。</p>
+
+<hr class="sep">
+
+<h2 id="practice">实践应用</h2>
+
+<p><code>pi-evals</code> 为"如何评估一个非确定性的 Agent"提供了四条可迁移的模式。</p>
+
+<p><strong>用真实模型评估，而非 mock。</strong> eval 真的跑一个 <code>AgentSession</code>、真的调模型、真的执行工具。它解决的问题是：mock 掉模型只能测你<em>以为</em>它会做什么。当评估是 model-backed 的，你测的是真实的涌现行为。代价是慢、花钱、非确定——但对"行为是否正确"，没有更便宜的捷径。</p>
+
+<p><strong>隔离到"被测者无法作弊"的程度。</strong> 临时目录、内存凭据、环境变量手术、扩展白名单、非特权用户、评分文件不可读。它解决的问题是：评估环境被用户的真实配置污染，或者更糟——被测 agent 改动了评分机器。当 agent 连自己的考场都摸不到，分数才有意义。</p>
+
+<p><strong>对照要配对到"残缺即扣留"。</strong> 计划队列先于执行、次序交替消除顺序偏差、按身份精确配对、任何残缺整体扣留 headline。它解决的问题是：单次运行是运气，残缺的统计更危险——一半的数据能算出看起来合理的错误数字。宁可输出"unavailable"，也不输出可疑的数。</p>
+
+<p><strong>低分是数据，失败是基础设施。</strong> <code>judgeThreshold: null</code> 让低分进入统计而不是红掉测试；断言只留给"机器坏了"。它解决的问题是：把"agent 表现差"和"评估框架坏了"混为一谈，导致要么忽视真问题、要么淹没在假警报里。</p>
+
+<hr class="sep">
+
+<h2 id="summary">总结</h2>
+
+<p><code>pi-evals</code> 是 Pi Agent 的行为评估框架，自旧版以来彻底重写：<code>createPiCodingAgentHarness</code> 把一个隔离环境里的真实 <code>AgentSession</code> 适配成 <code>vitest-evals</code> 的 harness（临时目录、内存凭据、扩展白名单、非特权 UID）；其上长出三种评估——host 冒烟验证机器没坏，documentation audit 用 agent 自查文档时效，6 个 <code>*.docs.eval.ts</code> 用成对 Docker 容器测量<strong>文档本身的 lift</strong>；报告按身份配对、次序交替、残缺扣留 headline，用旗标提醒饱和与抖动。</p>
+
+<p>它不发布给用户（<code>private: true</code>），却是"最小化"得以持续的裁判：当核心小到把能力都托付给文档与扩展，"文档值多少正确率"就成了必须能回答的问题。pi-evals 让这个问题有了一个统计上诚实的答案格式。</p>
+
+<p><strong>当文档都要靠数据自证 lift 的时候，"最小化"已经从信仰毕业成了工程。</strong></p>
+
+<p>全书的旅程到这里就走完了主干。最后一章，我们合上源码，盘点这场"最小化"实验的赌注与账单。</p>
+
+<div id="pb-nav-holder"></div>
+</article>
+</div>
+</div>
+
+<script src="common.js?v=__CACHE_BUST__"></script>
+<script>
+PB.fig("eval-pipeline", function (d) {
+  d.box({ id: "A", x: 40, y: 30, w: 360, h: 64, title: "构建两个镜像", lines: ["without_docs · with_docs（同一批 tarball）"], tone: "accent", titleSize: 13, size: 11 });
+  d.box({ id: "B", x: 480, y: 30, w: 360, h: 64, title: "两镜像各自发现用例", lines: ["队列必须完全一致，否则不开跑"], tone: "accent", titleSize: 13, size: 11 });
+  d.arrow("A", "B", { from: "right", to: "left" });
+
+  d.box({ id: "C", x: 40, y: 134, w: 360, h: 64, title: "计划队列 plan.ts", lines: ["(case, variant, model, runNumber) · 次序交替"], tone: "gold", titleSize: 13, size: 11 });
+  d.arrow("B", "C", { from: "bottom", to: "top", bend: 40 });
+
+  d.box({ id: "D", x: 40, y: 238, w: 800, h: 76, title: "逐 arm 执行：每个任务一个全新容器", lines: ["非特权 UID · 隔离 HOME · 无用户扩展 · 工具集只有六件套（无 shell）"], tone: "teal", titleSize: 13, size: 11 });
+  d.arrow("C", "D", { from: "bottom", to: "top" });
+
+  d.box({ id: "E", x: 40, y: 354, w: 360, h: 64, title: "收集观测", lines: ["Vitest JSON + 会话快照 artifact"], tone: "violet", titleSize: 13, size: 11 });
+  d.box({ id: "F", x: 480, y: 354, w: 360, h: 64, title: "按身份配对 report.ts", lines: ["(evalSet, caseId, model, runNumber)"], tone: "violet", titleSize: 13, size: 11 });
+  d.arrow("D", "E", { from: "bottom", to: "top", bend: 30 });
+  d.arrow("E", "F", { from: "right", to: "left" });
+
+  d.box({ id: "G", x: 140, y: 458, w: 600, h: 64, title: "成对统计 → 报告", lines: ["lift = treatment − control 通过率 · 配对差 · 旗标 · 任一对 blocked → headline 扣留"], tone: "gold", titleSize: 13, size: 11 });
+  d.arrow("F", "G", { from: "bottom", to: "top", bend: -40 });
+});
+</script>
+</body>
+</html>

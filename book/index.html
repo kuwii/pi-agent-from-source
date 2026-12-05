@@ -20,7 +20,7 @@
 
 <div class="epigraph">
   <p>本书是一份教育性的源码研究笔记。它分析的对象 <a href="https://pi.dev">Pi Agent</a>（<code>@earendil-works/pi-coding-agent</code> 及其同族包）是一个 MIT 许可的开源项目，因此书中所有代码片段均直接取自真实源码，文件路径与函数名皆可逐一核对。本书与 Pi Agent 的维护者无关，未获其背书或赞助。</p>
-  <p>分析基于的版本为 monorepo 各包 <code>v0.83.0</code>。</p>
+  <p>分析基于的版本为 monorepo 各包 <code>v1.8.0</code>。</p>
 </div>
 
 <h2 id="q1">这本书想回答什么问题</h2>
@@ -31,7 +31,7 @@
 
 <blockquote><p><strong>pi's core is minimal.</strong> If your feature does not belong in the core, it should be an extension.</p></blockquote>
 
-<p>这不是营销话术，而是贯穿整个代码库的组织原则。Pi Agent 没有内置的逐工具权限审批系统——它把隔离交给容器；它没有 MCP，也没有 Claude Code 式的生命周期钩子——它把扩展性交给一个 TypeScript 扩展系统；它的核心 Agent 循环不是上千行的"潜艇"，而是一个干净的两层嵌套状态机。整个产品被拆成九个职责单一、可独立复用的 npm 包，从最底层的统一 LLM API（<code>pi-ai</code>），到 Agent 运行时（<code>pi-agent-core</code>），到终端 UI 库（<code>pi-tui</code>），再到组装一切的 CLI（<code>pi-coding-agent</code>）。</p>
+<p>这不是营销话术，而是贯穿整个代码库的组织原则。Pi Agent 没有内置的逐工具权限审批系统——它把隔离交给容器；它的扩展性交给一个强类型的 TypeScript 扩展系统，连官方的 MCP 集成与 codemode 沙箱都只是可随时被替换的内置扩展；它的核心 Agent 循环小到惊人——<code>pi-agent-core</code> 里只有循环、代理流与类型。整个产品被拆成十二个职责单一的 npm 包：从最底层的统一 LLM API（<code>pi-ai</code>），到 Agent 运行时（<code>pi-agent-core</code>），到终端 UI 库（<code>pi-tui</code>），再到组装一切的 CLI（<code>pi-coding-agent</code>）；旁边还有 MCP 客户端（<code>pi-mcp</code>）、代码沙箱（<code>pi-codemode</code>）等独立能力包。</p>
 
 <p>这本书要回答的核心问题是：</p>
 
@@ -49,41 +49,44 @@
 <table>
 <thead><tr><th>维度</th><th>Claude Code（综合体路线）</th><th>Pi Agent（最小化路线）</th></tr></thead>
 <tbody>
-<tr><td>代码组织</td><td>近两千文件的单体</td><td>九个职责单一的包</td></tr>
+<tr><td>代码组织</td><td>近两千文件的单体</td><td>十二个职责单一的包</td></tr>
 <tr><td>Agent 循环</td><td><code>query.ts</code>，约 1,730 行的单一 <code>while(true)</code></td><td><code>agent-loop.ts</code>，干净的两层嵌套循环</td></tr>
-<tr><td>权限</td><td>七种内置权限模式 + 逐工具审批</td><td>无内置审批；项目信任 + 容器化隔离</td></tr>
-<tr><td>扩展性</td><td>生命周期钩子（27 事件）+ MCP</td><td>TypeScript 扩展系统 + skills + 模板</td></tr>
+<tr><td>权限</td><td>七种内置权限模式 + 逐工具审批</td><td>无内置审批；项目信任 + 容器化隔离 + 能力式沙箱</td></tr>
+<tr><td>扩展性</td><td>生命周期钩子（27 事件）+ 内置 MCP</td><td>TypeScript 扩展系统（41 种事件）+ skills + 模板 + 独立 MCP 客户端包</td></tr>
 <tr><td>终端 UI</td><td>分叉的 Ink/React 渲染器</td><td>完全自研的字符串差分渲染器</td></tr>
 <tr><td>会话存储</td><td>消息数组 + 压缩</td><td>可追加、可分支的<strong>会话树</strong></td></tr>
-<tr><td>多提供商</td><td>四种基础设施路径，同一 SDK</td><td><code>Api</code>（协议）/<code>Provider</code>（端点）二层抽象，约 38 个提供商</td></tr>
+<tr><td>多提供商</td><td>四种基础设施路径，同一 SDK</td><td><code>Api</code>（协议）/<code>Provider</code>（端点）二层抽象，四十余个提供商</td></tr>
 </tbody>
 </table>
 </div>
 
-<p>需要强调：最小化不等于简陋。Pi Agent 把"综合性"从核心挪到了<strong>边缘</strong>——挪进扩展、挪进容器、挪进可选的守护进程。核心因此保持小而干净，而系统整体的能力边界并未收缩。理解这种"复杂性守恒"是如何做到的，是本书的主线。</p>
+<p>需要强调：最小化不等于简陋。Pi Agent 把"综合性"从核心挪到了<strong>边缘</strong>——挪进扩展、挪进独立包、挪进容器、挪进调用方的责任里。核心因此保持小而干净，而系统整体的能力边界并未收缩。理解这种"复杂性守恒"是如何做到的，是本书的主线。</p>
 
-<h2 id="packages">九个包，一张依赖图</h2>
+<h2 id="packages">十二个包，一张依赖图</h2>
 
-<p>Pi Agent 是一个 monorepo。理解这九个包各自的职责与依赖方向，是理解整个系统的前提。全书的章节基本沿着这张图自底向上展开：</p>
+<p>Pi Agent 是一个 monorepo。理解这十二个包各自的职责与依赖方向，是理解整个系统的前提。三个核心层（基础层 → 运行时层 → 产品层）保持严格的单向依赖；能力包横向独立、按需注入；实验性运行时站在官方叙事之外。全书的章节基本沿着这张图展开：</p>
 
 <figure class="fig">
-  <div class="fig-box"><canvas data-fig="packages" data-w="880" data-h="520"></canvas></div>
-  <figcaption>图 1：九个包的依赖栈。上三层构成「模型层 → 运行时层 → 产品层」的单向依赖链，持久化与连接、质量是独立的旁支。</figcaption>
+  <div class="fig-box"><canvas data-fig="packages" data-w="880" data-h="640"></canvas></div>
+  <figcaption>图 1：十二个包的布局。上三层构成「模型层 → 运行时层 → 产品层」的单向依赖链；能力包与实验性运行时是横向生长的新城区，质量是独立的旁支。</figcaption>
 </figure>
 
 <div class="table-wrap">
 <table>
 <thead><tr><th>包</th><th>npm 名</th><th>一句话职责</th><th>对应章节</th></tr></thead>
 <tbody>
-<tr><td><code>packages/ai</code></td><td><code>@earendil-works/pi-ai</code></td><td>把约 38 个 LLM 提供商统一到一套流式 API 之后</td><td>第 2 章</td></tr>
-<tr><td><code>packages/agent</code></td><td><code>@earendil-works/pi-agent-core</code></td><td>Agent 循环、工具执行、状态、可选的持久化 Harness</td><td>第 3–7 章</td></tr>
+<tr><td><code>packages/ai</code></td><td><code>@earendil-works/pi-ai</code></td><td>把四十余个 LLM 提供商统一到一套流式 API 之后</td><td>第 2 章</td></tr>
+<tr><td><code>packages/agent</code></td><td><code>@earendil-works/pi-agent-core</code></td><td>Agent 循环、代理流与类型——只有机制，没有编排</td><td>第 3–5 章</td></tr>
 <tr><td><code>packages/tui</code></td><td><code>@earendil-works/pi-tui</code></td><td>完全自研的终端 UI 库，差分渲染</td><td>第 12–13 章</td></tr>
-<tr><td><code>packages/coding-agent</code></td><td><code>@earendil-works/pi-coding-agent</code></td><td><code>pi</code> 命令本体，组装一切的 CLI 产品</td><td>第 8–11、14 章</td></tr>
-<tr><td><code>packages/protocol</code></td><td><code>@earendil-works/pi-protocol</code></td><td>传输无关的 CBOR 远程会话协议</td><td>第 15 章</td></tr>
-<tr><td><code>packages/client</code></td><td><code>@earendil-works/pi-client</code></td><td>运行时无关的远程会话客户端</td><td>第 15 章</td></tr>
-<tr><td><code>packages/server</code></td><td><code>@earendil-works/pi-server</code></td><td>监督多个无头 Agent 子进程的守护进程</td><td>第 15 章</td></tr>
-<tr><td><code>packages/storage/sqlite-node</code></td><td><code>@earendil-works/pi-storage-sqlite-node</code></td><td>会话树的 SQLite 存储后端 + 全文搜索</td><td>第 5 章</td></tr>
-<tr><td><code>packages/evals</code></td><td><code>@earendil-works/pi-evals</code></td><td>模型驱动的行为评估框架</td><td>第 16 章</td></tr>
+<tr><td><code>packages/coding-agent</code></td><td><code>@earendil-works/pi-coding-agent</code></td><td><code>pi</code> 命令本体，组装一切的 CLI 产品</td><td>第 8–11、14–16 章</td></tr>
+<tr><td><code>packages/mcp</code></td><td><code>@earendil-works/pi-mcp</code></td><td>独立 MCP 客户端：零依赖，连官方 SDK 都不用</td><td>第 15 章</td></tr>
+<tr><td><code>packages/codemode</code></td><td><code>@earendil-works/pi-codemode</code></td><td>QuickJS 沙箱：唯一的能力是调用注入的工具</td><td>第 16 章</td></tr>
+<tr><td><code>packages/evals</code></td><td><code>@earendil-works/pi-evals</code></td><td>模型驱动的行为评估框架</td><td>第 17 章</td></tr>
+<tr><td><code>packages/durable</code></td><td><code>@earendil-works/pi-durable</code></td><td>实验性：持久化 agent harness，先落盘再展示</td><td>第 6、18 章提及</td></tr>
+<tr><td><code>packages/chord</code></td><td><code>@earendil-works/chord</code></td><td>实验性：跨进程对象运行时（durable 的地基）</td><td>第 6、18 章提及</td></tr>
+<tr><td><code>packages/env</code></td><td><code>@earendil-works/pi-env</code></td><td>实验性：durable 的远程执行环境（SSH 守护进程）</td><td>第 18 章提及</td></tr>
+<tr><td><code>packages/schema</code></td><td><code>@earendil-works/pi-schema</code></td><td>无 eval 的 JSON Schema 校验，编译为闭包</td><td>—</td></tr>
+<tr><td><code>packages/telemetry</code></td><td><code>@earendil-works/pi-telemetry</code></td><td>厂商中立的遥测契约与类型化 schema</td><td>—</td></tr>
 </tbody>
 </table>
 </div>
@@ -106,20 +109,21 @@
 <li><code>pi-ai</code> 如何把请求送到正确的提供商并解析流式响应 → <a href="ch02-ai-layer.html">第 2 章</a></li>
 <li><code>InteractiveMode</code> 如何把事件流渲染成终端画面 → <a href="ch11-modes.html">第 11 章</a>、<a href="ch12-tui-rendering.html">第 12 章</a></li>
 <li>这一轮对话如何被持久化进会话树 → <a href="ch05-state-and-session-tree.html">第 5 章</a></li>
+<li>两条可选支线——MCP 工具与 codemode 脚本——如何汇入同一条工具管线 → <a href="ch15-mcp.html">第 15 章</a>、<a href="ch16-codemode.html">第 16 章</a></li>
 </ul>
 
 <p>一旦你把这条路径内化，后续每一章都只是对其中某一段的深入放大。</p>
 
 <h2 id="structure">全书结构</h2>
 
-<p>全书七个部分。第一部分建立全景；第二部分是系统的心跳——核心循环、工具与状态；第三部分讲可选的持久化编排与压缩；第四部分讲 <code>pi</code> 命令这个产品如何组装一切；第五部分讲终端界面；第六部分讲扩展与连接；第七部分是质量与结语。</p>
+<p>全书七个部分、十八章。第一部分建立全景；第二部分是系统的心跳——核心循环、工具与状态；第三部分讲持久化编排的迁徙与压缩；第四部分讲 <code>pi</code> 命令这个产品如何组装一切；第五部分讲终端界面；第六部分讲扩展与连接——MCP 与 codemode 也在这里；第七部分是质量与结语。</p>
 
 <div class="toc-part">
 <h3>第一部分 · 基础</h3>
 <p class="toc-part-sub">在 Agent 能够思考之前，必须先有一个能跟模型对话的层。</p>
 <ol class="toc-list">
-<li><a href="ch01-architecture.html"><span class="toc-no">01</span><span class="toc-title">架构总览：最小化 Agent 的设计哲学</span><span class="toc-brief">九个包的依赖栈、核心/Harness 二分、项目信任、与单体路线的对照</span></a></li>
-<li><a href="ch02-ai-layer.html"><span class="toc-no">02</span><span class="toc-title">与模型对话：pi-ai 统一 LLM 层</span><span class="toc-brief">Api/Provider 二层抽象、统一消息格式、EventStream、SSE 解析、惰性加载、模型元数据生成、双层重试、成本核算</span></a></li>
+<li><a href="ch01-architecture.html"><span class="toc-no">01</span><span class="toc-title">架构总览：最小化 Agent 的设计哲学</span><span class="toc-brief">十二个包的依赖栈、复杂性守恒、项目信任、与单体路线的对照</span></a></li>
+<li><a href="ch02-ai-layer.html"><span class="toc-no">02</span><span class="toc-title">与模型对话：pi-ai 统一 LLM 层</span><span class="toc-brief">Api/Provider 二层抽象、统一消息格式、EventStream、模型目录、惰性加载、双层重试、成本核算</span></a></li>
 </ol>
 </div>
 
@@ -128,16 +132,16 @@
 <p class="toc-part-sub">系统的心跳：流式输出、执行工具、观察结果、重复。</p>
 <ol class="toc-list">
 <li><a href="ch03-agent-loop.html"><span class="toc-no">03</span><span class="toc-title">Agent Loop：两层嵌套循环</span><span class="toc-brief">runLoop 状态机、StreamFn 边界、AgentEvent 事件流、续接/停止决策、截断保护</span></a></li>
-<li><a href="ch04-tools.html"><span class="toc-no">04</span><span class="toc-title">工具系统：从定义到执行</span><span class="toc-brief">AgentTool 接口、prepare/execute/finalize 三阶段、sequential vs parallel、文件互斥队列、七个内置工具</span></a></li>
-<li><a href="ch05-state-and-session-tree.html"><span class="toc-no">05</span><span class="toc-title">状态、消息与会话树</span><span class="toc-brief">可变 AgentState、AgentMessage 与声明合并、convertToLlm、可追加可分支的会话树、JSONL/SQLite 存储后端</span></a></li>
+<li><a href="ch04-tools.html"><span class="toc-no">04</span><span class="toc-title">工具系统：从定义到执行</span><span class="toc-brief">AgentTool 接口、prepare/execute/finalize 三阶段、sequential vs parallel、文件互斥队列、工具曝光模型</span></a></li>
+<li><a href="ch05-state-and-session-tree.html"><span class="toc-no">05</span><span class="toc-title">状态、消息与会话树</span><span class="toc-brief">可变 AgentState、AgentMessage 与声明合并、convertToLlm、可追加可分支的会话树</span></a></li>
 </ol>
 </div>
 
 <div class="toc-part">
 <h3>第三部分 · 持久化编排</h3>
-<p class="toc-part-sub">让 Agent 拥有跨轮次、跨会话的记忆与结构。</p>
+<p class="toc-part-sub">编排器从核心里搬了出去——以及上下文如何在不删除历史的前提下被控制。</p>
 <ol class="toc-list">
-<li><a href="ch06-harness.html"><span class="toc-no">06</span><span class="toc-title">AgentHarness：可持久化的编排器</span><span class="toc-brief">核心/Harness 分层、phase 状态机、turn 快照、hook 系统、写缓冲、ExecutionEnv 依赖反转</span></a></li>
+<li><a href="ch06-harness.html"><span class="toc-no">06</span><span class="toc-title">从 AgentHarness 到 pi-durable：持久化编排的迁徙</span><span class="toc-brief">AgentHarness 退出核心、pi-agent-core 的瘦身、pi-durable 与 chord、persist-and-resume</span></a></li>
 <li><a href="ch07-compaction.html"><span class="toc-no">07</span><span class="toc-title">上下文压缩与分支摘要</span><span class="toc-brief">shouldCompact、切点选择、摘要生成、分支摘要、token 估算</span></a></li>
 </ol>
 </div>
@@ -146,10 +150,10 @@
 <h3>第四部分 · 编码 Agent 产品</h3>
 <p class="toc-part-sub"><code>pi</code> 命令如何把上述一切组装成一个可用的产品。</p>
 <ol class="toc-list">
-<li><a href="ch08-bootstrap.html"><span class="toc-no">08</span><span class="toc-title">启动流水线：从 cli.ts 到模式分发</span><span class="toc-brief">入口 shim、main() 引导序列、resolveAppMode、参数解析、三种运行模式</span></a></li>
-<li><a href="ch09-agent-session.html"><span class="toc-no">09</span><span class="toc-title">AgentSession：中央编排器</span><span class="toc-brief">createAgentSession 的装配点、事件系统、prompt() 生命周期、steering/follow-up 队列</span></a></li>
+<li><a href="ch08-bootstrap.html"><span class="toc-no">08</span><span class="toc-title">启动流水线：从 cli.ts 到模式分发</span><span class="toc-brief">入口 shim、main() 引导序列、模式分发、四种运行模式</span></a></li>
+<li><a href="ch09-agent-session.html"><span class="toc-no">09</span><span class="toc-title">AgentSession：中央编排器</span><span class="toc-brief">装配点、事件系统、prompt() 生命周期、steering/follow-up 队列</span></a></li>
 <li><a href="ch10-system-prompt.html"><span class="toc-no">10</span><span class="toc-title">系统提示词与资源装配</span><span class="toc-brief">buildSystemPrompt、skills、prompt 模板、项目上下文文件、斜杠命令</span></a></li>
-<li><a href="ch11-modes.html"><span class="toc-no">11</span><span class="toc-title">三种运行模式</span><span class="toc-brief">交互式 TUI REPL、print/headless 模式、RPC 模式如何消费同一条事件流</span></a></li>
+<li><a href="ch11-modes.html"><span class="toc-no">11</span><span class="toc-title">运行模式：交互、打印、JSON 与 RPC</span><span class="toc-brief">交互式 TUI REPL、print/headless 模式、JSON 事件流、RPC 模式——同一条事件流的四种投影</span></a></li>
 </ol>
 </div>
 
@@ -166,8 +170,9 @@
 <h3>第六部分 · 扩展与连接</h3>
 <p class="toc-part-sub">最小化核心如何向外延伸，而不被复杂性淹没。</p>
 <ol class="toc-list">
-<li><a href="ch14-extensions.html"><span class="toc-no">14</span><span class="toc-title">扩展系统：最小化核心的延伸</span><span class="toc-brief">ExtensionAPI、注册工具/命令/快捷键/flag、skills/模板/主题、为什么没有 MCP 与钩子</span></a></li>
-<li><a href="ch15-remote.html"><span class="toc-no">15</span><span class="toc-title">远程控制：守护进程、RPC 与协议</span><span class="toc-brief">pi-server 监督器、无头 RPC 子进程、Radius 中继、pi-protocol/pi-client 的 CBOR 通道</span></a></li>
+<li><a href="ch14-extensions.html"><span class="toc-no">14</span><span class="toc-title">扩展系统：最小化核心的延伸</span><span class="toc-brief">ExtensionAPI（41 种事件）、注册机制、内置扩展、skills/模板/主题/Pi packages</span></a></li>
+<li><a href="ch15-mcp.html"><span class="toc-no">15</span><span class="toc-title">MCP：那个曾经「不做」的协议</span><span class="toc-brief">pi-mcp 客户端、两级配置与信任、曝光策略、连接调度与运维</span></a></li>
+<li><a href="ch16-codemode.html"><span class="toc-no">16</span><span class="toc-title">Codemode：当工具变成一门编程语言</span><span class="toc-brief">QuickJS 沙箱、能力注入、走主管线的嵌套调用、工具目录与 token 预算</span></a></li>
 </ol>
 </div>
 
@@ -175,8 +180,8 @@
 <h3>第七部分 · 质量与结语</h3>
 <p class="toc-part-sub">如何验证一个 Agent 真的变好了，以及我们从中学到了什么。</p>
 <ol class="toc-list">
-<li><a href="ch16-evals.html"><span class="toc-no">16</span><span class="toc-title">行为评估：pi-evals</span><span class="toc-brief">模型驱动的端到端评估、harness 对照表、pass-rate lift、token/延迟/成本配对差</span></a></li>
-<li><a href="ch17-epilogue.html"><span class="toc-no">17</span><span class="toc-title">结语：最小化的赌注</span><span class="toc-brief">六个架构赌注、可迁移的经验、最小化与综合性的权衡</span></a></li>
+<li><a href="ch17-evals.html"><span class="toc-no">17</span><span class="toc-title">行为评估：pi-evals</span><span class="toc-brief">模型驱动的端到端评估、harness 对照表、pass-rate lift、token/延迟/成本配对差</span></a></li>
+<li><a href="ch18-epilogue.html"><span class="toc-no">18</span><span class="toc-title">结语：最小化的赌注</span><span class="toc-brief">六个旧赌注的回望、两个新赌注、最小化的代价、可迁移的经验</span></a></li>
 </ol>
 </div>
 
@@ -185,16 +190,16 @@
 <p>如果你只读这些：</p>
 
 <ol>
-<li><strong>分层即防火墙</strong> —— 把系统拆成 <code>ai → agent → coding-agent</code> 的依赖栈，每一层只依赖下一层的抽象，复杂性被层与层之间的接口挡住。</li>
-<li><strong><code>Api</code> 与 <code>Provider</code> 分离</strong> —— 用约 10 种"线缆协议"适配器统一约 38 个提供商；协议是少的，端点是多的。</li>
+<li><strong>分层即防火墙</strong> —— 把系统拆成 <code>ai → agent → coding-agent</code> 的依赖栈，每一层只依赖下一层的抽象；增长以新包的方式添加，而不是给核心加盖楼层。</li>
+<li><strong><code>Api</code> 与 <code>Provider</code> 分离</strong> —— 用少数几种"线缆协议"适配器统一四十余个提供商；协议是少的，端点是多的。</li>
 <li><strong>流即契约</strong> —— <code>EventStream</code> 异步可迭代原语贯穿全栈；失败不抛出，而是编码进流的终止事件。</li>
 <li><strong>两层嵌套循环</strong> —— 内层处理工具调用与 steering，外层处理 follow-up；续接与停止的每个决策都显式可见。</li>
-<li><strong>工具是自描述对象</strong> —— 并发模式、参数 schema、UI 渲染都内聚在工具定义里，循环本身对工具一无所知。</li>
-<li><strong>会话是一棵树</strong> —— 转录不是扁平数组，而是可追加、可分支、可压缩的不可变条目树，<code>leaf</code> 标记当前位置。</li>
-<li><strong>核心与 Harness 二分</strong> —— 同一个包里既有纯净的最小循环，也有可选的持久化编排器；产品可以二选一。</li>
-<li><strong>项目信任取代逐工具审批</strong> —— 不在每个工具调用前弹窗，而是问一次"你信任这个项目里的资源吗"，把隔离交给容器。</li>
+<li><strong>工具是自描述对象，曝光是显式策略</strong> —— 并发模式、参数 schema、UI 渲染都内聚在工具定义里；工具以什么形态到达模型（direct / codemode / deferred）是可以配置的。</li>
+<li><strong>会话是一棵树</strong> —— 转录不是扁平数组，而是可追加、可分支、可压缩的不可变条目树；codemode 的 store 甚至分支感知。</li>
+<li><strong>机制留在核心，策略搬出核心</strong> —— 核心只有循环与事件；编排器（AgentSession）、持久化 harness（pi-durable）、MCP 集成、代码沙箱全部住在核心之外。</li>
+<li><strong>项目信任取代逐工具审批</strong> —— 不在每个工具调用前弹窗，而是问一次"你信任这个项目里的资源吗"；项目级 MCP 配置只在信任后读取。</li>
 <li><strong>渲染即字符串差分</strong> —— 组件输出 <code>string[]</code>，渲染器只做逐行相等扫描 + 同步输出，没有虚拟 DOM。</li>
-<li><strong>扩展是类型化的</strong> —— 扩展性不靠运行时钩子字符串，而靠一个约 40 种事件、强类型的 <code>ExtensionAPI</code>。</li>
+<li><strong>扩展是类型化的，内置是可替换的</strong> —— 扩展性靠 41 种事件的强类型 <code>ExtensionAPI</code>；连官方 MCP 集成与 codemode 都是可被第三方接管的内置扩展。</li>
 </ol>
 
 <h2 id="conventions">代码引用约定</h2>
@@ -202,7 +207,7 @@
 <ul>
 <li>书中所有文件路径均<strong>相对于 <code>pi-agent-src/</code> 目录</strong>（即 Pi Agent 仓库的根）。例如 <code>packages/agent/src/agent-loop.ts</code> 指 <code>pi-agent-src/packages/agent/src/agent-loop.ts</code>。</li>
 <li>代码片段为便于讲解可能省略了部分类型标注或分支，但函数名、类型名、字段名与文件位置均与源码一致，可直接检索核对。</li>
-<li>分析基于的版本为 monorepo 各包 <code>v0.83.0</code>。</li>
+<li>分析基于的版本为 monorepo 各包 <code>v1.8.0</code>。</li>
 </ul>
 
 <h2 id="audience">适用人群</h2>
@@ -229,13 +234,15 @@ PB.fig("packages", function (d) {
     x: 60, y: 20, w: 760, gap: 16,
     layers: [
       { label: "产品层 · packages/coding-agent", sub: "pi 命令本体", tone: "gold", perRow: 3,
-        items: ["AgentSession 编排", "内置工具与扩展", "三种运行模式", "系统提示词与资源", "项目信任", "启动与 CLI"] },
+        items: ["AgentSession 编排", "内置工具与扩展", "四种运行模式", "系统提示词与资源", "项目信任", "MCP / codemode 集成"] },
       { label: "运行时层 · packages/agent + packages/tui", sub: "核心循环 / 差分渲染", tone: "teal", perRow: 3,
-        items: ["agent-loop 两层循环", "工具执行内核", "可选的 Harness 持久化"] },
+        items: ["agent-loop 两层循环", "代理流与类型", "只有机制，没有编排"] },
       { label: "基础层 · packages/ai", sub: "统一 LLM API", tone: "accent", perRow: 3,
-        items: ["Api / Provider 二层抽象", "流式事件流", "模型元数据与重试"] },
-      { label: "持久化与连接", sub: "storage · protocol · client · server", tone: "violet", perRow: 4,
-        items: ["SQLite 会话存储 + FTS", "CBOR 远程协议", "传输无关客户端", "守护进程 / 监督器"] },
+        items: ["Api / Provider 二层抽象", "流式事件流", "模型目录与重试"] },
+      { label: "能力包 · mcp · codemode · schema · telemetry", sub: "独立成包，按需注入", tone: "violet", perRow: 2,
+        items: ["MCP 客户端（零依赖）", "QuickJS 代码沙箱", "JSON Schema 校验", "遥测契约"] },
+      { label: "实验性运行时 · durable · chord · env", sub: "官方叙事之外", tone: "slate", perRow: 3,
+        items: ["持久化 harness", "跨进程对象运行时", "远程执行环境"] },
       { label: "质量 · packages/evals", sub: "行为评估", tone: "slate", perRow: 3,
         items: ["模型驱动的端到端评估"] }
     ]
@@ -265,6 +272,7 @@ PB.fig("golden", function (d) {
       { from: "AS", to: "IM", kind: "return", label: "转发事件" },
       { from: "IM", to: "U", kind: "return", label: "增量渲染文本" },
       { from: "A", to: "T", label: "执行工具 (read / edit / bash)" },
+      { kind: "note", label: "可选支线：MCP 工具 (ch15) 与 codemode 脚本 (ch16) 走同一条管线" },
       { from: "T", to: "A", kind: "return", label: "ToolResultMessage" },
       { from: "A", to: "AI", label: "带工具结果再次流式请求" },
       { from: "A", to: "AS", kind: "return", label: "agent_end" },

@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 15 · MCP: The Protocol We Once Refused | Pi Agent Source Code Analysis</title>
+<link rel="stylesheet" href="../style.css?v=__CACHE_BUST__">
+</head>
+<body data-chapter="ch15">
+
+<div id="pb-main">
+<div class="pb-content-col">
+<article class="chapter">
+
+<header class="chapter-head">
+  <p class="chapter-kicker">Part VI · Extensions &amp; Connectivity</p>
+  <h1>Chapter 15: MCP — The Protocol We Once Refused</h1>
+  <p class="chapter-sub">From "not provided" to a standalone client package, a built-in extension, and an exposure policy: one protocol, three relocations</p>
+</header>
+
+<h2 id="hook">A Promise, Deleted</h2>
+
+<p>An earlier edition of this book contained a table listing which kinds of complexity Pi Agent pushed "outside the core." One row of that table now reads like a prophecy it ended up contradicting: under "External tool protocols," the integrated route was described as "Built-in MCP (8 transports)," while Pi Agent's answer was — <strong>not provided</strong>; extensions integrate it themselves.</p>
+
+<p>The words "not provided" were once the official position on the Model Context Protocol: MCP belongs to someone else's protocol, the Pi core does not touch it, and whoever wants to use it should write an extension and adapt it themselves. In the v0.83.0 era that position held — back then the repository genuinely contained not a single byte related to MCP.</p>
+
+<p>In v1.8.0 the repository has gained a <code>packages/mcp</code>: a client core of nearly a thousand lines, four transport implementations, a full OAuth flow, plus a built-in extension of more than fourteen hundred lines in the product layer. MCP did not just arrive — it arrived with a careful address.</p>
+
+<p>This chapter traces the full path of that reversal. What is worth noticing: Pi Agent did not overturn its own design philosophy. It simply applied the same philosophy one more time — <strong>one protocol, three relocations, and every relocation keeps complexity outside the core</strong>.</p>
+
+<hr class="sep">
+
+<h2 id="move1">Relocation One: The Client Moves Into Its Own Package</h2>
+
+<p>Faced with "should we support MCP?", the laziest answer is to stuff the protocol into the core; the most adamant answer is to never do it at all. Pi chose a third path: <strong>do it, but move it out first</strong>.</p>
+
+<p>The first line of the <code>packages/mcp</code> README is a declaration:</p>
+
+<blockquote>
+<p>A small, standalone Model Context Protocol client. It does not depend on the official MCP SDK or other pi packages.</p>
+</blockquote>
+
+<p>A small, standalone MCP client — no dependency on the official MCP SDK, and no dependency on any other package in the Pi family. There are two restraints in that sentence:</p>
+
+<p><strong>Not depending on the official SDK</strong> means the protocol layer is fully self-contained. The JSON-RPC message structure, the initialization handshake, the cancellation and timeout semantics of the MCP protocol itself are all reimplemented under <code>packages/mcp/src/protocol/</code> (<code>jsonrpc.ts</code>, <code>content.ts</code>, <code>types.ts</code>, plus <code>stateless.ts</code> for the stateless revision). One fewer dependency means one fewer fate of being dragged along by upstream protocol changes.</p>
+
+<p><strong>Not depending on other pi packages</strong> means any application can take it — the Pi coding agent is one of its users, not its host. The client core <code>McpClient</code> (<code>packages/mcp/src/client.ts</code>) knows nothing about transports; it owns request correlation, initialization, timeouts, cancellation, and server-initiated requests — the protocol-level business. Moving bytes is the transport's job.</p>
+
+<p>The transports live in <code>packages/mcp/src/transports/</code>: four transports, plus a line-framing utility underneath them:</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Transport</th><th>File</th><th>Purpose</th></tr></thead>
+<tbody>
+<tr><td>stdio</td><td><code>stdio.ts</code></td><td>The classic one: spawn a child process, speak over stdin/stdout</td></tr>
+<tr><td>Streamable HTTP</td><td><code>streamable-http.ts</code></td><td>Remote servers; Fetch is injectable for proxies and custom networking</td></tr>
+<tr><td>pipe</td><td><code>pipe.ts</code></td><td>Connect to a program started elsewhere over a pipe — a stdio variant</td></tr>
+<tr><td>lines</td><td><code>lines.ts</code></td><td>The line-framing utility underneath the transports</td></tr>
+<tr><td>in-memory</td><td><code>in-memory.ts</code></td><td>An in-memory transport, built for testing</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Compared with the old book's line about Claude Code's "built-in MCP (8 transports)," Pi's answer is 4 — and every one of them is replaceable and injectable. This is not a contest of numbers but of ownership: Claude Code's MCP is a feature of the product; Pi's MCP is a package, and the product is merely one of its users.</p>
+
+<p>The first relocation left behind a detail that shows engineering taste: <strong>protocol version negotiation</strong>. MCP's 2026-07-28 revision introduced a stateless mode — no <code>initialize</code> handshake, no session; every request carries the protocol version and the client's capabilities. Pi's client sends <code>initialize</code> first (to accommodate every older server), switches to <code>server/discover</code> only if that is rejected, and speaks the stateless revision only if the server lists it; <code>McpInitializeRejectedError</code> is raised only when <code>discover</code> fails too. Worse, some stdio servers that speak only the new revision exit their process right after rejecting <code>initialize</code> — Pi's response is to restart the process once with different parameters (<code>RESTART_CONNECT_TIMEOUT_MS</code> in <code>runtime.ts</code>). A protocol you refuse to implement never meets these pitfalls. That is what you learn only by implementing it.</p>
+
+<h2 id="move2">Relocation Two: The Integration Becomes a Built-in Extension</h2>
+
+<p>The client package answers "who executes the protocol," but the coding agent still has to answer "how does the protocol plug into the product": where does the server configuration come from, how do tools get registered into the model's tool list, how are failed connections reported, where does the user manage these servers?</p>
+
+<p>Under the old philosophy, third-party extensions should integrate all of this themselves. Pi's current answer is: <strong>make the integration itself a built-in extension</strong>. Look at <code>packages/coding-agent/src/extensions/index.ts</code> — the whole file is the product's "list of built-in peripherals":</p>
+
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/extensions/index.ts">
+import type { InlineExtension } from "../core/extensions/types.ts";
+import codemodeExtension from "./codemode/index.ts";
+import llamaExtension from "./llama/index.ts";
+import mcpExtension from "./mcp/index.ts";
+import toolSearchExtension from "./tool-search/index.ts";
+
+export const builtInExtensions: InlineExtension[] = [
+	{ name: "llama.cpp", factory: llamaExtension, builtin: true },
+	// Replaceable: an extension that registers `codemode`, `tool_search`, or `/mcp` (such as a third-party
+	// MCP extension) takes over instead of running alongside the built-in one.
+	{ name: "codemode", factory: codemodeExtension, replaceable: true, builtin: true },
+	{ name: "tool-search", factory: toolSearchExtension, replaceable: true, builtin: true },
+	{ name: "mcp", factory: mcpExtension, replaceable: true, builtin: true },
+];
+</pre>
+
+<p>Note the comment above <code>replaceable: true</code>: if a third-party extension registers <code>codemode</code>, <code>tool_search</code>, or <code>/mcp</code> under the same name, it <strong>takes over</strong> the built-in implementation instead of running alongside it. Built-in extensions are "replaceable defaults" — one step further back than "core features": even the product's own MCP integration holds, architecturally, the status of a factory-installed extension.</p>
+
+<p>The MCP integration itself lives in <code>packages/coding-agent/src/extensions/mcp/</code>, ten files each owning one corner: <code>runtime.ts</code> (526 lines — connections, transports, OAuth, lazy reconnects), <code>tools.ts</code> (tool registration and calls), <code>resources.ts</code> (resource tools), <code>oauth.ts</code> (the sign-in flow), <code>ui.ts</code> (the <code>/mcp</code> manager UI), <code>cli.ts</code> (the <code>pi mcp</code> command), <code>config.ts</code>, and <code>log.ts</code>.</p>
+
+<p>The header comment of the extension's entry file is the best source-code confession of this book's "extensions as architecture" theme:</p>
+
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/extensions/mcp/index.ts">
+/**
+ * Built-in MCP integration.
+ *
+ * Connects the servers from `mcp.json` and the servers extensions register with
+ * `pi.registerMcpServer()` when a session starts, and servers registered later right away. ...
+ * Every call runs through pi's tool pipeline, so `tool_call`/`tool_result` hooks and permission
+ * extensions apply to MCP tools the same way they do to built-in tools.
+ */
+</pre>
+
+<p>The last sentence is the thesis of the whole chapter: <strong>every MCP call runs through Pi's own tool pipeline</strong>. The <code>tool_call</code> / <code>tool_result</code> hooks fire as usual, and permission extensions apply as usual — tools from an external protocol are treated exactly like built-in tools at the gate. The core opened no back door for MCP; MCP has no power to bypass the core. The guest walks through the front door. That is what "minimal core" looks like applied to protocol integration.</p>
+
+<figure class="fig">
+  <div class="fig-box"><canvas data-fig="fig-mcp-stack" data-w="880" data-h="500"></canvas></div>
+  <figcaption>Figure 1: The three relocations land on one stack — the protocol lives in its own package, the integration in a product extension, and the model only ever sees the tool-pipeline layer.</figcaption>
+</figure>
+
+<h2 id="config">Two-Tier Configuration and the Trust Boundary</h2>
+
+<p>Where do servers come from? Two files, two tiers:</p>
+
+<ul>
+<li><strong>User tier</strong>: <code>~/.pi/agent/mcp.json</code> — personal servers and servers with credentials go here.</li>
+<li><strong>Project tier</strong>: <code>.pi/mcp.json</code> — only servers the project requires, and <strong>read only after project trust is granted</strong>.</li>
+</ul>
+
+<p>The second rule is consistency with the security design: a configuration file inside a project repository may carry arbitrary commands (a stdio server's <code>command</code> is a program to be started on your machine), so it must be bound to "trust this project" — until you have stated your trust, Pi does not even look at it. A same-named server at project tier overrides the user tier; more subtly, a project entry carrying only <code>enabled</code> / <code>exposure</code> / <code>toolExposure</code> and no <code>command</code> / <code>url</code> counts as a field-level override of the user-tier entry — for instance, switching a server off in one project only.</p>
+
+<p>The configuration format deliberately matches other MCP clients (the docs include a conversion table for Claude Desktop, Cursor, VS Code, Codex, and OpenCode). Two details are worth noting:</p>
+
+<ul>
+<li><code>env</code> and <code>headers</code> values support <code>${VAR}</code> environment-variable interpolation, and also the <code>!command</code> form — the command must make up the whole value, e.g. <code>"Authorization": "!echo Bearer $(gh auth token)"</code>.</li>
+<li><code>command</code> is a single executable plus an <code>args</code> array, <strong>not a shell command string</strong>; the legacy SSE transport is explicitly rejected (an <code>sse</code> entry errors out — the docs suggest finding the server's streamable HTTP endpoint instead).</li>
+</ul>
+
+<p>The tool-naming rules live in <code>packages/mcp/src/naming.ts</code> — short, and every line has a reason:</p>
+
+<pre class="code" data-lang="ts" data-file="packages/mcp/src/naming.ts">
+/** Provider tool names are limited to 64 characters of `[A-Za-z0-9_-]`. */
+const MAX_TOOL_NAME_LENGTH = 64;
+
+export function createMcpToolName(
+	server: string,
+	tool: string,
+	isTaken: (name: string) =&gt; boolean = () =&gt; false,
+): string {
+	const name = `mcp__${server}__${tool}`.replace(/[^A-Za-z0-9_]/g, "_");
+	if (name.length &lt;= MAX_TOOL_NAME_LENGTH &amp;&amp; !isTaken(name)) return name;
+	const hash = createHash("sha256").update(`${server}\0${tool}`).digest("hex").slice(0, 8);
+	return `${name.slice(0, MAX_TOOL_NAME_LENGTH - hash.length - 1)}_${hash}`;
+}
+</pre>
+
+<p>Tool names are <code>mcp__&lt;server&gt;__&lt;tool&gt;</code>; everything except letters, digits, and underscores becomes <code>_</code>, and names over 64 characters or already taken get an 8-character sha256 hash suffix. The comment spells out why: this name is also the identifier codemode scripts call the tool by. The name is shown to the model and used as code, so it must be safe enough to be a variable.</p>
+
+<p>One more assembly detail is easy to miss: each server may carry a one-sentence <code>description</code>, rendered into the system prompt's <code>mcp_servers</code> section (capped at 4096 characters; <code>MCP_SERVERS_SECTION</code> and <code>renderServersSection</code> live in the extension's entry file). Without a <code>description</code>, the first line of the server's self-reported instructions is used. In other words, <strong>MCP servers do not connect invisibly — each introduces itself to the model with one line</strong>. But only one line.</p>
+
+<h2 id="exposure">Relocation Three: The Exposure Policy</h2>
+
+<p>The first two relocations settled "where the protocol lives" and "where the integration lives," but one more fundamental question remains: <strong>does the model need to know about every MCP tool?</strong></p>
+
+<p>Do the math. A heavy user hooks up five MCP servers with twenty or thirty tools each — over a hundred tool declarations crammed into every request, most of which this conversation will never use. Bloated tool declarations cost more than tokens: a model facing a hundred similar tools also makes worse selections. The integrated route's answer is to build everything in and declare everything; Pi's answer is to turn "in what form a tool reaches the model" into an explicit policy — <strong>exposure</strong>:</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Exposure</th><th>How it reaches the model</th><th>Typical use</th></tr></thead>
+<tbody>
+<tr><td><code>direct</code></td><td>Declared in the model's tool list immediately</td><td>A few high-frequency tools (e.g. file search)</td></tr>
+<tr><td><code>codemode</code> (default)</td><td>Absent from declarations; discovered and called by codemode scripts via <code>searchTools()</code> / <code>describeNamespace()</code></td><td>Most servers</td></tr>
+<tr><td><code>deferred</code></td><td>Declared on demand by the <code>tool_search</code> tool, which it then activates</td><td>Mid-frequency tools</td></tr>
+<tr><td><code>hidden</code></td><td>Registered but unreachable</td><td>Taking a server offline temporarily</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Each server can set <code>exposure</code>, and a single tool can override it with <code>toolExposure</code>. The default is <code>codemode</code> — and the default value is itself Pi's attitude: <strong>the normal destination of an MCP tool is not the model's context but the script's runtime</strong>. When the model wants to use an MCP tool, it does not write a tool call; it writes a snippet of JavaScript that calls tools (the subject of the next chapter). The script first finds the tool with <code>searchTools()</code>, then calls tools in parallel and filters results — only the final output returns to the model's context.</p>
+
+<p>One word on the layering: this is configuration-layer exposure; the tool layer (<code>ToolExposure</code>) carries a fifth value, <code>model-only</code> — declared to the model but never callable, reserved for orchestrating tools such as codemode and tool_search. The two layers map onto each other: MCP's <code>codemode</code> maps to <code>deferred</code> at the tool layer, and the two differ only in which entry point is activated (codemode or tool_search). The full five-value tool-layer model is in ch04.</p>
+
+<figure class="fig">
+  <div class="fig-box"><canvas data-fig="fig-mcp-exposure" data-w="880" data-h="470"></canvas></div>
+  <figcaption>Figure 2: Four roads for the same MCP tool. On the default road (codemode), the model cannot even see the tool's name — it exists only at script runtime.</figcaption>
+</figure>
+
+<p>The exposure policy also decides <strong>connection timing</strong>. When a session starts, Pi connects every enabled server in the background, but the first prompt waits only for servers with <code>direct</code> tools, and only up to 10 seconds. The remaining servers' connections are cashed in "when needed": a codemode script that names <code>mcp__&lt;server&gt;</code> waits for that server; a script calling <code>searchTools()</code> or reading <code>ALL_TOOLS</code> waits for all of them; <code>tool_search</code> and the resource tools behave the same. HTTP transient errors (408, 429, 5xx) are retried twice; a dropped connection is marked disconnected and lazily reconnected on the next call; when a server announces a changed tool list, new tools are added and withdrawn tools become unreachable.</p>
+
+<p>This "wait as needed" scheduling decouples the cost of adding MCP from the cost of using it: you can hang ten servers without slowing startup, because startup pays only for <code>direct</code> tools.</p>
+
+<p>One word on resources, too: MCP servers can also expose resources, and Pi covers them with three tools — <code>list_mcp_resources</code>, <code>list_mcp_resource_templates</code>, <code>read_mcp_resource</code> (the comment in <code>resources.ts</code> names these as the tool names Codex and opencode also use). Resources carry no <code>mcp__</code> prefix and take no part in the exposure model — they are a read-mostly surface and walk their own straight road.</p>
+
+<h2 id="operations">The Operations Surface: CLI, Manager, and Logs</h2>
+
+<p>Whether a protocol integration is pleasant to use is three parts protocol and seven parts operations. Pi equipped MCP with a full set of exits:</p>
+
+<ul>
+<li><strong>Command line</strong>: <code>pi mcp add / remove / list / login / logout</code> work without a session; <code>pi mcp list</code> really connects to every enabled server and prints its state, tools, and errors, exiting with status 1 when an entry is invalid or an enabled server is not connected — it can go straight into CI.</li>
+<li><strong>In-session manager</strong>: <code>/mcp</code> lists every server's state, tool count, exposure, and configuration source, with servers needing attention first; select one to inspect its tools, reconnect, sign in or out, change exposure, or enable/disable it. Exposure and enabled-state changes are saved back to the file that defines the server (without touching unrelated content); in a trusted project you can also "enable/disable in this project only," written as a project-tier override.</li>
+<li><strong>Diagnostics</strong>: configuration errors, failed connections, and required sign-ins are each reported once after startup; stdio server log notifications are appended to <code>~/.pi/agent/mcp.log</code> (rotated to <code>mcp.log.1</code> past 5 MB); <code>/mcp</code> shows the full connection error and the stderr tail of a failed stdio server.</li>
+<li><strong>Lifecycle</strong>: stopping a stdio server closes its stdin, sends SIGTERM, then SIGKILL to its process group — servers started through wrappers like <code>npx</code> or <code>uvx</code> are shut down cleanly too.</li>
+</ul>
+
+<p>OAuth is a common gate for remote servers: when a server rejects an unauthenticated connection, <code>/mcp</code> marks that sign-in is needed; selecting it opens the browser authorization page and waits for the callback. When the browser runs on another machine (say, over SSH), you can paste the redirected URL back to complete the flow. Once credentials are stored, a running session uses them on its next turn.</p>
+
+<h2 id="meaning">A Migrated Position: What Is Conserved Is the Shape of the Answer</h2>
+
+<p>Look back at the reversal. The old edition said "Pi does not provide MCP"; in the v1.8.0 repository MCP is everywhere. Does that count as contradicting itself?</p>
+
+<p>Measured against the three relocations, the answer is no. Relocation one: the protocol client moved into its own package, with zero coupling to the official SDK or other pi packages — <strong>protocol complexity does not touch the core</strong>. Relocation two: the integration moved into a replaceable built-in extension; tools enter through the front door of the pipeline, and the core wrote not one line of special-case code for it — <strong>integration complexity does not touch the core</strong>. Relocation three: the exposure policy keeps "tool declarations polluting the model's context" — MCP's biggest side effect — outside the default value — <strong>usage complexity does not touch the model</strong>.</p>
+
+<p>The conservation-of-complexity law asks for one update here: what is conserved is not the choice between "do it or not," but the shape of "complexity always lives outside the core." Claude Code made MCP a feature of the product; Pi made MCP a package, an extension, a policy. The feature is the same feature — the ownership is entirely different.</p>
+
+<p>And the default value of that policy, <code>codemode</code>, tells the story of the next chapter: with MCP tools now normally discovered and called only by scripts, the script itself becomes a first-class entry point into the tool ecosystem. What runs inside that sandbox, what the sandbox is made of, and why letting the model write code to call tools is actually safer — that is the story of Codemode.</p>
+
+<hr class="sep">
+
+<h2 id="practice">Practice</h2>
+
+<p><strong>Before integrating an external protocol, ask "which layer should it live in."</strong> Pi's three relocations are a replicable split: the protocol implementation (a standalone package, zero dependencies), the product integration (an extension, replaceable), and the shape that reaches the end user (a policy, configurable). Each layer can evolve independently — an MCP revision upgrade does not touch product code, and changing the product's integration style does not touch the protocol implementation.</p>
+
+<p><strong>"Built-in" and "core" are different things.</strong> The <code>replaceable: true</code> in <code>builtInExtensions</code> is a design worth stealing: factory-installed, but without core status, and a third party can take the whole thing over. The product gets an out-of-the-box experience while keeping the extension system's highest promise — the core can always be replaced.</p>
+
+<p><strong>Let dangerous configuration follow trust.</strong> Project-tier <code>mcp.json</code> is read only after project trust, and a stdio server's <code>command</code> refuses to be a shell string — "this config file may execute arbitrary commands" is handed to an explicit trust decision, not to the user's carefulness.</p>
+
+<p><strong>The default value is the loudest statement of attitude.</strong> MCP tools default to <code>exposure: "codemode"</code> rather than <code>"direct"</code> — the product answers "what should the model see" on your behalf: see less by default, more on demand. When designing an exposure surface, first decide which decision the default value makes for the user.</p>
+
+<hr class="sep">
+
+<h2 id="summary">Summary</h2>
+
+<p>The promise "Pi does not provide MCP," written in the v0.83.0 era, was replaced in v1.8.0 by a three-layer structure: the standalone <code>pi-mcp</code> client package (no official SDK, four transports, with negotiation and restart fallback for the stateless revision), the replaceable built-in extension <code>src/extensions/mcp/</code> (two-tier configuration bound to trust, <code>mcp__&lt;server&gt;__&lt;tool&gt;</code> naming, a one-line system-prompt introduction, tools through the unified pipeline), and a four-level exposure policy (direct / codemode default / deferred / hidden) with on-demand connection scheduling tied to exposure.</p>
+
+<p>What reversed is not "whether to do it" but "where it lives": the complexity of protocol, integration, and usage each lives outside the core, and both the core and the model see only the filtered shape. <strong>A position is just how many times complexity has moved house — and every time it moves, it must move outside the core.</strong></p>
+
+<p>The exposure policy's default hides MCP tools inside a script's runtime. So where do scripts come from, what is the sandbox made of, and why is letting the model write code to call tools actually safer? In the next chapter, we open the <code>codemode</code> sandbox.</p>
+
+<div id="pb-nav-holder"></div>
+</article>
+</div>
+</div>
+
+<script src="../common.js?v=__CACHE_BUST__"></script>
+<script>
+PB.fig("fig-mcp-stack", function (d) {
+  d.box({ id: "model", x: 320, y: 20, w: 240, h: 52, title: "Model", lines: ["sees only the tool-pipeline layer"], tone: "accent", titleSize: 13 });
+  d.box({ id: "pipeline", x: 320, y: 110, w: 240, h: 56, title: "Tool pipeline", lines: ["registerTool / tool_call hooks / permissions"], tone: "gold", titleSize: 13 });
+  d.box({ id: "ext", x: 60, y: 220, w: 300, h: 70, title: "Built-in extension src/extensions/mcp/", lines: ["runtime · tools · resources", "oauth · ui · cli · config"], tone: "teal", titleSize: 12 });
+  d.box({ id: "client", x: 420, y: 220, w: 220, h: 70, title: "The pi-mcp client package", lines: ["client.ts · 983 lines", "self-contained protocol, zero deps"], tone: "violet", titleSize: 12 });
+  d.box({ id: "transports", x: 150, y: 350, w: 240, h: 56, title: "Transports ×4", lines: ["stdio / HTTP / pipe / memory (+ framing)"], tone: "slate", titleSize: 12 });
+  d.box({ id: "servers", x: 460, y: 350, w: 240, h: 56, title: "External MCP servers", lines: ["local processes or remote URLs"], tone: "slate", titleSize: 12 });
+
+  d.arrow("model", "pipeline", { from: "bottom", to: "top", label: "tool declarations", labelDy: -8, bend: 30 });
+  d.arrow("pipeline", "model", { from: "top", to: "bottom", label: "tool results", labelDy: 10, bend: 30 });
+  d.arrow("pipeline", "ext", { from: "bottom", to: "top", label: "register / call" });
+  d.arrow("ext", "client", { from: "right", to: "left", label: "connections & requests", labelDy: -8 });
+  d.arrow("client", "transports", { from: "bottom", to: "top" });
+  d.arrow("transports", "servers", { from: "right", to: "left", label: "JSON-RPC", labelDy: 10 });
+});
+
+PB.fig("fig-mcp-exposure", function (d) {
+  d.box({ id: "tools", x: 40, y: 180, w: 180, h: 70, title: "MCP tools", lines: ["mcp__server__tool"], tone: "violet", titleSize: 13 });
+  d.box({ id: "direct", x: 330, y: 20, w: 240, h: 78, title: "direct", lines: ["declared immediately;", "first prompt waits up to 10s"], tone: "gold", titleSize: 13 });
+  d.box({ id: "codemode", x: 330, y: 110, w: 240, h: 60, title: "codemode (default)", lines: ["out of declarations; scripts find & call"], tone: "accent", titleSize: 13 });
+  d.box({ id: "deferred", x: 330, y: 200, w: 240, h: 60, title: "deferred", lines: ["tool_search declares & activates on demand"], tone: "teal", titleSize: 13 });
+  d.box({ id: "hidden", x: 330, y: 290, w: 240, h: 60, title: "hidden", lines: ["registered but unreachable"], tone: "slate", titleSize: 13 });
+  d.box({ id: "model", x: 660, y: 60, w: 180, h: 60, title: "Model context", lines: ["sees only what is allowed"], tone: "accent", titleSize: 13 });
+  d.box({ id: "script", x: 660, y: 190, w: 180, h: 60, title: "codemode script", lines: ["discovered via searchTools()"], tone: "gold", titleSize: 13 });
+
+  d.arrow("tools", "direct", { from: "top", to: "left" });
+  d.arrow("tools", "codemode", { from: "right", to: "left" });
+  d.arrow("tools", "deferred", { from: "right", to: "left" });
+  d.arrow("tools", "hidden", { from: "bottom", to: "left" });
+  d.arrow("direct", "model", { from: "right", to: "left" });
+  d.arrow("deferred", "model", { from: "right", to: "left", dashed: true });
+  d.arrow("codemode", "script", { from: "right", to: "left" });
+});
+</script>
+</body>
+</html>

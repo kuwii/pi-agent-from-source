@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Chapter 11 · Three Operating Modes | Pi Agent Source Code Analysis</title>
+<title>Chapter 11 · Operating Modes | Pi Agent Source Code Analysis</title>
 <link rel="stylesheet" href="../style.css?v=__CACHE_BUST__">
 </head>
 <body data-chapter="ch11">
@@ -14,33 +14,35 @@
 
 <header class="chapter-head">
   <p class="chapter-kicker">Part IV · Coding Agent Product</p>
-  <h1>Chapter 11: Three Operating Modes</h1>
-  <p class="chapter-sub">Three projections of the same Agent implementation — interactive TUI, headless print, and RPC — each consuming the same AgentSessionEvent stream</p>
+  <h1>Chapter 11: Operating Modes — Interactive, Print, JSON, and RPC</h1>
+  <p class="chapter-sub">Four projections of one agent implementation: the interactive TUI, headless text, a JSON event stream, and JSON-RPC — each consuming the same AgentSessionEvent flow</p>
 </header>
 
-<h2 id="hook">One Stream, Three Presentations</h2>
+<h2 id="hook">One Stream, Four Presentations</h2>
 
-<p>In Chapter 8 we saw <code>resolveAppMode</code> split the <code>pi</code> command into three modes: interactive TUI, headless print, and RPC. In Chapter 9 we saw that all three modes share the same <code>AgentSession</code>, subscribing to the same <code>AgentSessionEvent</code> stream.</p>
+<p>In Chapter 8 we saw <code>resolveAppMode</code> fan the <code>pi</code> command out into four modes: the interactive TUI, headless print, a JSON event stream, and RPC. In Chapter 9 we saw that all four modes share one <code>AgentSession</code> and subscribe to the same <code>AgentSessionEvent</code> flow.</p>
 
-<p>This chapter is about where that fork leads: how each mode consumes the event stream. Their core logic is nearly identical — "subscribe to events, drive <code>prompt()</code>, handle results" — but the presentation differs completely: one renders a colored terminal UI for humans, one emits plain text or JSON for scripts, and one serializes to JSON-RPC for IDEs and daemons.</p>
+<p>This chapter is about the endpoint of that fan-out: how each mode consumes the event stream. Their core logic is nearly identical — "subscribe to events, drive <code>prompt()</code>, handle results" — but their presentation is completely different: one renders a terminal UI for humans, one outputs plain text for scripts, one serializes events into JSON lines for programs to parse in real time, and one exposes the whole session as JSON-RPC for IDEs and editors.</p>
 
-<p>This is the payoff of the "event stream as contract" design. Because <code>AgentSession</code> expresses all progress as events, adding a new "way of consuming" requires touching no Agent logic at all — just writing a new event subscriber. Pi Agent's three modes are three instantiations of this principle.</p>
+<p>The most important change from the old version: <strong>JSON graduated from an "output format" of print to a mode of its own</strong> (<code>--mode json</code>). It shares the same implementation as print (<code>runPrintMode</code>), but it has its own protocol documentation (<code>docs/json.md</code>) and its own wire-format definition (<code>src/modes/json-event.ts</code>) — an event stream with an explicit contract for machines deserves a name of its own.</p>
+
+<p>This is the payoff of the "event stream as contract" design. Because <code>AgentSession</code> expresses every piece of progress as an event, adding a new "way to consume" requires touching no agent logic at all — just write a new event subscriber.</p>
 
 <hr class="sep">
 
-<h2 id="base">The Shared Foundation</h2>
+<h2 id="base">The Shared Base</h2>
 
-<p>All three modes start from the same point: <code>AgentSessionRuntime</code> (the runtime host from Chapter 8). It holds an <code>AgentSession</code> and supports rebuilding (reload, switching sessions). A mode obtains the runtime, takes the <code>AgentSession</code> out of it, and then:</p>
+<p>All four modes start from the same place: <code>AgentSessionRuntime</code> (the runtime host from Chapter 8). It holds an <code>AgentSession</code> and supports rebuilding (reload, session switching). A mode takes the runtime, extracts the <code>AgentSession</code>, and then:</p>
 
 <ol>
 <li>Subscribes via <code>session.subscribe(listener)</code> — the listener receives <code>AgentSessionEvent</code>s</li>
-<li>Drives <code>session.prompt(text)</code> (or steer/followUp)</li>
-<li>Handles events in the listener — this is the only point where the three modes diverge</li>
+<li>Drives <code>session.prompt(text)</code> (or steer / followUp)</li>
+<li>Handles events in the listener — the only point of divergence among the four modes</li>
 </ol>
 
 <figure class="fig">
-  <div class="fig-box"><canvas data-fig="modes" data-w="880" data-h="560"></canvas></div>
-  <figcaption>Figure 1: Three ways of consuming the same AgentSessionEvent stream — rendered into a TUI for humans, written to stdout for scripts, serialized to JSON-RPC for IDEs and daemons.</figcaption>
+  <div class="fig-box"><canvas data-fig="modes" data-w="900" data-h="580"></canvas></div>
+  <figcaption>Figure 1: Four ways to consume the same AgentSessionEvent stream — rendered as a TUI for humans, written as text for scripts, serialized as JSON lines for programs, translated into JSON-RPC for IDEs. Print and JSON share one implementation.</figcaption>
 </figure>
 
 <p>Let's look at each one.</p>
@@ -49,179 +51,217 @@
 
 <h2 id="interactive">Interactive Mode: <code>InteractiveMode</code></h2>
 
-<p>Interactive mode is the full TUI REPL for humans, implemented in <code>packages/coding-agent/src/modes/interactive/interactive-mode.ts</code> (roughly 6,100 lines — the largest file in the product layer):</p>
+<p>Interactive mode is the full TUI REPL for humans, implemented in <code>packages/coding-agent/src/modes/interactive/interactive-mode.ts</code> — <strong>7,453 lines</strong>, the largest file in the product layer:</p>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/modes/interactive/interactive-mode.ts">export function createInteractiveTui(options: InteractiveTuiOptions): TUI { ... } // :339
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/modes/interactive/interactive-mode.ts">export interface InteractiveModeOptions {
+	migratedProviders?: string[];        // 迁移警告
+	startupDiagnostics?: ...;            // 引导期收集的诊断（第 8 章）
+	modelFallbackMessage?: string;
+	autoTrustOnReloadCwd?: string;
+	initialMessage?; initialImages?; initialMessages?;
+	verbose?: boolean;
+	tuiMode?: TuiMode;                   // fullscreen / regular
+	initialThemeSetting?: string;
+	terminal?: Terminal;
+	programResumeToken?: string;         // OSC 7577：终端重启后的恢复命令
+	programResumeFlags?: readonly string[];
+}
 
 export class InteractiveMode {
-	constructor(runtimeHost: AgentSessionRuntime, options: InteractiveModeOptions = {})
-	async init(): Promise&lt;void&gt;;
-	async run(): Promise&lt;void&gt;;          // :886 REPL 主循环
-	renderInitialMessages(): void;
-	async getUserInput(): Promise&lt;string&gt;; // :3575
-	stop(): void;
-	private async handleEvent(event: AgentSessionEvent): Promise&lt;void&gt;; // :2910
-	// 大量斜杠命令处理器：handleModelCommand, handleCompactCommand, ...
+	constructor(runtimeHost: AgentSessionRuntime, options?: InteractiveModeOptions)
+	async init(): Promise&lt;void&gt;;   // :1111
+	async run(): Promise&lt;void&gt;;    // :1311
+	// ...
+	private async handleEvent(event: AgentSessionEvent): Promise&lt;void&gt;; // :3645
 }</pre>
 
-<p><code>run()</code> is the REPL main loop, roughly shaped like this:</p>
+<p>The action list at the top of <code>run()</code> is itself informative: after <code>init()</code>, it asynchronously starts a model-catalog refresh (15-second timeout), a version check, an extension-package update check, and a tmux keyboard-protocol check — all fire-and-forget, none blocking the REPL. Then the main loop: wait for user input; slash commands go to handlers, ordinary input goes to <code>session.prompt()</code>.</p>
 
-<pre class="code" data-lang="text">订阅 session 事件 → handleEvent
-渲染初始消息（续接的会话）
-while (true) {
-	const input = await getUserInput()   // 等用户输入
-	if (是斜杠命令) 处理命令
-	else session.prompt(input)           // 驱动对话
-	await session.waitForIdle()          // 等这一轮结束
-}</pre>
-
-<p>The key is <code>handleEvent</code> (<code>:2910</code>) — it translates each <code>AgentSessionEvent</code> into TUI components. This is the core work of interactive mode:</p>
+<p>The core work is <code>handleEvent</code> (:3645) — translating every <code>AgentSessionEvent</code> into TUI components:</p>
 
 <ul>
-<li><code>message_start</code>/<code>message_update</code> (assistant message) → incrementally render assistant text (Markdown highlighting)</li>
-<li><code>tool_execution_start</code>/<code>update</code>/<code>end</code> → render tool calls (using the Chapter 4 tools' <code>renderCall</code>/<code>renderResult</code>, e.g. edit's colored diff)</li>
-<li><code>compaction_start</code>/<code>end</code> → show compaction progress</li>
-<li><code>auto_retry_start</code> → show "retrying"</li>
-<li><code>queue_update</code> → show queued messages</li>
-<li><code>thinking_level_changed</code>/model change → update the footer</li>
+<li><code>message_start</code>/<code>message_update</code> (assistant messages) → incremental rendering of assistant text (Markdown highlighting, Mermaid diagrams)</li>
+<li><code>tool_execution_start</code>/<code>update</code>/<code>end</code> → tool-call rendering (the <code>renderCall</code>/<code>renderResult</code> of Chapter 4's tools, e.g. edit's colored diff)</li>
+<li><code>compaction_start</code>/<code>end</code> → compaction progress; <code>auto_retry_start</code> → "retrying"; <code>queue_update</code> → queued messages</li>
+<li><code>thinking_level_changed</code> / model changes → footer updates</li>
 </ul>
 
-<p><code>createInteractiveTui</code> builds the underlying <code>pi-tui</code> <code>TUI</code> (Chapter 12), and <code>InteractiveMode</code> adds roughly 45 components to it (<code>src/modes/interactive/components/</code>): <code>assistant-message</code>, <code>tool-execution</code>, <code>bash-execution</code>, <code>diff</code>, <code>footer</code>, <code>model-selector</code>, <code>session-selector</code>, <code>trust-selector</code>, <code>compaction-summary-message</code>, and more.</p>
+<p>The components directory (<code>src/modes/interactive/components/</code>) now holds <strong>49 files</strong>: beyond the classics — <code>assistant-message</code>, <code>tool-execution</code>, <code>diff</code>, <code>footer</code>, <code>model-selector</code> — there are <code>first-time-setup</code> (the setup wizard), <code>easter-egg-3d</code> (an easter egg, lazy-loaded), <code>mermaid</code> (diagram rendering), <code>skill-invocation-message</code>, <code>trust-selector</code>… This is how long the "for humans" wishlist gets.</p>
 
-<p>Slash commands are handled here. Once <code>getUserInput</code> has the input, if it is a command like <code>/model</code>, <code>/compact</code>, or <code>/export</code>, the corresponding <code>handleXxxCommand</code> is invoked; otherwise the input goes to <code>session.prompt()</code> (the funnel from Chapter 9 further handles extension commands, skills, and templates).</p>
-
-<p>Interactive mode also manages a host of interaction details: Ctrl+P to cycle models (<code>session.cycleModel</code>), Ctrl+C to abort (<code>session.abort()</code>), image pasting, external editor (<code>external-editor.ts</code>), model search (<code>model-search.ts</code>), themes (<code>theme/</code>). All of these exist only because the mode is "for humans" — they make up most of the product's code, yet not a single line touches the core Agent logic.</p>
+<p>Two v1.x details. First, <code>programResumeToken</code>: the OSC 7577 token taken in Chapter 8 is redeemed here — pi tells the terminal "how to resume me after a restart," together with the flags recorded verbatim in <code>resumeFlags</code>. Second, that tmux keyboard check in <code>run()</code>: tmux does not pass through modern keyboard protocols by default, and a failed check produces a warning — the kind of terminal-ecosystem edge case only someone who has actually built a TUI would write.</p>
 
 <hr class="sep">
 
-<h2 id="print">Print Mode: <code>runPrintMode</code></h2>
+<h2 id="print">Print and JSON Modes: <code>runPrintMode</code></h2>
 
-<p>Print mode is headless, for scripts and pipes. Implemented in <code>packages/coding-agent/src/modes/print-mode.ts</code>:</p>
+<p>Print mode is headless, for scripts and pipes; JSON mode shares its implementation. It lives in <code>packages/coding-agent/src/modes/print-mode.ts</code> (181 lines):</p>
 
 <pre class="code" data-lang="ts" data-file="packages/coding-agent/src/modes/print-mode.ts">export interface PrintModeOptions {
 	/** Output mode: "text" for final response only, "json" for all events */
 	mode: "text" | "json";
-	messages: string[];
-	initialMessage?;
-	initialImages?;
+	messages?: string[];
+	initialMessage?: string;   // 可含 @file 内容
+	initialImages?: ImageContent[];
 }
 export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: PrintModeOptions): Promise&lt;number&gt;</pre>
 
-<p>It returns an exit code (<code>Promise&lt;number&gt;</code>) — this is for the shell; <code>pi -p "..." &amp;&amp; echo success</code> depends on it.</p>
-
-<p>Two output modes:</p>
+<p>It returns <code>Promise&lt;number&gt;</code> — an exit code. That is for the shell: <code>pi -p "..." &amp;&amp; echo success</code> depends on it.</p>
 
 <ul>
-<li><strong><code>text</code></strong>: runs the conversation and outputs only the final assistant text (via <code>session.getLastAssistantText()</code>). This is the default behavior of <code>pi -p "fix the bug"</code> — a clean result, well suited to command substitution like <code>$(pi -p "...")</code>.</li>
-<li><strong><code>json</code></strong>: streams <strong>all</strong> <code>AgentSessionEvent</code>s out as JSON lines (JSON Lines). This is the behavior of <code>--mode json</code> — one JSON line per event, letting machines parse the entire conversation in real time.</li>
+<li><strong><code>text</code></strong>: run the conversation, output only the final assistant text. Suited to command substitution like <code>$(pi -p "...")</code>.</li>
+<li><strong><code>json</code></strong>: stream <strong>all</strong> events as JSON lines (JSON Lines). The subscription callback is one line —</li>
 </ul>
 
-<p><code>json</code> mode is especially useful: it serializes the event stream that interactive mode "renders to the screen" into structured data, verbatim. External programs can track tool calls, token usage, and compaction events in real time, without parsing terminal ANSI sequences.</p>
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/modes/print-mode.ts">		unsubscribe = session.subscribe((event) =&gt; {
+			if (mode === "json") {
+				writeRawStdout(`${JSON.stringify(toJsonEvent(event))}\n`);
+			}
+		});</pre>
 
-<p>Print mode's event consumption is far simpler than interactive's — it subscribes to events, cares only about the final assistant message in <code>text</code> mode, and writes each event to stdout after <code>JSON.stringify</code> in <code>json</code> mode. No TUI, no components, no keybindings. It demonstrates another benefit of the event stream: <strong>a consumer can care only about the events it needs</strong> and ignore the rest.</p>
+<h3 id="wire">The Wire Format: <code>toJsonEvent</code>'s Slimming</h3>
+
+<p>JSON mode is not naive <code>JSON.stringify(event)</code>. <code>src/modes/json-event.ts</code> defines the on-the-wire event type <code>JsonAgentSessionEvent</code>, with a key transformation for <code>message_update</code> — the comment says it plainly: <strong>"remove cumulative assistant snapshots from streaming wire events."</strong> The core <code>message_update</code> event's <code>partial</code> field is "the whole message so far" — resent in full with every delta, which would burn bandwidth on duplicate data. The wire format keeps only:</p>
+
+<ul>
+<li><code>usage</code> (cumulative usage, constant in size, worth carrying)</li>
+<li>The <strong>incremental</strong> events inside <code>assistantMessageEvent</code> (<code>text_delta</code> and friends), with <code>partial</code> stripped</li>
+<li><code>toolcall_start</code> gets special treatment: <code>id</code> and <code>toolName</code> are lifted out of the partial and attached to the event — since <code>partial</code> is stripped, the tool call's identity must be preserved separately</li>
+</ul>
+
+<p>The consumer's reconstruction protocol is nailed down in <code>docs/json.md</code>: <code>message_start</code> provides the initial message, deltas build it up, <code>message_end</code> provides the final authoritative message. The documentation contains a rare moment of candor: "Node.js's <code>readline</code> is not suitable for this stream — it also recognizes Unicode line and paragraph separators (U+2028/U+2029), which are valid characters inside JSON strings. Split the byte stream on LF." Plus a backpressure warning: "a reader that stops consuming records can stall pi." A protocol document written at this granularity means real integrators have stepped on these rakes.</p>
+
+<p>Print mode also carries engineering details only headless mode needs: SIGTERM/SIGHUP handlers (exit codes 143/129, a repeated signal forces exit, and <code>killTrackedDetachedChildren</code> cleans up detached child processes first); <code>setRebindSession</code> — when the runtime swaps sessions, it re-subscribes, "subscribe before binding, so events emitted by session_start handlers also reach the JSON output"; output goes through <code>output-guard</code>'s <code>writeRawStdout</code> (with backpressure) — stdout is the protocol channel, and nobody gets to write to it casually.</p>
 
 <hr class="sep">
 
 <h2 id="rpc">RPC Mode: <code>runRpcMode</code></h2>
 
-<p>RPC mode is for machines — IDE integration, daemons (Chapter 15's <code>pi-server</code> spawns a <code>pi --mode rpc</code> child process). Implemented in <code>packages/coding-agent/src/modes/rpc/rpc-mode.ts</code>:</p>
+<p>RPC mode is for machines — IDE integrations, editor plugins, host programs written in any language. It lives in <code>packages/coding-agent/src/modes/rpc/</code>: <code>rpc-mode.ts</code> (837 lines, the server), <code>rpc-client.ts</code> (617 lines, the official TypeScript client), <code>rpc-types.ts</code> (303 lines, protocol types), <code>jsonl.ts</code> (framing).</p>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/modes/rpc/rpc-mode.ts">export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise&lt;never&gt;</pre>
-
-<p>Note the return type <code>Promise&lt;never&gt;</code> — it never returns. RPC mode enters an infinite loop, reading commands from stdin and writing responses and events to stdout, until the peer closes the connection.</p>
-
-<p>The protocol is <strong>JSON Lines over stdin/stdout</strong>:</p>
-
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/modes/rpc/rpc-mode.ts">const handleCommand = async (command: RpcCommand): Promise&lt;RpcResponse | undefined&gt; =&gt; { ... }; // :385
-// 读循环：
-parsed = JSON.parse(line);   // :750 每行一个 JSON 命令
-const command = parsed as RpcCommand;</pre>
-
-<p><code>RpcCommand</code> (<code>packages/coding-agent/src/modes/rpc/rpc-types.ts</code>) is the command vocabulary:</p>
-
-<pre class="code" data-lang="text" data-file="packages/coding-agent/src/modes/rpc/rpc-types.ts">prompt, steer, follow_up, abort,
-new_session, get_state, set_model, cycle_model, set_thinking_level,
-compact, bash, switch_session, fork, clone, get_tree, get_messages, set_session_name, ...</pre>
-
-<p>Each command maps to a method on <code>AgentSession</code>. <code>handleCommand</code> is a large dispatcher: a <code>prompt</code> command calls <code>session.prompt()</code>, <code>set_model</code> calls <code>session.setModel()</code>, <code>compact</code> calls <code>session.compact()</code>. Responses (<code>RpcResponse</code>) and events (<code>AgentSessionEvent</code>) are both written back to stdout as JSON lines.</p>
-
-<p>RPC mode also has an <code>extension_ui_request</code>/<code>extension_ui_response</code> mechanism — an extension may need to pop up a picker or an input box inside the IDE (Chapter 14). These UI requests go over RPC to the peer (the IDE), which renders them and sends the user's selection back. This way, extension UI can cross process boundaries too.</p>
-
-<p>RPC mode is the ultimate expression of "event stream as contract": it exposes the entire <code>AgentSession</code>'s capabilities as a set of JSON commands, letting any program that can spawn a process and read/write stdin/stdout drive a full pi Agent. That is exactly what Chapter 15's daemon does.</p>
-
-<hr class="sep">
-
-<h2 id="compare">Comparing the Three Modes</h2>
+<p><code>docs/rpc.md</code> draws the boundary in its first paragraph: <strong>in-process integration uses the SDK; cross-process uses RPC</strong>. The protocol is strict JSON Lines over stdin/stdout, with four record families:</p>
 
 <div class="table-wrap">
 <table>
-<thead><tr><th></th><th>Interactive</th><th>print</th><th>RPC</th></tr></thead>
+<thead><tr><th>Direction</th><th>Record</th><th>Purpose</th></tr></thead>
 <tbody>
-<tr><td>Entry</td><td><code>InteractiveMode.run()</code></td><td><code>runPrintMode()</code></td><td><code>runRpcMode()</code></td></tr>
-<tr><td>Serves</td><td>Humans</td><td>Scripts / pipes</td><td>IDE / daemon</td></tr>
-<tr><td>Triggered by</td><td>Default (dual TTY)</td><td><code>-p</code> or non-TTY</td><td><code>--mode rpc</code></td></tr>
-<tr><td>Input</td><td>TUI editor</td><td>CLI args / stdin</td><td>stdin JSON commands</td></tr>
-<tr><td>Output</td><td>Terminal (TUI rendering)</td><td>stdout (text/json)</td><td>stdout JSON lines</td></tr>
-<tr><td>Event consumption</td><td>Rendered into ~45 components</td><td>text takes final text / json serializes everything</td><td>Serialized as RPC events</td></tr>
-<tr><td>Lifecycle</td><td>Until <code>/quit</code></td><td>Exits when done (returns exit code)</td><td>Never returns (<code>Promise&lt;never&gt;</code>)</td></tr>
-<tr><td>Slash commands</td><td>Handled interactively</td><td>N/A</td><td>Via RPC commands</td></tr>
+<tr><td>stdin</td><td>Command</td><td>ask pi to prompt, inspect state, change configuration, or manage the session</td></tr>
+<tr><td>stdout</td><td><code>response</code></td><td>report whether one command succeeded and return its data</td></tr>
+<tr><td>stdout</td><td>Session event</td><td>stream run, message, tool, queue, compaction, and retry activity</td></tr>
+<tr><td>Both</td><td>Extension UI record</td><td>forward supported extension interactions between pi and the client</td></tr>
 </tbody>
 </table>
 </div>
 
-<p>The three modes differ enormously in code size — interactive is 6,100 lines, print a few hundred, RPC a bit over a thousand. Yet their <strong>core logic</strong> (subscribing to events, driving prompt) is nearly identical. All of the size difference comes from "how to present": interactive renders a rich UI and handles keyboard interaction; print just writes text; RPC just serializes JSON.</p>
+<p><code>RpcCommand</code> (<code>rpc-types.ts</code>) is the command vocabulary — <strong>33 commands</strong>, grouped by the source's own comments:</p>
 
-<p>This distribution is itself a sign of architectural health: <strong>complexity is concentrated in "interacting with humans", not "interacting with the Agent".</strong> Because Agent interaction is fully encapsulated by <code>AgentSession</code> and the event stream, each mode only has to handle its own presentation layer.</p>
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/modes/rpc/rpc-types.ts">export type RpcCommand =
+	// Prompting
+	| { id?: string; type: "prompt"; message: string; images?: ImageContent[]; streamingBehavior?: "steer" | "followUp" }
+	| { id?: string; type: "steer"; ... }
+	| { id?: string; type: "follow_up"; ... }
+	| { id?: string; type: "abort" }
+	| { id?: string; type: "clear_queue" }
+	| { id?: string; type: "new_session"; parentSession?: string }
+	// State
+	| { id?: string; type: "get_state" }
+	// Model / Thinking / Queue modes / Compaction / Retry / Bash ...
+	| { id?: string; type: "set_model"; provider: string; modelId: string }
+	| { id?: string; type: "cycle_model" }
+	| { id?: string; type: "set_thinking_level"; level: ThinkingLevel }
+	| { id?: string; type: "set_steering_mode"; mode: "all" | "one-at-a-time" }
+	| { id?: string; type: "compact"; customInstructions?: string }
+	| { id?: string; type: "set_auto_retry"; enabled: boolean }
+	| { id?: string; type: "bash"; command: string; excludeFromContext?: boolean }
+	// Session
+	| { id?: string; type: "switch_session"; sessionPath: string }
+	| { id?: string; type: "fork"; entryId: string }
+	| { id?: string; type: "get_tree" }
+	| { id?: string; type: "get_messages" }
+	// Commands (available for invocation via prompt)
+	| { id?: string; type: "get_commands" };</pre>
+
+<p>Each command maps to a method on <code>AgentSession</code> (or a capability of the runtime host). A few designs are worth noting.</p>
+
+<p><strong>Command correlation by id.</strong> Every command may carry a string <code>id</code>; the response repeats it. The documentation is explicit: "command handling is asynchronous, so clients should correlate by ID rather than response order." This is protocol discipline grown from countless "response misalignment" incidents.</p>
+
+<p><strong>The <code>prompt</code> response says "what happened," not "it's done."</strong> The prompt branch of <code>RpcResponse</code> carries <code>data: { disposition }</code> — the <code>"started"</code> / <code>"queued"</code> / <code>"handled"</code> produced by Chapter 9's funnel. The docs warn: a successful response only means the prompt was accepted, queued, or handled — "if it is handled, no run started, so don't wait for <code>agent_settled</code>." And <code>agent_end</code> merely closes one low-level run — retries, overflow recovery, compaction, steering may still follow; <strong>to know "pi will not continue automatically," wait for <code>agent_settled</code></strong>. The settle event from Chapter 9 is redeemed here as the lifecycle anchor of the protocol.</p>
+
+<p><strong>Extension UI crosses the process boundary.</strong> <code>extension_ui_request</code> / <code>extension_ui_response</code> records forward an extension's interaction requests (select, confirm, editor, …) to the client — the IDE pops a selection box, and the user's choice is sent back. The extension does not care whether it runs in a TUI or an IDE (Chapter 14 details this mechanism).</p>
+
+<p><code>rpc-client.ts</code> is the officially provided "correct way": spawn pi, correlate responses by id, typed command methods, events delivered to listeners. The documentation even provides a selection table: in-process → SDK; cross-process TypeScript → RpcClient; other languages or isolated processes → raw JSONL.</p>
+
+<hr class="sep">
+
+<h2 id="compare">A Comparison of the Four Modes</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th></th><th>Interactive</th><th>print (text)</th><th>JSON</th><th>RPC</th></tr></thead>
+<tbody>
+<tr><td>Entry</td><td><code>InteractiveMode.run()</code></td><td colspan="2"><code>runPrintMode()</code> (shared implementation)</td><td><code>runRpcMode()</code></td></tr>
+<tr><td>Trigger</td><td>default (both TTYs)</td><td><code>-p</code> or non-TTY</td><td><code>--mode json</code></td><td><code>--mode rpc</code></td></tr>
+<tr><td>Serves</td><td>humans</td><td>scripts / pipes</td><td>programs (real-time parsing)</td><td>IDEs / host programs</td></tr>
+<tr><td>Input</td><td>TUI editor</td><td>CLI args / stdin</td><td>CLI args / stdin</td><td>stdin JSON commands</td></tr>
+<tr><td>Output</td><td>terminal (TUI rendering)</td><td>stdout (final text)</td><td>stdout (JSONL events)</td><td>stdout (JSONL responses + events)</td></tr>
+<tr><td>Event consumption</td><td>rendered into 49 components</td><td>takes only the final assistant text</td><td>full serialization (<code>toJsonEvent</code> slimming)</td><td>same as JSON + command responses + extension UI</td></tr>
+<tr><td>Lifecycle</td><td>until <code>/quit</code></td><td>runs and exits (exit code)</td><td>runs and exits (exit code)</td><td>long-lived until the peer closes</td></tr>
+<tr><td>Signals</td><td>—</td><td colspan="2">SIGTERM/SIGHUP → clean up children, then exit</td><td>exits when stdin closes</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>The code-size difference is huge — interactive is 7,453 lines, print+JSON is 181, RPC is about 1,800 (client included). But their <strong>core logic</strong> (subscribe to events, drive prompt) is nearly identical. The difference comes entirely from "how to present": interactive must render a rich UI and handle keyboard interaction; print just writes text; JSON just does slim serialization; RPC just translates a protocol.</p>
+
+<p>This distribution is itself a mark of architectural health: <strong>the complexity is concentrated in "interacting with humans," not "interacting with the agent."</strong> Because agent interaction is thoroughly encapsulated by <code>AgentSession</code> and the event stream, each mode only has to handle its own presentation layer.</p>
 
 <hr class="sep">
 
 <h2 id="why">Why This Matters</h2>
 
-<p>Let's step back and look at the value of this design.</p>
-
-<p>Suppose Pi Agent had tangled UI logic with Agent logic from the start — like many agents do, calling the model directly and printing output directly inside the REPL loop. Then:</p>
+<p>Step back and look at the value of this design. Suppose Pi had tangled UI logic with agent logic — the REPL loop calling the model directly and printing output directly. Then:</p>
 
 <ul>
-<li>Want a headless mode? You'd have to strip the UI code out of the REPL.</li>
-<li>Want IDE integration? You'd have to rewrite a driver loop without the UI.</li>
-<li>Want a daemon? You'd have to rewrite it all over again.</li>
+<li>Want a headless mode? Strip the UI code out of the REPL.</li>
+<li>Want a structured event stream? Write another output layer.</li>
+<li>Want IDE integration? Rewrite a driver loop without UI.</li>
 </ul>
 
-<p>Each time you'd reimplement the logic of "calling the model, executing tools, managing state", and each copy could drift into subtly different behavior from the main loop.</p>
+<p>Every time, re-handle "call the model, execute tools, manage state," and every time risk behavior subtly different from the main loop.</p>
 
-<p>Pi Agent's approach avoids all of this. <code>AgentSession</code> is the single home of Agent logic; it expresses progress as <code>AgentSessionEvent</code>s; modes are merely consumers of events. So:</p>
+<p>Pi's approach avoids all of it. <code>AgentSession</code> is the only place agent logic lives; all progress is expressed as <code>AgentSessionEvent</code>; modes are just event consumers. So:</p>
 
 <ul>
-<li>Adding a headless mode = writing a subscriber that only outputs text (<code>runPrintMode</code>)</li>
-<li>Adding IDE integration = writing a subscriber that serializes events to JSON-RPC (<code>runRpcMode</code>)</li>
-<li>Adding a daemon = spawning an RPC child process (Chapter 15)</li>
+<li>Headless text = a subscriber that outputs only the final text (<code>runPrintMode</code>, text)</li>
+<li>Structured event stream = the same subscriber plus one line of slim serialization (json)</li>
+<li>IDE integration = a subscriber that exposes capabilities as JSON commands (<code>runRpcMode</code>)</li>
+<li>Daemon / custom host = spawn an RPC subprocess, or use the SDK directly</li>
 </ul>
 
-<p>The three modes are not "three Agent implementations" but "three projections of a single Agent implementation". This is the final fulfillment, at the product layer, of Chapter 3's "the loop emits events, upper layers reduce" architecture.</p>
+<p>The four modes are not "four agent implementations" but "four projections of one agent implementation." This is the final realization, at the product layer, of Chapter 3's "the loop emits events; the layers above reduce them."</p>
 
 <hr class="sep">
 
-<h2 id="practice">Practical Takeaways</h2>
+<h2 id="practice">Practice</h2>
 
-<p>Pi Agent's three modes offer four transferable patterns for "how to let one system serve multiple ways of use".</p>
+<p>Pi's operating modes offer four transferable patterns for "making one system serve many ways of being used."</p>
 
-<p><strong>Event stream as contract, modes as projections.</strong> Express all progress of the system as one event stream; every way of use is just a consumer/projection of that stream. The problem it solves: each new way of use would otherwise force rewriting the core logic, letting multiple implementations drift apart. When the core only emits events, adding a mode is just adding a subscriber, and the core logic always exists in a single copy.</p>
+<p><strong>The event stream is the contract; modes are projections.</strong> Express all progress as one event stream; each way of using the system is just a consumer of it. The problem it solves: every new usage mode rewriting core logic, with implementations drifting apart. When the core only emits events, adding a mode is adding a subscriber.</p>
 
-<p><strong>Let consumers care only about the events they need.</strong> Print's text mode takes only the final assistant text and ignores intermediate events; interactive renders every event. The problem it solves: consumers being forced to handle events they don't care about. When the event stream is fine-grained, each consumer takes what it needs.</p>
+<p><strong>Slim the wire format; nail down the reconstruction protocol.</strong> <code>toJsonEvent</code> strips cumulative snapshots and sends only deltas; <code>docs/json.md</code> writes the "start provides the initial, deltas build, end is authoritative" reconstruction protocol and the LF framing rules into documentation. The problem it solves: carrying internal event structures onto the wire verbatim, burning bandwidth on duplicates while integrators invent their own parsers. The wire format is a contract, and a contract must survive byte-level scrutiny by third parties.</p>
 
-<p><strong>Express lifecycle semantics in the return type.</strong> Print returns <code>Promise&lt;number&gt;</code> (an exit code), RPC returns <code>Promise&lt;never&gt;</code> (never exits). The problem it solves: callers not knowing a mode's lifecycle. When the return type itself says "I will exit and give you an exit code" or "I never return", misuse becomes much harder.</p>
+<p><strong>Express lifecycle through return types and dispositions.</strong> Print returns an exit code; RPC's prompt response carries a <code>disposition</code>; "is it done?" is deferred to <code>agent_settled</code>. The problem it solves: callers misreading "the command was accepted" as "the work is complete." Let every stage of the protocol say clearly what it guarantees.</p>
 
-<p><strong>Concentrate complexity where it is genuinely complex.</strong> All of the size difference among the three modes comes from "interacting with humans" (UI), not "interacting with the Agent". The problem it solves: core logic getting drowned in UI complexity, becoming hard to test and reuse. When Agent interaction is fully encapsulated, complexity stays only where it belongs — the presentation layer.</p>
+<p><strong>Concentrate complexity where it is genuinely complex.</strong> The code-size differences among the four modes come entirely from the presentation layer. The problem it solves: core logic drowned in UI complexity. When agent interaction is thoroughly encapsulated, complexity sits exactly where it belongs.</p>
 
 <hr class="sep">
 
 <h2 id="summary">Summary</h2>
 
-<p>Pi Agent's three operating modes — interactive TUI, headless print, RPC — share the same <code>AgentSession</code> and the same <code>AgentSessionEvent</code> stream, differing only in how they consume it. Interactive mode (6,100 lines) renders events into roughly 45 TUI components for humans; print mode outputs events as plain text or JSON lines for scripts and returns an exit code; RPC mode exposes <code>AgentSession</code>'s capabilities as a JSON command vocabulary, serializes events for IDEs and daemons, and never returns.</p>
+<p>Pi's four operating modes — the interactive TUI, headless text, the JSON event stream, and RPC — share one <code>AgentSession</code> and one <code>AgentSessionEvent</code> flow, differing only in how they consume it. Interactive mode (7,453 lines, 49 components) renders events into a terminal UI for humans; print mode runs to completion, outputs the final text, and hands over an exit code; JSON mode shares that implementation, using <code>toJsonEvent</code> to slim events into an incremental wire format with a protocol document written down to the byte; RPC mode exposes <code>AgentSession</code>'s capabilities as 33 JSON commands, correlates responses by id, anchors lifecycle on <code>agent_settled</code>, and can forward extension UI to the client.</p>
 
-<p>Their core logic is nearly identical; all the size difference comes from the presentation layer. This is the final fulfillment of the "event stream as contract" design: the three modes are not three Agent implementations but three projections of one. Adding a new way of use only requires adding a new event subscriber.</p>
+<p>Their core logic is nearly identical; the code-size differences come entirely from the presentation layer. <strong>A mode is not a branch but a projection — the same object's shadow under four lights.</strong> Adding a new way to use the system means adding one event subscriber.</p>
 
-<p>This concludes Part IV. We have covered the full product layer: from startup in <code>cli.ts</code> (Chapter 8), to orchestration in <code>AgentSession</code> (Chapter 9), to system prompt assembly (Chapter 10), to the three modes' consumption (Chapter 11). In the next part, we dive into that repeatedly mentioned <code>pi-tui</code> — a fully homegrown terminal renderer — to see what kind of rendering engine lies beneath those interactive-mode components.</p>
+<p>This closes Part IV: booting from <code>cli.ts</code> (Chapter 8), orchestration in <code>AgentSession</code> (Chapter 9), system-prompt assembly (Chapter 10), and consumption by four modes (Chapter 11). In the next part we descend into the foundation supporting those 7,453 lines of interactive mode — the fully homegrown <code>pi-tui</code> renderer.</p>
 
 <div id="pb-nav-holder"></div>
 </article>
@@ -231,24 +271,28 @@ compact, bash, switch_session, fork, clone, get_tree, get_messages, set_session_
 <script src="../common.js?v=__CACHE_BUST__"></script>
 <script>
 PB.fig("modes", function (d) {
-  d.box({ id: "rt", x: 330, y: 36, w: 220, h: 52, title: "AgentSessionRuntime", tone: "accent", titleSize: 13 });
-  d.box({ id: "as", x: 330, y: 136, w: 220, h: 62, title: "AgentSession", lines: ["session.subscribe(...)"], tone: "gold", titleSize: 13 });
-  d.box({ id: "im", x: 40, y: 268, w: 240, h: 68, title: "InteractiveMode", lines: ["Renders to TUI"], tone: "teal", titleSize: 13 });
-  d.box({ id: "pm", x: 320, y: 268, w: 240, h: 68, title: "runPrintMode", lines: ["Writes stdout (text/json)"], tone: "violet", titleSize: 13 });
-  d.box({ id: "rm", x: 600, y: 268, w: 240, h: 68, title: "runRpcMode", lines: ["Serializes JSON-RPC"], tone: "violet", titleSize: 13 });
-  d.box({ id: "u1", x: 40, y: 410, w: 240, h: 52, title: "Human", tone: "accent", titleSize: 13 });
-  d.box({ id: "u2", x: 320, y: 410, w: 240, h: 52, title: "Scripts / pipes", tone: "slate", titleSize: 13 });
-  d.box({ id: "u3", x: 600, y: 410, w: 240, h: 52, title: "IDE / daemon", tone: "slate", titleSize: 13 });
+  d.box({ id: "rt", x: 340, y: 30, w: 220, h: 52, title: "AgentSessionRuntime", tone: "accent", titleSize: 13 });
+  d.box({ id: "as", x: 340, y: 126, w: 220, h: 62, title: "AgentSession", lines: ["session.subscribe(...)"], tone: "gold", titleSize: 13 });
+  d.box({ id: "im", x: 20, y: 258, w: 200, h: 68, title: "InteractiveMode", lines: ["renders the TUI"], tone: "teal", titleSize: 13 });
+  d.box({ id: "pt", x: 250, y: 258, w: 190, h: 68, title: "runPrintMode", lines: ["text: final text"], tone: "violet", titleSize: 13 });
+  d.box({ id: "pj", x: 470, y: 258, w: 190, h: 68, title: "runPrintMode", lines: ["json: JSONL events"], tone: "violet", titleSize: 13 });
+  d.box({ id: "rm", x: 690, y: 258, w: 190, h: 68, title: "runRpcMode", lines: ["JSON-RPC protocol"], tone: "teal", titleSize: 13 });
+  d.box({ id: "u1", x: 20, y: 396, w: 200, h: 52, title: "humans", tone: "accent", titleSize: 13 });
+  d.box({ id: "u2", x: 250, y: 396, w: 190, h: 52, title: "scripts / pipes", tone: "slate", titleSize: 13 });
+  d.box({ id: "u3", x: 470, y: 396, w: 190, h: 52, title: "programs (real-time)", tone: "slate", titleSize: 12.5 });
+  d.box({ id: "u4", x: 690, y: 396, w: 190, h: 52, title: "IDEs / hosts", tone: "slate", titleSize: 13 });
 
   d.arrow("rt", "as", { from: "bottom", to: "top" });
-  d.arrow("as", "im", { from: "bottom", to: "top", label: "AgentSessionEvent" });
-  d.arrow("as", "pm", { from: "bottom", to: "top", label: "AgentSessionEvent" });
-  d.arrow("as", "rm", { from: "bottom", to: "top", label: "AgentSessionEvent" });
+  d.arrow("as", "im", { label: "AgentSessionEvent" });
+  d.arrow("as", "pt", { label: "AgentSessionEvent" });
+  d.arrow("as", "pj", { label: "same implementation" });
+  d.arrow("as", "rm", { label: "AgentSessionEvent" });
   d.arrow("im", "u1", { from: "bottom", to: "top" });
-  d.arrow("pm", "u2", { from: "bottom", to: "top" });
-  d.arrow("rm", "u3", { from: "bottom", to: "top" });
+  d.arrow("pt", "u2", { from: "bottom", to: "top" });
+  d.arrow("pj", "u3", { from: "bottom", to: "top" });
+  d.arrow("rm", "u4", { from: "bottom", to: "top" });
 
-  d.text("Three modes share one event stream; only presentation differs", 440, 520, { size: 12, color: d.theme.muted, halo: true });
+  d.text("Four modes share one event stream; only the presentation differs", 450, 510, { size: 12, color: d.theme.muted, halo: true });
 });
 </script>
 </body>

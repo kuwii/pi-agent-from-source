@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Chapter 8 · The Bootstrap Pipeline: From cli.ts to Mode Dispatch | Pi Agent Source Code Analysis</title>
+<title>Chapter 8 · The Bootstrap Pipeline | Pi Agent Source Code Analysis</title>
 <link rel="stylesheet" href="../style.css?v=__CACHE_BUST__">
 </head>
 <body data-chapter="ch08">
@@ -14,91 +14,97 @@
 
 <header class="chapter-head">
   <p class="chapter-kicker">Part IV · Coding Agent Product</p>
-  <h1>Chapter 8: The Bootstrap Pipeline: From cli.ts to Mode Dispatch</h1>
-  <p class="chapter-sub">The full startup journey, from process-level setup to three run shapes: subcommands exit early, TTY detection auto-downgrades - all in service of loading nothing you don't need</p>
+  <h1>Chapter 8: The Bootstrap Pipeline — From cli.ts to Mode Dispatch</h1>
+  <p class="chapter-sub">The full startup journey from process-level setup to four operating modes: early-exit subcommands, TTY auto-downgrade, and everything heavy deferred — so nothing unused is ever loaded</p>
 </header>
 
 <h2 id="birth">The Birth of a Command</h2>
 
-<p>Across the previous three parts, we worked bottom-up through <code>pi-ai</code> (the model layer) and <code>pi-agent-core</code> (the runtime layer). Now we enter the product layer, <code>pi-coding-agent</code> - the <code>pi</code> command itself. This chapter traces the most everyday of actions: what happens between the moment you type <code>pi</code> and press Enter, and the moment the prompt waiting for input appears on screen.</p>
+<p>Over the previous three parts we walked bottom-up through the model layer (<code>pi-ai</code>), the runtime layer (<code>pi-agent-core</code>), and persistent orchestration. Now we enter the product layer, <code>pi-coding-agent</code> — the <code>pi</code> command itself. This chapter traces the most ordinary action there is: you type <code>pi</code> in a terminal and press Enter; what happens between that and the prompt appearing on screen, waiting for input?</p>
 
-<p>The startup pipeline may look trivial, but it exposes a product's core architectural decisions. Pi Agent's startup must answer a chain of questions in a very short time: which mode? which model? trust this project? load which extensions? activate which tools? And these decisions must be made <strong>without loading anything you don't need</strong> - recall the lazy loading of Chapter 2; startup speed is Pi Agent's obsession.</p>
+<p>A startup pipeline looks trivial, but it exposes a product's core architectural decisions. Pi's startup must answer a chain of questions in a very short time: which mode? which model? do we trust this project? which extensions load? which tools activate? And all of it must happen <strong>without loading anything unused</strong> — startup speed is one of Pi's obsessions, and you can see it in the code organization.</p>
 
-<p>We will see how this pipeline fans out "one CLI command" into three very different run shapes: the interactive TUI, headless print, and RPC for IDEs.</p>
+<p>We will see how this pipeline fans "one CLI command" out into four operating modes: the interactive TUI, headless print, a JSON event stream, and RPC for IDEs. Chapter 11 unpacks all four; this chapter only dispatches them.</p>
 
 <hr class="sep">
 
-<h2 id="shim">The Entry Shim: cli.ts</h2>
+<h2 id="shim">The Entry Shim: A Six-Line cli.ts</h2>
 
-<p>Everything starts with a minimal entry file (<code>packages/coding-agent/src/cli.ts</code>):</p>
+<p>Everything starts from a six-line entry file (<code>packages/coding-agent/src/cli.ts</code>):</p>
 
 <pre class="code" data-lang="ts" data-file="packages/coding-agent/src/cli.ts">#!/usr/bin/env node
-import { APP_NAME } from "./config.ts";
-import { configureHttpDispatcher } from "./core/http-dispatcher.ts";
+import { setupCli } from "./cli/setup.ts";
 import { main } from "./main.ts";
 
-process.title = APP_NAME;
-process.env.PI_CODING_AGENT = "true";
-process.emitWarning = (() =&gt; {}) as typeof process.emitWarning;
-
-// 在任何提供商 SDK 发请求之前配置 undici 的全局 dispatcher
-configureHttpDispatcher();
-
+setupCli();
 main(process.argv.slice(2));</pre>
 
-<p>This file does just four things, each deliberate:</p>
+<p>v1.x factored the process-level setup into <code>setupCli()</code> (<code>src/cli/setup.ts</code>), but it does just as much as the old version did:</p>
+
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/cli/setup.ts">export function setupCli(): void {
+	process.title = APP_NAME;
+	process.env.PI_CODING_AGENT = "true";
+	process.env.AI_AGENT = "pi";
+	process.emitWarning = (() =&gt; {}) as typeof process.emitWarning;
+
+	// Configure undici before provider SDKs issue requests. Settings are applied
+	// once SettingsManager has loaded global/project configuration.
+	configureHttpDispatcher();
+}</pre>
 
 <ul>
-<li><strong><code>process.title = APP_NAME</code></strong>: sets the process name to <code>pi</code>, so <code>ps</code> shows <code>pi</code> instead of <code>node</code>.</li>
-<li><strong><code>process.env.PI_CODING_AGENT = "true"</code></strong>: stamps an environment marker. Child processes (like the shells tools launch) can use it to know they are running inside pi.</li>
-<li><strong><code>process.emitWarning = () =&gt; {}</code></strong>: silences Node's warning output. A user-facing CLI should not be spammed with DeprecationWarnings.</li>
-<li><strong><code>configureHttpDispatcher()</code></strong>: configures the global dispatcher of undici (Node's HTTP client) <strong>before</strong> any provider SDK sends a request - this is where the HTTP proxy is set. The comment stresses the timing: it must happen before the first request.</li>
+<li><strong><code>process.title = APP_NAME</code></strong>: the process is named <code>pi</code>, so <code>ps</code> shows <code>pi</code>, not <code>node</code>.</li>
+<li><strong>Two environment markers</strong>: <code>PI_CODING_AGENT=true</code> and <code>AI_AGENT=pi</code>. Child processes (shells started by tools) use them to know they run inside pi.</li>
+<li><strong>Silencing Node warnings</strong>: a user-facing CLI should not be flooded with DeprecationWarnings.</li>
+<li><strong><code>configureHttpDispatcher()</code></strong>: configures undici's global dispatcher <strong>before</strong> any provider SDK issues a request — the HTTP proxy setup point. Note the comment: the full proxy settings are applied again once SettingsManager has loaded configuration; this call just claims the slot early.</li>
 </ul>
 
-<p>Then it calls the real bootstrap function, <code>main(process.argv.slice(2))</code>. Separating the entry shim from the bootstrap logic lets <code>main</code> be called programmatically - SDK users, tests, and the daemon can call <code>main</code> or the lower-level <code>createAgentSession</code> directly without going through this shim.</p>
+<p>Then it calls the real bootstrap function, <code>main(process.argv.slice(2))</code>. Keeping the shim separate from the bootstrap logic means <code>main</code> can be called programmatically (SDK users and tests call it directly), without going through this file.</p>
 
 <hr class="sep">
 
 <h2 id="bootstrap">main(): The Bootstrap Sequence</h2>
 
-<p><code>main()</code> (<code>packages/coding-agent/src/main.ts</code>, about 918 lines) is the real bootstrap. Its signature reveals an extension point:</p>
-
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/main.ts">export interface MainOptions {
-	extensionFactories?: InlineExtension[];
-}
-export async function main(args: string[], options?: MainOptions)</pre>
-
-<p><code>extensionFactories</code> lets the caller inject inline extensions - the built-in llama.cpp extension joins through exactly this mechanism (detailed in Chapter 14).</p>
-
-<p>The bootstrap sequence looks roughly like this (in order):</p>
+<p><code>main()</code> (<code>packages/coding-agent/src/main.ts</code>, 1,098 lines) is the real bootstrap. The file header's self-description is accurate: this file only <strong>parses CLI arguments and translates them into <code>createAgentSession()</code> options</strong> — "The SDK does the heavy lifting."</p>
 
 <figure class="fig">
   <div class="fig-box"><canvas data-fig="bootflow" data-w="820" data-h="1340"></canvas></div>
-  <figcaption>Figure 1: The full decision chain of startup bootstrap. From <code>main(args)</code> to mode dispatch, three decision points (subcommand, version/export, help/model list) each carry a bypass that exits early.</figcaption>
+  <figcaption>Figure 1: The bootstrap decision chain. Subcommands, version/export, and help/model-listing each get an early-exit bypass; trust and service assembly are deferred wholesale into the factory closure.</figcaption>
 </figure>
 
-<p>A few key nodes deserve a closer look.</p>
+<p>The first few lines already contain two v1.x moves:</p>
 
-<p><strong>Subcommands exit early.</strong> Subcommands like <code>pi install/remove/update/list</code> (package management) and <code>pi auth print-api-key</code> (credential printing) are handled and exit early in bootstrap - they don't need a full Agent session. This avoids the waste of "wanting just a version number but waiting for an entire session to assemble."</p>
-
-<p><strong>The <code>createRuntime</code> factory closure.</strong> <code>main</code> does not create the session directly; instead it builds a <strong>factory closure</strong>, <code>createRuntime</code>, and hands it to <code>createAgentSessionRuntime</code>:</p>
-
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/main.ts">const createRuntime: CreateAgentSessionRuntimeFactory = async ({ ... }) =&gt; {
-	// 在这里解析项目信任、构建 services、创建 AgentSession
-	const trusted = await resolveProjectTrusted({ cwd, trustStore, trustOverride, defaultProjectTrust, extensionsResult, ... });
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/main.ts">export async function main(cliArgs: string[], options?: MainOptions) {
+	resetTimings();
+	// First, before anything reads the agent dir, and before subcommands are recognized...
+	const agentDirArg = applyAgentDirArg(cliArgs);
 	// ...
-};
-const runtime = await createAgentSessionRuntime(createRuntime, { ... });</pre>
+	const args = agentDirArg.args;
+	// Taken in every mode, before anything starts a child process: pi reports its own resume command...
+	const programResumeToken = takeProgramResumeToken();
+	// Commands and startup selectors can load user-authored themes before runtime creation.
+	setThemeJsonValidator(validateThemeJson);
+	const extensionFactories = [...builtInExtensions, ...(options?.extensionFactories ?? [])];
+	const offlineMode = args.includes("--offline") || isTruthyEnvFlag(process.env.PI_OFFLINE);</pre>
 
-<p>Why a factory instead of creating directly? Because the session may need to be <strong>recreated</strong> - the <code>/reload</code> command, switching sessions, and forking all trigger a rebuild. The host, <code>AgentSessionRuntime</code>, holds the factory and calls it to reassemble a fresh session when needed. Chapter 9 will show this runtime host.</p>
+<ul>
+<li><strong><code>applyAgentDirArg</code></strong>: <code>--agent-dir</code> must take effect <strong>before anything reads the agent directory</strong> — before subcommands are even recognized. The comment explains why: a module that cached <code>getAgentDir()</code> at load time would ignore the flag.</li>
+<li><strong><code>takeProgramResumeToken()</code></strong>: from pi-tui, handling the OSC 7577 token — the terminal "program resume" protocol. The comment is explicit: pi reports its own resume command, and the shells, editors, and extension processes it starts <strong>must not replace or register</strong> resume commands that later run with the user's rights. A security detail, on line three of the startup sequence.</li>
+<li><strong>Built-in extension merge</strong>: <code>builtInExtensions</code> (llama.cpp, codemode, tool-search, mcp — the protagonists of Chapters 14, 15, and 16) joined with caller-injected inline extensions. Note the last three are marked <code>replaceable: true</code>: a third-party extension registering the same tool <strong>takes over</strong> the built-in one instead of coexisting with it.</li>
+<li><strong>Offline</strong>: <code>--offline</code> or the <code>PI_OFFLINE</code> environment variable; when set, even the version check is skipped.</li>
+</ul>
 
-<p><strong>Project trust is decided during bootstrap.</strong> <code>resolveProjectTrusted</code> (the trust model from Chapter 1) is called during bootstrap to decide whether to load this project's extensions/skills/AGENTS.md. The decision affects later assembly - untrusted means project resources are skipped.</p>
+<p>Next comes a series of <strong>early-exit</strong> subcommand handlers, in a deliberate order: <code>pi auth login/logout/check/print-api-key…</code> (credential management) first — they need no runtime at all; then package management (<code>pi install/remove/update/list</code>), <code>pi config</code>, and <code>pi mcp</code> (note it uses a dynamic <code>loadMcpCommand()</code> import — the MCP subcommand's code never enters the main startup path). These commands share one principle: <strong>anything that does not need a full session never assembles one</strong>.</p>
+
+<p>After that: <code>parseArgs</code>, <code>--version</code>, <code>--export</code> (export a session to HTML, then exit), then mode resolution (next section). In between sit data migrations (<code>runMigrations</code>) and a first-time setup wizard for interactive mode only.</p>
+
+<p>One pervasive new design in the startup sequence: <strong>collect diagnostics instead of printing them</strong>. The bootstrap accumulates warnings and errors in a <code>diagnostics</code> array and decides at the end how to present them. The reason is in the comments: in interactive mode the runtime is rebuilt on every <code>/reload</code>, <code>/new</code>, <code>/resume</code>, and <code>/fork</code> — while the TUI is drawing on the terminal, git and npm output would corrupt the screen (issue #11264). So in interactive mode package-manager output is <strong>captured</strong> (<code>packageCommandOutput = "capture"</code>), and install progress is announced quietly on stderr instead.</p>
 
 <hr class="sep">
 
 <h2 id="appmode">Mode Resolution: resolveAppMode</h2>
 
-<p>The core decision of bootstrap is "which mode to enter." That decision is surprisingly simple (<code>packages/coding-agent/src/main.ts</code>):</p>
+<p>The bootstrap's core decision is "which mode." The decision is surprisingly simple (<code>src/main.ts</code>):</p>
 
 <pre class="code" data-lang="ts" data-file="packages/coding-agent/src/main.ts">function resolveAppMode(parsed: Args, stdinIsTTY: boolean, stdoutIsTTY: boolean): AppMode {
 	if (parsed.mode === "rpc") {
@@ -113,186 +119,210 @@ const runtime = await createAgentSessionRuntime(createRuntime, { ... });</pre>
 	return "interactive";
 }</pre>
 
-<p>Four modes, in priority order:</p>
+<p>Four modes, by priority:</p>
 
 <div class="table-wrap">
 <table>
-<thead><tr><th>Mode</th><th>Trigger</th><th>Use</th></tr></thead>
+<thead><tr><th>Mode</th><th>Trigger</th><th>Purpose</th></tr></thead>
 <tbody>
-<tr><td><code>rpc</code></td><td><code>--mode rpc</code></td><td>JSON-RPC over stdin/stdout, for IDEs/daemon</td></tr>
-<tr><td><code>json</code></td><td><code>--mode json</code></td><td>headless, streams all events out as JSON lines</td></tr>
-<tr><td><code>print</code></td><td><code>--print</code>/<code>-p</code>, or stdin/stdout is not a TTY</td><td>headless, prints only the final text</td></tr>
-<tr><td><code>interactive</code></td><td>default (both TTYs present)</td><td>full TUI REPL</td></tr>
+<tr><td><code>rpc</code></td><td><code>--mode rpc</code></td><td>JSON-RPC over stdin/stdout, for IDEs/editors</td></tr>
+<tr><td><code>json</code></td><td><code>--mode json</code></td><td>headless, streams all events as JSON lines</td></tr>
+<tr><td><code>print</code></td><td><code>--print</code>/<code>-p</code>, or stdin/stdout not a TTY</td><td>headless, outputs only the final text</td></tr>
+<tr><td><code>interactive</code></td><td>default (both TTYs present)</td><td>the full TUI REPL</td></tr>
 </tbody>
 </table>
 </div>
 
-<p>Notice the elegance of the third branch: <code>!stdinIsTTY || !stdoutIsTTY</code>. It means <code>echo "fix the bug" | pi</code> <strong>automatically downgrades</strong> to print mode - because stdin is occupied by a pipe, not an interactive terminal. Likewise, <code>pi &gt; out.txt</code> also downgrades. This embodies the Unix philosophy: a program should adjust its behavior based on whether it is attached to a terminal, so piped compositions just work. <code>--print</code> is explicit force; TTY detection is implicit inference.</p>
+<p>Note the subtlety of the third branch: <code>!stdinIsTTY || !stdoutIsTTY</code>. This means <code>echo "fix the bug" | pi</code> <strong>auto-downgrades</strong> to print mode — stdin is occupied by a pipe, not an interactive terminal. Likewise <code>pi &gt; out.txt</code> downgrades. This is the Unix philosophy: the program adjusts its behavior based on whether it is connected to a terminal, so pipe composition just works. And the downgrade is <strong>double-checked</strong>: late in the bootstrap, if piped stdin turns out to have content while the current verdict is interactive, it switches back to print (<code>if (stdinContent !== undefined &amp;&amp; appMode === "interactive") appMode = "print"</code>).</p>
 
-<p><code>toPrintOutputMode</code> folds both <code>json</code> and <code>print</code> into the print path, differing only in the output format (<code>json</code> vs <code>text</code>):</p>
+<p><code>toPrintOutputMode</code> funnels <code>json</code> and <code>print</code> onto the same path, differing only in output format:</p>
 
 <pre class="code" data-lang="ts">function toPrintOutputMode(appMode: AppMode): Exclude&lt;Mode, "rpc"&gt; {
 	return appMode === "json" ? "json" : "text";
 }</pre>
 
-<p>So <code>json</code> and <code>print</code> share the <code>runPrintMode</code> implementation, differing only in the output-mode parameter. RPC takes the entirely separate <code>runRpcMode</code>.</p>
+<p>So <code>json</code> and <code>print</code> share the <code>runPrintMode</code> implementation with different output-mode parameters. RPC takes the fully separate <code>runRpcMode</code>. The four mode implementations live in <code>src/modes/</code>: <code>interactive/</code>, <code>print-mode.ts</code>, <code>json-event.ts</code>, <code>rpc/</code>.</p>
 
 <hr class="sep">
 
 <h2 id="parseargs">Argument Parsing: parseArgs</h2>
 
-<p><code>parseArgs</code> (<code>packages/coding-agent/src/cli/args.ts</code>) parses command-line arguments into an <code>Args</code> object. Its fields cover the product's entire configurable surface:</p>
+<p><code>parseArgs</code> (<code>src/cli/args.ts</code>, 532 lines) parses command-line arguments into an <code>Args</code> object. v1.x adds a fair amount of resource and mode control surface compared to the old version:</p>
 
 <pre class="code" data-lang="ts" data-file="packages/coding-agent/src/cli/args.ts">export interface Args {
-	provider?; model?; apiKey?;           // 模型选择
-	systemPrompt?; appendSystemPrompt?;    // 提示词定制
-	thinking?;                             // off|minimal|low|medium|high|xhigh|max
-	continue?; resume?;                    // 会话续接
+	provider?; model?; apiKey?;              // 模型选择
+	systemPrompt?; appendSystemPrompt?;      // 提示词定制
+	thinking?;                               // off|minimal|low|medium|high|xhigh|max
+	continue?; resume?;                      // 会话续接
 	help?; version?; mode?; name?;
-	noSession?; session?; sessionId?; fork?; sessionDir?; // 会话管理
-	models?;                               // Ctrl+P 循环的模型集
-	tools?; excludeTools?; noTools?; noBuiltinTools?; // 工具控制
-	extensions?; noExtensions?;            // 扩展控制
-	print?; export?; noSkills?; skills?;
-	promptTemplates?; themes?; noContextFiles?;
-	listModels?; offline?; alt?; verbose?;
-	projectTrustOverride?;                 // --approve / --no-approve
-	messages: string[];                    // 位置参数（提示词）
-	fileArgs: string[];                    // @file 参数
-	unknownFlags: Map&lt;string, boolean | string&gt;; // 未知 flag，留给扩展
+	noSession?; session?; sessionId?; fork?; sessionDir?;
+	models?;                                 // Ctrl+P 循环的模型集
+	tools?; excludeTools?; noTools?; noBuiltinTools?;  // 工具控制
+	extensions?; noExtensions?; noMcp?;      // 扩展控制
+	print?; export?;
+	noSkills?; skills?;
+	promptTemplates?; noPromptTemplates?;    // 提示词模板资源
+	themes?; useTheme?; noThemes?; noContextFiles?;  // 主题与上下文文件
+	listModels?; offline?; tuiMode?; verbose?;
+	projectTrustOverride?;                   // --approve / --no-approve
+	messages: string[];                      // 位置参数（提示词）
+	fileArgs: string[];                      // @file 参数
+	unknownFlags: Map&lt;string, boolean | string&gt;;  // 未知 flag，留给扩展
+	resumeFlags: string[];                   // OSC 7577 恢复时要重放的 flag
 	diagnostics: ...;
 }</pre>
 
-<p>A few design choices stand out.</p>
+<p>Several designs are worth noting.</p>
 
-<p><strong>Fine-grained control over tools and extensions.</strong> <code>--tools</code>/<code>--exclude-tools</code>/<code>--no-tools</code>/<code>--no-builtin-tools</code> give precise control over the tool set - this is the CLI surface of Pi Agent's "allow/deny list replaces per-tool approval" security model (Chapter 1). <code>--extensions</code>/<code>--no-extensions</code> likewise control extension loading.</p>
+<p><strong>Every resource class has a switch.</strong> Skills, prompt templates, themes, context files, MCP — each resource class has a "disable" flag (<code>--no-skills</code>, <code>--no-prompt-templates</code>, <code>--no-themes</code>, <code>--no-context-files</code>, <code>--no-mcp</code>) and an "extra paths" flag. This is the CLI surface of Chapter 10's "resource assembly": resources are optional mounts, not welded on.</p>
 
-<p><strong>The <code>@file</code> argument.</strong> <code>fileArgs</code> collects arguments of the form <code>@path/to/file</code>, handled by <code>file-processor.ts</code> - appending the file's contents to the prompt. It's the convenient syntax for "feeding a file to the agent."</p>
+<p><strong><code>--alt</code> is gone; <code>--tui-mode</code> is here.</strong> The old <code>--alt</code> (compact display) was replaced by <code>--tui-mode regular|fullscreen</code>, with fullscreen as the default — the terminal UI's capability switch graduated from "alternative shape" to "official setting."</p>
 
-<p><strong><code>unknownFlags</code> is reserved for extensions.</strong> Any <code>--flag</code> that pi itself doesn't recognize is not an error; it's collected into <code>unknownFlags</code> and handed to the extension system. Extensions can register their own CLI flags (Chapter 14) and receive arguments through this mechanism. This is how the core CLI opens itself to extensions - the core doesn't reject unknown flags; it passes them to whoever might understand them.</p>
+<p><strong><code>resumeFlags</code> closes the OSC 7577 loop.</strong> The comment explains: all restriction and resource flags (tools, extensions, skills, templates, themes, system prompts, context files, project trust, scoped models) are recorded verbatim so that when the terminal restarts pi with its resume command, they are <strong>replayed verbatim</strong>. Decisions recorded at startup are not lost on resume.</p>
 
-<p>The help text generated by <code>printHelp</code> lists the built-in tool names (<code>read</code>, <code>bash</code>, <code>edit</code>, <code>write</code>, <code>grep</code>, <code>find</code>, <code>ls</code>) and all flags, and dynamically adds flags registered by extensions.</p>
+<p><strong><code>unknownFlags</code> is left for extensions.</strong> Any <code>--flag</code> pi does not recognize is not an error; it is collected into <code>unknownFlags</code> and passed with the runtime creation to the extension system, where <code>applyExtensionFlagValues</code> (<code>src/core/agent-session-services.ts</code>) validates it against the table of flags extensions registered — known ones get values, unknown ones get "Unknown option." The core CLI does not reject unknown flags; it hands them to whoever might know them.</p>
+
+<p><strong>The <code>@file</code> argument.</strong> <code>fileArgs</code> collects <code>@path/to/file</code>, processed by <code>file-processor.ts</code> into part of the initial message. RPC mode explicitly rejects <code>@file</code> (stdin is the protocol channel).</p>
+
+<hr class="sep">
+
+<h2 id="factory">The Heart: the <code>createRuntime</code> Factory Closure</h2>
+
+<p>The heart of the v1.x startup pipeline is a <strong>factory closure</strong>. <code>main</code> does not create the session directly; it builds <code>createRuntime</code> and hands it to the host <code>createAgentSessionRuntime</code>. The factory's type signature (<code>src/core/agent-session-runtime.ts</code>):</p>
+
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/agent-session-runtime.ts">export type CreateAgentSessionRuntimeFactory = (options: {
+	cwd: string;
+	agentDir: string;
+	sessionManager: SessionManager;
+	sessionStartEvent?: SessionStartEvent;
+	projectTrustContext?: ProjectTrustContext;
+}) =&gt; Promise&lt;CreateAgentSessionRuntimeResult&gt;;</pre>
+
+<p>Why a factory instead of direct creation? The host class's comment says it: <strong>session replacement methods (switch / new / fork / import) tear down the current runtime first, then create the next one with the factory</strong>. <code>/reload</code>, <code>/new</code>, <code>/resume</code>, and <code>/fork</code> all trigger a rebuild. Encapsulating "how to assemble a session" as a factory makes rebuilding "call the factory once more."</p>
+
+<p>Inside the factory is a three-stage assembly. Stage one, <strong>services</strong> — <code>createAgentSessionServices</code> (<code>src/core/agent-session-services.ts</code>) creates a cwd-bound service bundle:</p>
+
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/agent-session-services.ts">export interface AgentSessionServices {
+	cwd: string;
+	agentDir: string;
+	modelRuntime: ModelRuntime;      // pi-ai 的模型运行时
+	settingsManager: SettingsManager;
+	resourceLoader: ResourceLoader;  // 扩展/skills/模板/主题/上下文文件
+	diagnostics: AgentSessionRuntimeDiagnostic[];
+}</pre>
+
+<p>What <code>createAgentSessionServices</code> does: create the <code>ModelRuntime</code> (with auth.json / models.json paths), the <code>SettingsManager</code>, and a <code>DefaultResourceLoader</code> which it <code>reload()</code>s; then it processes extensions' <strong>pending registrations</strong> — extensions cannot touch the ModelRuntime directly during loading, so they register provider registrations, native providers, and virtual models as pending items that this function lands in one place; finally <code>modelRuntime.refresh({ allowNetwork: false })</code> refreshes the model catalog offline, and extension flags are validated.</p>
+
+<p>Stage two, <strong>project trust</strong> — the biggest difference between v1.x and the old version. The old version made the trust decision once, during bootstrap. Now it is <strong>deferred into the factory</strong>, passed to the resource loader as the <code>resourceLoaderReloadOptions.resolveProjectTrust</code> callback:</p>
+
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/main.ts">						resolveProjectTrust: async ({ extensionsResult }) =&gt; {
+							const trusted = await resolveProjectTrusted({
+								cwd,
+								trustStore,
+								trustOverride: parsed.projectTrustOverride,
+								defaultProjectTrust: startupSettingsManager.getDefaultProjectTrust(),
+								extensionsResult,
+								projectTrustContext: ...,
+								onExtensionError: (message) =&gt; projectTrustDiagnostics.push(...),
+							});
+							projectTrustByCwd.set(cwd, trusted);
+							return trusted;
+						},</pre>
+
+<p>Three reasons. First, <strong>timing</strong>: the trust decision depends on information that exists only "after extensions load" (<code>extensionsResult</code>), and the extension list itself is only known after the resource loader has run. Second, <strong>multiple cwds</strong>: <code>--session</code>/<code>--resume</code> can select a session from another project, so trust is cached per cwd (<code>projectTrustByCwd</code>) and runtime rebuilds do not re-prompt. Third, <strong>rebuilds</strong>: after <code>/reload</code>, trust is asked again — the factory re-walks this path on every invocation. The iron rule is unchanged — untrusted means skipped project resources (extensions, skills, AGENTS.md); what changed is where the decision lives.</p>
+
+<p>Stage three, <strong>session options and creation</strong>: resolve the model scope (<code>--models</code> or the settings' enabled models, for Ctrl+P cycling), build session options (<code>buildSessionOptions</code>: CLI model resolution, thinking level, tool-set control, the <code>--api-key</code> runtime override), and finally <code>createAgentSessionFromServices</code> uses these services to actually create the <code>AgentSession</code> (<code>createAgentSession</code> in <code>src/core/sdk.ts</code> — the protagonist of Chapter 9).</p>
+
+<p>After the host gets the first runtime: <code>setCapabilityOverrides</code> (terminal capability overrides), the HTTP proxy settings applied again (this time with an idle timeout), startup diagnostics merged and deduplicated — and only then do the "late" early-exit points come around:</p>
+
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/main.ts">	if (parsed.help) {
+		writeDiagnosticsToStderr(startupDiagnostics);
+		const extensionFlags = resourceLoader
+			.getExtensions()
+			.extensions.flatMap((extension) =&gt; Array.from(extension.flags.values()));
+		printHelp(extensionFlags);
+		process.exit(0);
+	}</pre>
+
+<p>Note that <code>--help</code> is now handled <strong>after</strong> runtime creation — because the help text must dynamically list the <strong>flags registered by extensions</strong>, which requires loading extensions first. In the old version, help was an early exit; v1.x pays the price of full assembly to make the help text honest. A delicious trade-off: completeness of help information beats startup speed of printing help.</p>
 
 <hr class="sep">
 
 <h2 id="dispatch">Dispatch: Three Paths</h2>
 
-<p>The last step of bootstrap is dispatch by mode (<code>packages/coding-agent/src/main.ts</code>):</p>
+<p>The bootstrap's last step is dispatching by mode (end of <code>src/main.ts</code>). Two final touches before dispatch: reading piped stdin (if the interactive verdict is overturned, downgrade to print), <code>prepareInitialMessage</code> (process <code>@file</code> and positional arguments into the initial message), and <code>initTheme</code>. Then:</p>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/main.ts">if (appMode === "rpc") {
-	printTimings();
-	await runRpcMode(runtime);
-} else if (appMode === "interactive") {
-	const interactiveMode = new InteractiveMode(runtime, {
-		migratedProviders,
-		modelFallbackMessage,
-		autoTrustOnReloadCwd,
-		initialMessage,
-		initialImages,
-		initialMessages: parsed.messages,
-		verbose: parsed.verbose,
-		alt: parsed.alt,
-	});
-	// ... startupBenchmark 特判 ...
-	printTimings();
-	await interactiveMode.run();
-} else {
-	printTimings();
-	const exitCode = await runPrintMode(runtime, {
-		mode: toPrintOutputMode(appMode),
-		messages: parsed.messages,
-		initialMessage,
-		initialImages,
-	});
-	stopThemeWatcher();
-	restoreStdout();
-	if (exitCode !== 0) process.exitCode = exitCode;
-	return;
-}</pre>
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/main.ts">	if (appMode === "rpc") {
+		printTimings();
+		await runRpcMode(runtime);
+	} else if (appMode === "interactive") {
+		announcePackageInstalls = false;
+		const interactiveMode = new InteractiveMode(runtime, {
+			migratedProviders,
+			startupDiagnostics,
+			modelFallbackMessage: session.model ? undefined : modelFallbackMessage,
+			autoTrustOnReloadCwd,
+			initialMessage,
+			initialImages,
+			initialMessages: parsed.messages,
+			verbose: parsed.verbose,
+			tuiMode: parsed.tuiMode,
+			initialThemeSetting: parsed.useTheme,
+			programResumeToken,
+			programResumeFlags: parsed.resumeFlags,
+		});
+		// ... startupBenchmark 特判 ...
+		printTimings();
+		await interactiveMode.run();
+	} else {
+		printTimings();
+		const exitCode = await runPrintMode(runtime, {
+			mode: toPrintOutputMode(appMode),
+			messages: parsed.messages,
+			initialMessage,
+			initialImages,
+		});
+		stopThemeWatcher();
+		restoreStdout();
+		if (exitCode !== 0) {
+			process.exitCode = exitCode;
+		}
+		return;
+	}</pre>
 
-<p>All three paths share the same <code>runtime</code> (<code>AgentSessionRuntime</code>), but consume it very differently:</p>
+<p>All three paths share the same <code>runtime</code> (the <code>AgentSessionRuntime</code> host), but consume it in completely different ways:</p>
 
 <ul>
-<li><strong><code>runRpcMode(runtime)</code></strong>: enters a JSON-RPC loop, reading commands from stdin and writing responses/events to stdout until the peer closes. It renders no UI - it's for machines (IDEs, daemon).</li>
-<li><strong><code>new InteractiveMode(runtime).run()</code></strong>: builds a <code>pi-tui</code> TUI and enters the interactive REPL. This one is for humans.</li>
-<li><strong><code>runPrintMode(runtime, ...)</code></strong>: runs one (or a few) turns of conversation, writes the final text or a JSON event stream to stdout, then exits with an exit code. This one is for scripts and pipelines.</li>
+<li><strong><code>runRpcMode(runtime)</code></strong>: a JSON-RPC loop — commands in from stdin, responses/events out to stdout, until the peer closes. It renders no UI; it is for machines. RPC mode also refreshes the model catalog in the background before dispatch (a fire-and-forget with a 15-second timeout).</li>
+<li><strong><code>new InteractiveMode(runtime, ...).run()</code></strong>: builds the pi-tui TUI and enters the interactive REPL. Note how much it takes over: startup diagnostics, the OSC 7577 token and resume flags, theme settings, migration notices — all data accumulated during bootstrap that only interactive mode consumes.</li>
+<li><strong><code>runPrintMode(runtime, ...)</code></strong>: runs the conversation, writes the final text or JSON event stream to stdout, exits with an exit code. For scripts and pipes. The print path also has the <code>takeOverStdout</code>/<code>restoreStdout</code> output guard — in headless mode stdout is the protocol channel, and any library writing garbage to stdout would corrupt the output.</li>
 </ul>
 
-<p>Note that <code>printTimings()</code> is called before every path - if <code>PI_STARTUP_BENCHMARK</code> is set, it prints how long each startup stage took. Pi Agent's obsession with startup speed shows up in this performance instrumentation that can be switched on at any time.</p>
-
-<p>There's also a <code>startupBenchmark</code> special case: in interactive mode, if the startup benchmark is set, it <code>init()</code>s the TUI, waits 150ms for the stdin handler to consume the terminal query replies (Kitty keyboard protocol, device attributes, cell size - detailed in Chapter 13), then immediately <code>stop()</code>s and exits. This measures, precisely, the time "from startup to TUI ready."</p>
+<p><code>printTimings()</code> is called before every path — with <code>PI_STARTUP_BENCHMARK</code> set, it prints per-stage timings. There is also a benchmark special case: in interactive mode with that variable set, it <code>init()</code>s the TUI, waits 150ms so the stdin handler can consume terminal query replies (Kitty keyboard protocol, device attributes, cell size — detailed in Chapter 13), then immediately <code>stop()</code>s and exits. A precise measurement of "from startup to TUI ready."</p>
 
 <hr class="sep">
 
-<h2 id="assembly">The Assembly Hub: createAgentSession</h2>
+<h2 id="practice">Practice</h2>
 
-<p>Whatever the mode, everything ultimately needs an <code>AgentSession</code>. Its creation lives in <code>createAgentSession</code> in <code>packages/coding-agent/src/core/sdk.ts</code>:</p>
+<p>Pi's startup pipeline offers four transferable patterns for "designing the startup of a CLI product."</p>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/sdk.ts">export interface CreateAgentSessionOptions {
-	model?; thinkingLevel?; tools?; excludeTools?; noTools?; customTools?;
-	cwd?; agentDir?; resourceLoader?; settingsManager?; sessionManager?; modelRuntime?;
-	// ...
-}
-export interface CreateAgentSessionResult {
-	session: AgentSession;
-	extensionsResult: LoadExtensionsResult;
-	modelFallbackMessage?: string;
-}
-export async function createAgentSession(options: CreateAgentSessionOptions = {}): Promise&lt;CreateAgentSessionResult&gt;</pre>
+<p><strong>Separate the entry shim from the bootstrap logic.</strong> <code>cli.ts</code> only does process-level setup (title, env, HTTP dispatcher) and calls <code>main</code>; the bootstrap logic is programmatically callable. The problem it solves: coupling the CLI entry with reusable logic keeps SDK users and tests from bypassing the shim. After the split, the same <code>main</code>/<code>createAgentSession</code> serves the CLI, the SDK, and embedded use.</p>
 
-<p>This function is the hub where the three packages meet. It resolves cwd/agentDir, creates <code>ModelRuntime</code> (from <code>pi-ai</code>), <code>SettingsManager</code>, <code>SessionManager</code>, and <code>DefaultResourceLoader</code>, resolves the initial model and thinking level, computes the active tool set, then instantiates the core <code>Agent</code>:</p>
+<p><strong>Use TTY detection to auto-downgrade modes.</strong> <code>!stdinIsTTY || !stdoutIsTTY</code> switches to headless automatically, double-checked once piped content is read. The problem it solves: users having to remember <code>--print</code> to use pi in scripts. When the program adjusts itself to whether a terminal is attached, <code>echo ... | pi</code> "just works" — the essence of Unix composability.</p>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/sdk.ts">agent = new Agent({
-	initialState: { systemPrompt: "", model, thinkingLevel, tools: [] },
-	convertToLlm: convertToLlmWithBlockImages,
-	streamFn: async (model, context, options) =&gt; {
-		const providerRetrySettings = settingsManager.getProviderRetrySettings();
-		// ... 解析超时、重试设置 ...
-		return modelRuntime.streamSimple(model, context, {
-			...options,
-			timeoutMs,
-			maxRetries: options?.maxRetries ?? providerRetrySettings.maxRetries,
-			maxRetryDelayMs: options?.maxRetryDelayMs ?? providerRetrySettings.maxRetryDelayMs,
-			transformHeaders: async (requestHeaders) =&gt; {
-				const headers = mergeProviderAttributionHeaders(model, settingsManager, options?.sessionId, requestHeaders);
-				return headerRunner?.hasHandlers("before_provider_headers")
-					? headerRunner.emitBeforeProviderHeaders(headers ?? {})
-					: (headers ?? {});
-			},
-		});
-	},
-	// onPayload / onResponse / transformContext / 扩展 hook ...
-});</pre>
+<p><strong>Use a factory closure to defer and to support rebuilding.</strong> <code>main</code> does not build the session; it passes a <code>createRuntime</code> factory to the host; trust decisions, service creation, and session options are all deferred into the factory. The problem it solves: sessions need repeated rebuilding (reload, switch, fork), and trust decisions depend on load results. With a factory, rebuilding is "call it again" and deferred decisions are "inject a callback."</p>
 
-<p>Look at this <code>streamFn</code>: it's a closure that plugs the core <code>Agent</code>'s <code>StreamFn</code> slot into <code>pi-ai</code>'s <code>modelRuntime.streamSimple</code>. But it's not a simple pass-through - in the middle it injects <strong>settings</strong> (timeouts and retry policy read from <code>SettingsManager</code>) and <strong>extension hooks</strong> (<code>transformHeaders</code> fires the extension's <code>before_provider_headers</code> event). This is the concrete embodiment of the product layer "building its own orchestration on top of the core Agent" (Chapter 6): the core only knows a <code>streamFn</code>; the product layer stuffs settings management and the extension system into that slot.</p>
-
-<p><code>convertToLlmWithBlockImages</code> is the product-grade version of the message bridge - on top of <code>convertToLlm</code>, it dynamically decides, based on <code>settingsManager.getBlockImages()</code>, whether to replace images with the placeholder text "Image reading is disabled." Note the comment: "Check setting dynamically so mid-session changes take effect" - settings are read dynamically on every call, so changing a setting mid-session takes effect immediately.</p>
-
-<p>Once <code>Agent</code> is created, it's wrapped into an <code>AgentSession</code> (the protagonist of Chapter 9). <code>createAgentSession</code> returns <code>{ session, extensionsResult, modelFallbackMessage }</code> - <code>extensionsResult</code> is the result of extension loading, and <code>modelFallbackMessage</code> is the notice "the model you asked for isn't available, so we fell back to another."</p>
-
-<hr class="sep">
-
-<h2 id="practice">Practical Takeaways</h2>
-
-<p>Pi Agent's startup pipeline offers four transferable patterns for "how to design the startup of a CLI product."</p>
-
-<p><strong>Separate the entry shim from the bootstrap logic.</strong> <code>cli.ts</code> only does process-level setup (title, env, HTTP dispatcher) and then calls <code>main</code>; the bootstrap logic lives in <code>main</code> and can be called programmatically. The problem it solves: coupling the CLI entry to reusable logic forces SDK users and tests to go through the shim. After separation, the same <code>main</code>/<code>createAgentSession</code> serves the CLI, the SDK, and the daemon.</p>
-
-<p><strong>Use TTY detection to downgrade modes automatically.</strong> <code>!stdinIsTTY || !stdoutIsTTY</code> automatically switches to headless mode, letting piped compositions just work. The problem it solves: users would have to remember to add <code>--print</code> to use it in scripts. When a program adjusts itself based on whether it's attached to a terminal, <code>echo ... | pi</code> and <code>pi | grep ...</code> "just work" - that's the essence of Unix composability.</p>
-
-<p><strong>Use a factory closure to defer creation and support rebuilding.</strong> <code>main</code> doesn't create the session directly; it hands a <code>createRuntime</code> factory to the runtime host, which rebuilds when needed. The problem it solves: sessions need to be recreated (reload, switch, fork), but the creation logic was scattered around. Wrapping creation in a factory turns rebuilding into "just call the factory again."</p>
-
-<p><strong>Stay open to unknown input; hand it to whoever can handle it.</strong> The core CLI doesn't reject unknown <code>--flag</code>s; it collects them into <code>unknownFlags</code> and passes them to extensions. The problem it solves: either the core CLI is forced to know every extension's arguments, or extensions can't own their own arguments. When the core hands unknown input onward, extensions get their own CLI surface while the core stays stable.</p>
+<p><strong>Stay open to unknown input; hand it to whoever can handle it.</strong> The core CLI does not reject unknown <code>--flag</code>s; it collects them into <code>unknownFlags</code> for extension validation. The problem it solves: the core being forced to know every extension's arguments, or extensions being unable to own CLI surface. After the handoff, extensions own their flags and the core stays stable.</p>
 
 <hr class="sep">
 
 <h2 id="summary">Summary</h2>
 
-<p>The startup of the <code>pi</code> command is a carefully designed pipeline: <code>cli.ts</code> does process-level setup, then calls <code>main</code>; <code>main</code> merges extensions, parses arguments, uses <code>resolveAppMode</code> (combining explicit flags and TTY detection) to decide which mode to enter, makes the project-trust decision during bootstrap, builds the <code>createRuntime</code> factory, creates the <code>AgentSessionRuntime</code> host, and finally dispatches to the three paths: <code>runRpcMode</code>/<code>InteractiveMode</code>/<code>runPrintMode</code>. All three paths share the same runtime but consume it differently - for machines, for humans, for scripts. And <code>createAgentSession</code> is the hub where the three packages meet: it plugs the core <code>Agent</code>'s <code>streamFn</code> slot into <code>pi-ai</code>, injecting settings management and extension hooks in between.</p>
+<p>The <code>pi</code> command's startup is a carefully designed pipeline: the six-line <code>cli.ts</code> calls <code>setupCli</code> for process-level setup, then enters the 1,098-line <code>main</code>; <code>main</code> handles <code>--agent-dir</code> and OSC 7577, merges built-in extensions, lets auth/package/config/mcp subcommands exit early, decides the mode with <code>resolveAppMode</code> (explicit flag + TTY detection + pipe double-check), resolves the session via <code>createSessionManager</code>, builds the <code>createRuntime</code> factory (service assembly and project trust deferred inside it), creates the <code>AgentSessionRuntime</code> host, and finally dispatches to <code>runRpcMode</code> / <code>InteractiveMode</code> / <code>runPrintMode</code> — four modes, three doors.</p>
 
-<p>Every design in the startup pipeline - subcommands exiting early, lazy loading, automatic TTY downgrade, the startup benchmark - points to the same obsession: be fast, and don't load anything you don't need.</p>
+<p>The whole pipeline's design move compresses into one word: <strong>deferral</strong>. Subcommands assemble no session; trust waits for extension loading; help text waits for extension flags; diagnostic printing waits for the TUI to yield the screen — every step pushes "what is not needed yet" to the moment it is actually needed. Every design in the startup pipeline points at the same obsession: fast, and loading nothing unused.</p>
 
-<p>Next chapter, we go deep into the hub object all three paths share, <code>AgentSession</code> - how this 3,333-line central orchestrator drives a single turn of conversation.</p>
+<p>The three dispatched paths share one host object. In the next chapter we open its most important member — <code>AgentSession</code>, the 4,616-line central orchestrator, and see how it drives a single turn of conversation.</p>
 
 <div id="pb-nav-holder"></div>
 </article>
@@ -302,46 +332,40 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 <script src="../common.js?v=__CACHE_BUST__"></script>
 <script>
 PB.fig("bootflow", function (d) {
-  d.box({ id: "A", x: 180, y: 40, w: 300, h: 50, title: "main(args)", tone: "accent", titleSize: 13 });
-  d.box({ id: "B", x: 180, y: 116, w: 300, h: 50, title: "Merge builtInExtensions + inline", tone: "teal", titleSize: 12.5 });
-  d.box({ id: "C", x: 180, y: 192, w: 300, h: 50, title: "Detect offline mode", tone: "teal", titleSize: 12.5 });
-  d.box({ id: "D", x: 180, y: 268, w: 300, h: 50, title: "Create bootstrap SettingsManager", lines: ["Apply HTTP proxy"], tone: "teal", titleSize: 12.5 });
-  d.box({ id: "E", x: 180, y: 344, w: 300, h: 50, title: "Package mgmt / auth subcommand?", tone: "gold", titleSize: 12.5 });
-  d.box({ id: "E1", x: 560, y: 344, w: 230, h: 50, title: "Handle, exit early", tone: "slate", titleSize: 12.5 });
-  d.box({ id: "F", x: 180, y: 420, w: 300, h: 50, title: "parseArgs(args)", tone: "teal", titleSize: 12.5 });
-  d.box({ id: "G", x: 180, y: 496, w: 300, h: 50, title: "--version / --export?", tone: "gold", titleSize: 12.5 });
-  d.box({ id: "G1", x: 560, y: 496, w: 230, h: 50, title: "Handle, exit", tone: "slate", titleSize: 12.5 });
-  d.box({ id: "H", x: 180, y: 572, w: 300, h: 50, title: "resolveAppMode", lines: ["Decide run mode"], tone: "teal", titleSize: 12.5 });
-  d.box({ id: "I", x: 180, y: 648, w: 300, h: 50, title: "Run migrations", tone: "teal", titleSize: 12.5 });
-  d.box({ id: "J", x: 180, y: 724, w: 300, h: 50, title: "First-run setup (interactive only)", tone: "teal", titleSize: 12.5 });
-  d.box({ id: "K", x: 180, y: 800, w: 300, h: 50, title: "createSessionManager", tone: "teal", titleSize: 12.5 });
-  d.box({ id: "L", x: 180, y: 876, w: 300, h: 50, title: "resolveProjectTrusted", lines: ["Project trust decision"], tone: "teal", titleSize: 12.5 });
-  d.box({ id: "M", x: 180, y: 952, w: 300, h: 50, title: "Build createRuntime factory closure", tone: "teal", titleSize: 12.5 });
-  d.box({ id: "N", x: 180, y: 1028, w: 300, h: 50, title: "createAgentSessionRuntime", tone: "teal", titleSize: 12.5 });
-  d.box({ id: "O", x: 180, y: 1104, w: 300, h: 50, title: "--help / --list-models?", tone: "gold", titleSize: 12.5 });
-  d.box({ id: "O1", x: 560, y: 1104, w: 230, h: 50, title: "Print, exit", tone: "slate", titleSize: 12.5 });
-  d.box({ id: "P", x: 180, y: 1180, w: 300, h: 50, title: "Read piped stdin", lines: ["Prepare initial message / initTheme"], tone: "violet", titleSize: 12.5 });
-  d.box({ id: "Q", x: 180, y: 1256, w: 300, h: 50, title: "Dispatch by mode", tone: "accent", titleSize: 13 });
+  d.box({ id: "A", x: 150, y: 40, w: 330, h: 50, title: "main(cliArgs)", tone: "accent", titleSize: 13 });
+  d.box({ id: "B", x: 150, y: 130, w: 330, h: 50, title: "applyAgentDirArg + takeProgramResumeToken", tone: "teal", titleSize: 12 });
+  d.box({ id: "C", x: 150, y: 220, w: 330, h: 50, title: "merge builtInExtensions + inline extensions", lines: ["detect --offline"], tone: "teal", titleSize: 12.5 });
+  d.box({ id: "D", x: 150, y: 310, w: 330, h: 50, title: "auth · package · config · mcp subcommand?", tone: "gold", titleSize: 12.5 });
+  d.box({ id: "D1", x: 560, y: 310, w: 230, h: 50, title: "handle and exit early", tone: "slate", titleSize: 12.5 });
+  d.box({ id: "E", x: 150, y: 400, w: 330, h: 50, title: "parseArgs(args)", tone: "teal", titleSize: 12.5 });
+  d.box({ id: "F", x: 150, y: 490, w: 330, h: 50, title: "--version / --export?", tone: "gold", titleSize: 12.5 });
+  d.box({ id: "F1", x: 560, y: 490, w: 230, h: 50, title: "exit after handling", tone: "slate", titleSize: 12.5 });
+  d.box({ id: "G", x: 150, y: 580, w: 330, h: 50, title: "resolveAppMode", lines: ["decide mode + takeOverStdout"], tone: "teal", titleSize: 12.5 });
+  d.box({ id: "H", x: 150, y: 670, w: 330, h: 50, title: "runMigrations · first-time setup (interactive)", tone: "teal", titleSize: 12.5 });
+  d.box({ id: "I", x: 150, y: 760, w: 330, h: 50, title: "createSessionManager", lines: ["session resolution: --fork / --resume / --continue"], tone: "teal", titleSize: 12.5 });
+  d.box({ id: "J", x: 150, y: 850, w: 330, h: 50, title: "build the createRuntime factory closure", lines: ["trust and services deferred inside"], tone: "violet", titleSize: 12.5 });
+  d.box({ id: "K", x: 150, y: 940, w: 330, h: 50, title: "createAgentSessionRuntime", tone: "teal", titleSize: 12.5 });
+  d.box({ id: "L", x: 150, y: 1030, w: 330, h: 50, title: "--help / --list-models?", tone: "gold", titleSize: 12.5 });
+  d.box({ id: "L1", x: 560, y: 1030, w: 230, h: 50, title: "print and exit", tone: "slate", titleSize: 12.5 });
+  d.box({ id: "M", x: 150, y: 1120, w: 330, h: 50, title: "read piped stdin · initial message · initTheme", tone: "teal", titleSize: 12 });
+  d.box({ id: "N", x: 150, y: 1210, w: 330, h: 50, title: "dispatch by mode", tone: "accent", titleSize: 13 });
 
   d.arrow("A", "B", { from: "bottom", to: "top" });
   d.arrow("B", "C", { from: "bottom", to: "top" });
   d.arrow("C", "D", { from: "bottom", to: "top" });
-  d.arrow("D", "E", { from: "bottom", to: "top" });
-  d.arrow("E", "E1", { from: "right", to: "left", label: "yes" });
-  d.arrow("E", "F", { from: "bottom", to: "top", label: "no", labelDy: 0 });
-  d.arrow("F", "G", { from: "bottom", to: "top" });
-  d.arrow("G", "G1", { from: "right", to: "left", label: "yes" });
-  d.arrow("G", "H", { from: "bottom", to: "top", label: "no", labelDy: 0 });
+  d.arrow("D", "D1", { from: "right", to: "left", label: "yes" });
+  d.arrow("D", "E", { from: "bottom", to: "top", label: "no", labelDy: 0 });
+  d.arrow("E", "F", { from: "bottom", to: "top" });
+  d.arrow("F", "F1", { from: "right", to: "left", label: "yes" });
+  d.arrow("F", "G", { from: "bottom", to: "top", label: "no", labelDy: 0 });
+  d.arrow("G", "H", { from: "bottom", to: "top" });
   d.arrow("H", "I", { from: "bottom", to: "top" });
   d.arrow("I", "J", { from: "bottom", to: "top" });
   d.arrow("J", "K", { from: "bottom", to: "top" });
   d.arrow("K", "L", { from: "bottom", to: "top" });
-  d.arrow("L", "M", { from: "bottom", to: "top" });
+  d.arrow("L", "L1", { from: "right", to: "left", label: "yes" });
+  d.arrow("L", "M", { from: "bottom", to: "top", label: "no", labelDy: 0 });
   d.arrow("M", "N", { from: "bottom", to: "top" });
-  d.arrow("N", "O", { from: "bottom", to: "top" });
-  d.arrow("O", "O1", { from: "right", to: "left", label: "yes" });
-  d.arrow("O", "P", { from: "bottom", to: "top", label: "no", labelDy: 0 });
-  d.arrow("P", "Q", { from: "bottom", to: "top" });
 });
 </script>
 </body>

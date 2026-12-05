@@ -15,16 +15,22 @@
 <header class="chapter-head">
   <p class="chapter-kicker">第二部分 · Agent 核心</p>
   <h1>第 4 章：工具系统——从定义到执行</h1>
-  <p class="chapter-sub">自描述的工具对象、prepare / execute / finalize 三段管线，以及预检串行、执行并行、路径互斥的并发哲学</p>
+  <p class="chapter-sub">自描述的工具对象、prepare / execute / finalize 三段管线、预检串行执行并行的并发哲学，以及 v1.x 的新主角：五档曝光模型</p>
 </header>
 
 <h2 id="hook">工具是 Agent 的双手</h2>
 
-<p>模型本身只能做一件事：生成文本。它读不了文件、跑不了命令、改不了代码。让模型能"做事"的，是工具——Agent 的双手。第 3 章的循环在 <code>executeToolCalls</code> 处一笔带过；本章把它彻底拆开。</p>
+<p>第 3 章的循环在 <code>executeToolCalls</code> 处一笔带过：提取工具调用、执行、把结果塞回上下文。<code>agent-loop.ts</code> 里真正干活的函数有 400 多行，本章把它们全部拆开。</p>
 
-<p>Pi Agent 的工具系统有两个值得玩味的设计决策。第一，<strong>工具是自描述对象</strong>：并发模式、参数 schema、UI 渲染方式都内聚在工具定义里，循环对工具的内部一无所知。第二，<strong>工具有两副面孔</strong>：核心运行时认识的 <code>AgentTool</code> 是精简的，产品层使用的 <code>ToolDefinition</code> 是丰富的（多了提示词元数据和 TUI 渲染器），两者之间只隔着一个薄薄的包装函数。</p>
+<p>模型本身只能做一件事：生成文本。它读不了文件、跑不了命令、改不了代码。让模型能"做事"的，是工具——Agent 的双手。Pi Agent 的工具系统有三个值得玩味的设计决策：</p>
 
-<p>这两个决策共同服务一个目标：让"新增一个工具"不需要改动循环、改动系统提示词组装、改动 UI 渲染中的任何一处。工具把自己需要的一切都说清楚，系统只是照单全收。</p>
+<ul>
+<li><strong>工具是自描述对象</strong>：并发模式、参数 schema、UI 渲染方式、甚至"模型如何够得着它"，都内聚在工具定义里，循环对工具的内部一无所知。</li>
+<li><strong>工具有两副面孔</strong>：核心运行时认识的 <code>AgentTool</code> 是精简的，产品层使用的 <code>ToolDefinition</code> 是丰富的，两者之间只隔着一个薄薄的包装函数。</li>
+<li><strong>曝光与执行分离</strong>（v1.x 的新内容）：工具"能被执行"和"被模型看见"是两个独立的问题，五档曝光（exposure）把后者变成了一种可配置的策略。</li>
+</ul>
+
+<p>这三个决策共同服务一个目标：让"新增一个工具"不需要改动循环、改动系统提示词组装、改动 UI 渲染中的任何一处——同时让"工具太多把模型上下文淹掉"不再是一个必须回避的尴尬，而是一个可以调度的资源问题。</p>
 
 <hr class="sep">
 
@@ -34,87 +40,131 @@
 
 <p>核心运行时（<code>pi-agent-core</code>）只认识一个精简的接口（<code>packages/agent/src/types.ts</code>）：</p>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/types.ts">export interface AgentTool&lt;TParameters extends TSchema = TSchema, TDetails = any&gt;
-	extends Tool&lt;TParameters&gt; {
+<pre class="code" data-lang="ts" data-file="packages/agent/src/types.ts">export interface AgentTool&lt;TParameters extends object = object, TDetails = any&gt; extends Tool&lt;TParameters&gt; {
+	/** Human-readable label for UI display. */
 	label: string;
-	prepareArguments?: (args: unknown) =&gt; Static&lt;TParameters&gt;;
+	/**
+	 * Optional compatibility shim for raw tool-call arguments before schema validation.
+	 * Must return an object that matches `TParameters`.
+	 */
+	prepareArguments?: (args: unknown) =&gt; AgentToolParams&lt;TParameters&gt;;
+	/**
+	 * JSON Schema of `structuredContent` in successful results. Tools that declare it should always
+	 * set `structuredContent`.
+	 */
+	outputSchema?: object;
+	/**
+	 * Execute the tool call. Throw on failure, or return a result with `isError: true`; do not only
+	 * describe the failure in `content`.
+	 */
 	execute: (
 		toolCallId: string,
-		params: Static&lt;TParameters&gt;,
+		params: AgentToolParams&lt;TParameters&gt;,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback&lt;TDetails&gt;,
 	) =&gt; Promise&lt;AgentToolResult&lt;TDetails&gt;&gt;;
-	executionMode?: ToolExecutionMode; // "sequential" | "parallel"
+	/** Recovery policy for an effect whose durable intent exists but whose outcome is unknown. */
+	replay?: "never" | "safe";
+	/**
+	 * Per-tool execution mode override.
+	 * - "sequential": this tool must execute one at a time with other tool calls.
+	 * - "parallel": this tool can execute concurrently with other tool calls.
+	 */
+	executionMode?: ToolExecutionMode;
 }</pre>
 
-<p>它继承自 <code>pi-ai</code> 的 <code>Tool&lt;TParameters&gt;</code>（带来 <code>name</code>、<code>description</code>、<code>parameters</code> schema、<code>constrainedSampling</code>），再加上四样东西：</p>
+<p>它继承自 <code>pi-ai</code> 的 <code>Tool&lt;TParameters&gt;</code>（带来 <code>name</code>、<code>description</code>、<code>parameters</code> schema、<code>constrainedSampling</code>），再加上执行能力与几个元数据字段。两个字段值得留意：</p>
 
 <ul>
-<li><code>label</code>：UI 显示用的标签</li>
-<li><code>prepareArguments</code>：执行前的参数预处理（可选）</li>
-<li><code>execute</code>：真正的执行逻辑，接收工具调用 id、参数、中止信号、进度回调</li>
-<li><code>executionMode</code>：声明自己是该串行还是可并行</li>
+<li><code>outputSchema</code>：成功结果里 <code>structuredContent</code> 的 JSON Schema。声明了它的工具应当总是设置 <code>structuredContent</code>——这是给<strong>程序调用方</strong>（比如 codemode 脚本）准备的机器可读结果，<code>content</code> 仍然是给模型看的文本。</li>
+<li><code>replay</code>：<code>"never" | "safe"</code>，为持久化场景准备的恢复策略——"意图已落盘但结果未知"的操作能不能重放。核心循环不读它，为第 6 章的 durable 生态预留。</li>
 </ul>
 
-<p>注意 <code>execute</code> 的返回值 <code>AgentToolResult&lt;T&gt;</code>（<code>packages/agent/src/types.ts</code>）携带 <code>content</code>（回灌给模型的内容）、<code>details</code>（给 UI 的结构化细节）、可选的 <code>usage</code>、<code>addedToolNames</code>，以及一个 <code>terminate</code> 提示——后者告诉循环"这个工具完成后可以停了"。</p>
+<p><code>execute</code> 的返回值 <code>AgentToolResult&lt;T&gt;</code> 携带 <code>content</code>（回灌给模型的内容）、<code>details</code>（给 UI 的结构化细节）、可选的 <code>structuredContent</code>、<code>usage</code>、<code>isError</code>，以及一个 <code>terminate</code> 提示——后者告诉循环"这个工具完成后可以停了"。注意接口注释里那句 <strong>"Throw on failure, or return a result with <code>isError: true</code>"</strong>：抛异常是允许的，循环会接住（下文见），但"只在 <code>content</code> 里描述失败"是不行的——UI 和程序调用方需要 <code>isError</code> 这个机器可读的标志。</p>
 
-<p>核心刻意<strong>不知道</strong>工具该如何渲染、该往系统提示词里加什么。这些是产品的事。</p>
+<p>核心刻意<strong>不知道</strong>工具该如何渲染、该往系统提示词里加什么、该以什么曝光出现在模型面前。这些是产品的事。</p>
 
 <h3 id="tooldefinition">产品使用的是 <code>ToolDefinition</code></h3>
 
-<p>产品层（<code>pi-coding-agent</code>）需要一个更丰富的接口，因为产品还要管"这个工具怎么出现在提示词里"和"怎么渲染在终端上"。<code>ToolDefinition</code>（<code>packages/coding-agent/src/core/extensions/types.ts</code>）在 <code>AgentTool</code> 的基础上加了这些：</p>
+<p>产品层（<code>pi-coding-agent</code>）需要一个更丰富的接口。<code>ToolDefinition</code>（<code>packages/coding-agent/src/core/extensions/types.ts</code>）在核心字段之上加了三组东西：</p>
 
 <pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/extensions/types.ts">export interface ToolDefinition&lt;TParams extends TSchema = TSchema, TDetails = unknown, TState = any&gt; {
 	name: string;          // LLM 工具调用用的名字
 	label: string;         // UI 标签
 	description: string;   // 给 LLM 的描述
-	promptSnippet?: string;    // "Available tools" 提示词段落里的一行简介
-	promptGuidelines?: string[]; // 工具激活时追加的指南要点
-	parameters: TParams;       // TypeBox schema
+	promptSnippet?: string;       // "Available tools" 提示词段落里的一行简介
+	promptGuidelines?: string[];  // 工具激活时追加的指南要点
+	parameters: TParams;          // TypeBox schema
+	outputSchema?: TSchema;
 	constrainedSampling?: false | ConstrainedSamplingConfig;
 	renderShell?: "default" | "self";
+
 	prepareArguments?: (args: unknown) =&gt; Static&lt;TParams&gt;;
+
+	/** How the model reaches the tool. Default: "direct". See ToolExposure. */
+	exposure?: ToolExposure;
+	/** Group the tool belongs to, for example its MCP server. */
+	namespace?: ToolNamespace;
+	/** Which tools a call with `input` may reach ("all" or specific names). */
+	reachesTools?: (input: Record&lt;string, unknown&gt;) =&gt; "all" | readonly string[];
+	annotations?: ToolAnnotations;
+	/** Whether registering the tool activates it. Default: true for direct / model-only. */
+	defaultActive?: boolean;
+	/** Adjust how the loadout is presented to the model while this tool is active. */
+	prepareLoadout?: (loadout: ToolLoadout) =&gt; ToolLoadoutChanges | undefined;
+
 	executionMode?: ToolExecutionMode;
-	execute(toolCallId, params, signal, onUpdate, ctx: ExtensionContext): Promise&lt;AgentToolResult&lt;TDetails&gt;&gt;;
-	renderCall?(args, theme, context): Component;    // TUI：如何渲染这次调用
+	execute(toolCallId, params, signal, onUpdate, ctx: ExtensionToolContext): Promise&lt;AgentToolResult&lt;TDetails&gt;&gt;;
+	renderCall?(args, theme, context): Component;          // TUI：如何渲染这次调用
 	renderResult?(result, options, theme, context): Component; // TUI：如何渲染结果
 }</pre>
 
-<p>多出来的字段分两类：</p>
+<p>三组新字段，各管一摊：</p>
 
 <ul>
-<li><strong>提示词元数据</strong>（<code>promptSnippet</code>、<code>promptGuidelines</code>）：第 10 章会看到，系统提示词的"Available tools"段落是从激活工具的 <code>promptSnippet</code> 拼出来的，"Guidelines"段落则收集它们的 <code>promptGuidelines</code>。工具激活，它的提示词片段就自动出现；工具关闭，片段就消失。</li>
-<li><strong>TUI 渲染器</strong>（<code>renderCall</code>、<code>renderResult</code>）：返回一个 <code>pi-tui</code> 的 <code>Component</code>。第 12 章会看到，工具调用在终端里长什么样（比如 edit 工具的彩色 diff），完全由工具自己决定。</li>
+<li><strong>提示词元数据</strong>（<code>promptSnippet</code>、<code>promptGuidelines</code>）：系统提示词的"Available tools"段落从激活工具的 <code>promptSnippet</code> 拼出来，"Guidelines"段落收集它们的 <code>promptGuidelines</code>（第 10 章详述）。工具激活，片段自动出现；工具关闭，片段消失。</li>
+<li><strong>曝光与编排</strong>（<code>exposure</code>、<code>namespace</code>、<code>reachesTools</code>、<code>defaultActive</code>、<code>prepareLoadout</code>）：v1.x 新增的一组，本章后半重点展开。</li>
+<li><strong>TUI 渲染器</strong>（<code>renderCall</code>、<code>renderResult</code>）：返回一个 <code>pi-tui</code> 的 <code>Component</code>。工具调用在终端里长什么样（比如 edit 工具的彩色 diff），完全由工具自己决定（第 12、13 章详述）。</li>
 </ul>
+
+<p>还有一个签名上的差别：<code>ToolDefinition.execute</code> 多收一个 <code>ctx: ExtensionToolContext</code> 参数——扩展上下文加上 <code>executeTool()</code>（调用其他工具的能力）。核心 <code>AgentTool</code> 没有这个参数，由包装函数在运行时补上。</p>
 
 <h3 id="wrapper">桥梁：<code>wrapToolDefinition</code></h3>
 
-<p>两副面孔之间只隔着一个薄函数（<code>packages/coding-agent/src/core/tools/tool-definition-wrapper.ts</code>）：</p>
+<p>两副面孔之间只隔着一个薄函数（<code>packages/coding-agent/src/core/tools/tool-definition-wrapper.ts</code>，全文 77 行）：</p>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/tools/tool-definition-wrapper.ts">export function wrapToolDefinition&lt;TDetails = unknown&gt;(
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/tools/tool-definition-wrapper.ts">/** Wrap a ToolDefinition into an AgentTool for the core runtime. */
+export function wrapToolDefinition&lt;TDetails = unknown&gt;(
 	definition: ToolDefinition&lt;any, TDetails&gt;,
-	ctxFactory?: () =&gt; ExtensionContext,
+	ctxFactory?: ToolContextFactory,
 ): AgentTool&lt;any, TDetails&gt; {
 	return {
 		name: definition.name,
 		label: definition.label,
 		description: definition.description,
 		parameters: definition.parameters,
+		outputSchema: definition.outputSchema,
 		constrainedSampling: definition.constrainedSampling,
 		prepareArguments: definition.prepareArguments,
 		executionMode: definition.executionMode,
-		execute: (toolCallId, params, signal, onUpdate, ctx?: ExtensionContext) =&gt;
-			definition.execute(toolCallId, params, signal, onUpdate, ctx ?? (ctxFactory?.() as ExtensionContext)),
+		execute: (toolCallId, params, signal, onUpdate, ctx?: ExtensionToolContext) =&gt;
+			definition.execute(
+				toolCallId,
+				params,
+				signal,
+				onUpdate,
+				ctx ?? (ctxFactory?.(toolCallId, signal) as ExtensionToolContext),
+			),
 	};
 }</pre>
 
-<p>它把丰富的 <code>ToolDefinition</code> 投影成精简的 <code>AgentTool</code>——丢掉 <code>promptSnippet</code>、<code>promptGuidelines</code>、<code>renderCall</code>、<code>renderResult</code>，只保留核心需要的字段。还有一个反向的 <code>createToolDefinitionFromAgentTool</code>，当调用方直接提供一个裸 <code>AgentTool</code>（没有提示词元数据和渲染器）时，合成一个最小的 <code>ToolDefinition</code>，让产品层的注册表保持"定义优先"。</p>
+<p>它把丰富的 <code>ToolDefinition</code> 投影成精简的 <code>AgentTool</code>——丢掉提示词元数据、曝光字段和渲染器，只保留核心需要的字段。注意 <code>ctxFactory</code>：核心调用 <code>execute</code> 时不会传上下文，包装函数就用工厂按 <code>(toolCallId, signal)</code> 现造一个 <code>ExtensionToolContext</code> 塞进去。<strong>曝光、加载配置、嵌套调用能力，都是在这个包装层注入的</strong>——核心循环从头到尾只认识那个精简接口。</p>
 
-<p>这种"丰富接口 + 精简接口 + 薄包装"的模式，是 Pi Agent 分层哲学的微观体现：核心只拿它需要的，产品保留它额外的，两者互不污染。扩展系统（第 14 章）注册自定义工具时用的也是 <code>ToolDefinition</code>——自定义工具因此天然获得提示词集成和 UI 渲染的能力。</p>
+<p>还有一个反向的 <code>createToolDefinitionFromAgentTool</code>：当调用方直接提供一个裸 <code>AgentTool</code>（没有提示词元数据和渲染器）时，合成一个最小的 <code>ToolDefinition</code>，让产品层的注册表保持"定义优先"。</p>
 
 <figure class="fig">
   <div class="fig-box"><canvas data-fig="two-faces" data-w="860" data-h="380"></canvas></div>
-  <figcaption>图 1：两副面孔与桥。核心循环只认识精简的 <code>AgentTool</code>，产品层与扩展使用丰富的 <code>ToolDefinition</code>，<code>wrapToolDefinition</code> 完成两者之间的投影。</figcaption>
+  <figcaption>图 1：两副面孔与桥。核心循环只认识精简的 <code>AgentTool</code>，产品层与扩展使用丰富的 <code>ToolDefinition</code>；曝光、提示词、渲染器这些"产品关切"全部留在右边，<code>wrapToolDefinition</code> 完成投影并顺手注入执行上下文。</figcaption>
 </figure>
 
 <hr class="sep">
@@ -123,152 +173,137 @@
 
 <p>现在进入循环内部。第 3 章的 <code>executeToolCalls</code> 先做一个分派决策：</p>
 
-<pre class="code" data-lang="ts">async function executeToolCalls(currentContext, assistantMessage, config, signal, emit) {
-	const toolCalls = assistantMessage.content.filter((c) =&gt; c.type === "toolCall");
-	const hasSequentialToolCall = toolCalls.some(
-		(tc) =&gt; currentContext.tools?.find((t) =&gt; t.name === tc.name)?.executionMode === "sequential",
-	);
-	if (config.toolExecution === "sequential" || hasSequentialToolCall) {
-		return executeToolCallsSequential(currentContext, assistantMessage, toolCalls, config, signal, emit);
-	}
-	return executeToolCallsParallel(currentContext, assistantMessage, toolCalls, config, signal, emit);
-}</pre>
+<pre class="code" data-lang="ts" data-file="packages/agent/src/agent-loop.ts">const toolCalls = assistantMessage.content.filter((c) =&gt; c.type === "toolCall");
+const hasSequentialToolCall = toolCalls.some(
+	(tc) =&gt; currentContext.tools?.find((t) =&gt; t.name === tc.name)?.executionMode === "sequential",
+);
+if (config.toolExecution === "sequential" || hasSequentialToolCall) {
+	return executeToolCallsSequential(currentContext, assistantMessage, toolCalls, config, signal, emit);
+}
+return executeToolCallsParallel(currentContext, assistantMessage, toolCalls, config, signal, emit);</pre>
 
-<p>规则很简单：只要这一批里<strong>有一个</strong>工具声明了 <code>executionMode: "sequential"</code>，或者全局配置是 sequential，整批就串行；否则并行。注意这是"一颗老鼠屎坏一锅汤"的策略——一个串行工具会让同批所有工具都串行。这是保守而正确的：串行工具往往有副作用顺序要求，与它并行的工具可能踩到它。</p>
+<p>规则很简单：只要这一批里<strong>有一个</strong>工具声明了 <code>executionMode: "sequential"</code>，或者全局配置是 sequential，整批就串行；否则并行。这是"一颗老鼠屎坏一锅汤"的策略——一个串行工具会让同批所有工具都串行。保守但正确：串行工具往往有副作用顺序要求，与它并行的工具可能踩到它。（v1.8.0 的八个内置工具都没有声明 <code>executionMode</code>，默认全并行。）</p>
 
 <p>无论串行还是并行，每个工具调用都经过同样的三个阶段。</p>
 
 <figure class="fig">
   <div class="fig-box"><canvas data-fig="pipeline" data-w="900" data-h="410"></canvas></div>
-  <figcaption>图 2：每个工具调用的三段式执行管线。失败一律编码进结果对象（<code>kind: "immediate"</code> / <code>isError: true</code>），而不是抛出。</figcaption>
+  <figcaption>图 2：每个工具调用的三段式执行管线。失败一律编码进结果对象（<code>isError: true</code>），而不是炸掉循环。</figcaption>
 </figure>
 
 <h3 id="prepare">阶段一：prepare</h3>
 
 <p><code>prepareToolCall</code> 做执行前的一切准备，返回一个 <code>PreparedToolCall</code> 或一个立即的失败结果：</p>
 
-<pre class="code" data-lang="ts">async function prepareToolCall(currentContext, assistantMessage, toolCall, config, signal) {
-	// 1. 找到工具，找不到立即报错
-	const tool = currentContext.tools?.find((t) =&gt; t.name === toolCall.name);
+<pre class="code" data-lang="ts" data-file="packages/agent/src/agent-loop.ts">async function prepareToolCall(currentContext, assistantMessage, toolCall, config, signal, tools?) {
+	// Once aborted, skip preparation and the hooks; callers still record this result, so no call
+	// is left without one (#9986).
+	if (signal?.aborted) {
+		return { kind: "immediate", result: createErrorToolResult("Operation aborted"), isError: true };
+	}
+	const tool = tools.find((t) =&gt; t.name === toolCall.name);
 	if (!tool) {
 		return { kind: "immediate", result: createErrorToolResult(`Tool ${toolCall.name} not found`), isError: true };
 	}
 	try {
-		// 2. 参数预处理（可选）
-		const preparedToolCall = prepareToolCallArguments(tool, toolCall);
-		// 3. 按 schema 校验参数（来自 pi-ai）
-		const validatedArgs = validateToolArguments(tool, preparedToolCall);
-		// 4. beforeToolCall 钩子，可以 block
+		const preparedToolCall = prepareToolCallArguments(tool, toolCall);   // prepareArguments 预处理
+		const validatedArgs = validateToolArguments(tool, preparedToolCall); // 按 schema 校验（来自 pi-ai）
 		if (config.beforeToolCall) {
-			const beforeResult = await config.beforeToolCall({ assistantMessage, toolCall, args: validatedArgs, context: currentContext }, signal);
+			const beforeResult = await config.beforeToolCall(
+				{ assistantMessage, toolCall, args: validatedArgs, context: currentContext }, signal);
 			if (signal?.aborted) return { kind: "immediate", result: createErrorToolResult("Operation aborted"), isError: true };
 			if (beforeResult?.block) {
-				return { kind: "immediate", result: createErrorToolResult(beforeResult.reason || "Tool execution was blocked"), isError: true };
+				const result = createErrorToolResult(beforeResult.reason || "Tool execution was blocked");
+				if (beforeResult.terminate === true) result.terminate = true;
+				return { kind: "immediate", result, isError: true };
 			}
 		}
-		if (signal?.aborted) return { kind: "immediate", result: createErrorToolResult("Operation aborted"), isError: true };
 		return { kind: "prepared", toolCall, tool, args: validatedArgs };
 	} catch (error) {
 		return { kind: "immediate", result: createErrorToolResult(error instanceof Error ? error.message : String(error)), isError: true };
 	}
 }</pre>
 
-<p>四个步骤：查工具、<code>prepareArguments</code> 预处理、<code>validateToolArguments</code> 按 TypeBox schema 校验、<code>beforeToolCall</code> 钩子。<code>beforeToolCall</code> 是产品层和扩展的拦截点——它可以返回 <code>{ block: true, reason }</code> 来阻止执行。回忆第 1 章：Pi Agent 没有逐工具审批弹窗，但扩展可以通过 <code>beforeToolCall</code>（或产品层通过 <code>tool_call</code> 事件）实现自己的拦截逻辑。安全机制是外推的，但接缝留在这里。</p>
+<p>步骤：先查中止信号（注释点名 issue #9986——中止后连钩子都不跑，但结果照样记录，保证每个调用都有下落），再查工具、<code>prepareArguments</code> 预处理、<code>validateToolArguments</code> 按 schema 校验、最后过 <code>beforeToolCall</code> 钩子。<code>beforeToolCall</code> 是产品层和扩展的拦截点——可以返回 <code>{ block: true, reason }</code> 阻止执行，v1.x 还允许顺带设置 <code>terminate</code>（阻止的同时宣布收工）。回忆第 1 章：Pi Agent 没有逐工具审批弹窗，但扩展正是通过 <code>beforeToolCall</code> / <code>tool_call</code> 事件实现自己的权限逻辑的。安全机制是外推的，接缝留在这里。</p>
 
-<p>注意所有失败都返回 <code>kind: "immediate"</code> 的结果对象，而不是抛出——又一次贯彻了"失败是数据"的契约。</p>
+<p>注意所有失败都返回 <code>kind: "immediate"</code> 的结果对象，而不是抛出——又一次贯彻"失败是数据"。</p>
 
 <h3 id="execute">阶段二：execute</h3>
 
-<p><code>executePreparedToolCall</code> 真正调用工具，并处理进度上报与异常：</p>
+<p><code>executePreparedToolCall</code> 真正调用工具，并处理进度上报、异常与计时：</p>
 
-<pre class="code" data-lang="ts">async function executePreparedToolCall(prepared, signal, emit) {
+<pre class="code" data-lang="ts" data-file="packages/agent/src/agent-loop.ts">async function executePreparedToolCall(prepared, signal, onUpdate): Promise&lt;ExecutedToolCallOutcome&gt; {
 	const updateEvents: Promise&lt;void&gt;[] = [];
 	let acceptingUpdates = true;
+	const startedAt = performance.now();
+	const elapsed = () =&gt; Math.round(performance.now() - startedAt);
 	try {
 		const result = await prepared.tool.execute(
 			prepared.toolCall.id,
-			prepared.args,
+			prepared.args as never,
 			signal,
 			(partialResult) =&gt; {
 				if (!acceptingUpdates) return;
-				updateEvents.push(Promise.resolve(emit({
-					type: "tool_execution_update",
-					toolCallId: prepared.toolCall.id,
-					toolName: prepared.toolCall.name,
-					args: prepared.toolCall.arguments,
-					partialResult,
-				})));
+				updateEvents.push(Promise.resolve(onUpdate(partialResult)));
 			},
 		);
+		const durationMs = elapsed();
 		acceptingUpdates = false;
 		await Promise.all(updateEvents);
-		return { result, isError: false };
+		return { result, isError: result.isError === true, durationMs };
 	} catch (error) {
+		const durationMs = elapsed();
 		acceptingUpdates = false;
 		await Promise.all(updateEvents);
-		return { result: createErrorToolResult(error instanceof Error ? error.message : String(error)), isError: true };
+		return {
+			result: createErrorToolResult(error instanceof Error ? error.message : String(error)),
+			isError: true,
+			durationMs,
+		};
 	} finally {
 		acceptingUpdates = false;
 	}
 }</pre>
 
-<p>工具通过第四个参数 <code>onUpdate</code> 回调上报进度，循环把它转成 <code>tool_execution_update</code> 事件。<code>acceptingUpdates</code> 标志确保工具返回后不再接受迟到的进度更新。工具抛出的异常被捕获，转换成一个错误工具结果——工具执行失败不会炸掉循环，而是变成一个 <code>isError: true</code> 的结果回灌给模型，让模型自己决定如何应对（重试？换个方法？放弃？）。</p>
+<p>工具通过进度回调上报中间结果，循环把它转成 <code>tool_execution_update</code> 事件；<code>acceptingUpdates</code> 标志确保工具返回后不再接受迟到的更新。工具抛出的异常被捕获转成错误结果——工具执行失败不会炸掉循环，而是变成 <code>isError: true</code> 的结果回灌给模型，让模型自己决定怎么办。v1.8.0 新增的 <code>durationMs</code> 用单调时钟测量 <code>execute()</code> 的真实耗时，一路带进 <code>tool_execution_end</code> 事件和 <code>toolResult</code> 消息——UI 上"这次 bash 跑了多久"的数字就是这么来的。</p>
 
 <h3 id="finalize">阶段三：finalize</h3>
 
 <p><code>finalizeExecutedToolCall</code> 给 <code>afterToolCall</code> 钩子最后一次修改结果的机会：</p>
 
-<pre class="code" data-lang="ts">async function finalizeExecutedToolCall(currentContext, assistantMessage, prepared, executed, config, signal) {
-	let result = executed.result;
-	let isError = executed.isError;
-	if (config.afterToolCall) {
-		try {
-			const afterResult = await config.afterToolCall({ assistantMessage, toolCall: prepared.toolCall, args: prepared.args, result, isError, context: currentContext }, signal);
-			if (afterResult) {
-				result = {
-					...result,
-					content: afterResult.content ?? result.content,
-					details: afterResult.details ?? result.details,
-					usage: afterResult.usage ?? result.usage,
-					terminate: afterResult.terminate ?? result.terminate,
-				};
-				isError = afterResult.isError ?? isError;
-			}
-		} catch (error) {
-			result = createErrorToolResult(error instanceof Error ? error.message : String(error));
-			isError = true;
-		}
+<pre class="code" data-lang="ts" data-file="packages/agent/src/agent-loop.ts">if (config.afterToolCall) {
+	const afterResult = await config.afterToolCall(
+		{ assistantMessage, toolCall: prepared.toolCall, args: prepared.args, result, isError, context: currentContext },
+		signal,
+	);
+	if (afterResult) {
+		// Structured content not replaced along with the content may no longer match it.
+		const structuredContent =
+			afterResult.structuredContent ?? (afterResult.content ? undefined : result.structuredContent);
+		result = {
+			...result,
+			content: afterResult.content ?? result.content,
+			details: afterResult.details ?? result.details,
+			usage: afterResult.usage ?? result.usage,
+			terminate: afterResult.terminate ?? result.terminate,
+		};
+		if (structuredContent === undefined) delete result.structuredContent;
+		else result.structuredContent = structuredContent;
+		isError = afterResult.isError ?? isError;
 	}
-	return { toolCall: prepared.toolCall, result, isError };
 }</pre>
 
-<p><code>afterToolCall</code> 可以覆盖 <code>content</code>、<code>details</code>、<code>usage</code>、<code>terminate</code>、<code>isError</code>。这给了产品层和扩展一个"事后审查"的槽位——比如记录审计日志、修改回灌给模型的内容、或设置 <code>terminate</code> 强制循环停止。</p>
+<p><code>afterToolCall</code> 可以覆盖 <code>content</code>、<code>details</code>、<code>usage</code>、<code>terminate</code>、<code>isError</code>。这里有一处 v1.x 新出现的细心：如果钩子替换了 <code>content</code> 却没有同时替换 <code>structuredContent</code>，后者会被<strong>丢弃</strong>——因为结构化结果可能已经不再匹配新的文本内容，留着反而会误导程序调用方。</p>
 
-<p>最后，<code>createToolResultMessage</code> 把最终结果打包成一条 <code>toolResult</code> 消息：</p>
-
-<pre class="code" data-lang="ts">function createToolResultMessage(finalized): ToolResultMessage {
-	return {
-		role: "toolResult",
-		toolCallId: finalized.toolCall.id,
-		toolName: finalized.toolCall.name,
-		content: finalized.result.content ?? [],
-		details: finalized.result.details,
-		usage: finalized.result.usage,
-		...(finalized.result.addedToolNames?.length ? { addedToolNames: finalized.result.addedToolNames } : {}),
-		isError: finalized.isError,
-		timestamp: Date.now(),
-	};
-}</pre>
-
-<p>这条消息会被追加进上下文，成为下一次模型调用的输入。<code>addedToolNames</code> 是一个有趣的字段：工具可以声明"我执行之后，请把这些工具也加入可用集合"——这是工具动态扩展工具集的一条暗道。</p>
+<p>最后 <code>createToolResultMessage</code> 把结果打包成 <code>toolResult</code> 消息追加进上下文。它做的最后一件事是给没有 <code>content</code> 的结果补一个空数组——注释说明这是为了兜住"非类型化工具（JS 扩展）返回无 content 结果"的情况，别让 <code>null</code> 进入会话历史或提供商载荷。</p>
 
 <hr class="sep">
 
-<h2 id="concurrency">并发：并行执行如何安全发生</h2>
+<h2 id="concurrency">并发：预检串行，执行并行</h2>
 
-<p>默认 <code>toolExecution: "parallel"</code>。并行执行的设计有一个精妙之处——<strong>预检串行，执行并行</strong>：</p>
+<p>默认 <code>toolExecution: "parallel"</code>。并行路径的设计有一个精妙之处——<strong>预检串行，执行并行</strong>：</p>
 
-<pre class="code" data-lang="ts">async function executeToolCallsParallel(currentContext, assistantMessage, toolCalls, config, signal, emit) {
+<pre class="code" data-lang="ts" data-file="packages/agent/src/agent-loop.ts">async function executeToolCallsParallel(currentContext, assistantMessage, toolCalls, config, signal, emit) {
 	const finalizedCalls: FinalizedToolCallEntry[] = [];
 
 	for (const toolCall of toolCalls) {
@@ -277,28 +312,28 @@
 		// 预检（prepare）是串行的
 		const preparation = await prepareToolCall(currentContext, assistantMessage, toolCall, config, signal);
 		if (preparation.kind === "immediate") {
-			// 立即结果直接收尾
 			const finalized = { toolCall, result: preparation.result, isError: preparation.isError };
 			await emitToolExecutionEnd(finalized, emit);
 			finalizedCalls.push(finalized);
 			continue;
 		}
 
-		// 真正的执行被包成一个 thunk，稍后并行跑
+		// 真正的执行被包成一个 thunk，稍后并行跑（里面还有一道中止检查）
 		finalizedCalls.push(async () =&gt; {
-			const executed = await executePreparedToolCall(preparation, signal, emit);
+			if (signal?.aborted) { /* …返回中止结果… */ }
+			const executed = await executePreparedToolCall(preparation, signal, emitToolExecutionUpdate(toolCall, emit));
 			const finalized = await finalizeExecutedToolCall(currentContext, assistantMessage, preparation, executed, config, signal);
 			await emitToolExecutionEnd(finalized, emit);
 			return finalized;
 		});
 	}
 
-	// 所有 thunk 并行执行
+	// 所有 thunk 并行执行；结果按原始顺序取出
 	const orderedFinalizedCalls = await Promise.all(
 		finalizedCalls.map((entry) =&gt; (typeof entry === "function" ? entry() : Promise.resolve(entry))),
 	);
 
-	// 结果按助手消息里的原始顺序发出
+	// toolResult 消息按助手消息里的原始顺序发出
 	const messages: ToolResultMessage[] = [];
 	for (const finalized of orderedFinalizedCalls) {
 		const toolResultMessage = createToolResultMessage(finalized);
@@ -308,54 +343,69 @@
 	return { messages, terminate: shouldTerminateToolBatch(orderedFinalizedCalls) };
 }</pre>
 
-<p>为什么要"预检串行、执行并行"？因为 <code>prepareToolCall</code> 里的 <code>beforeToolCall</code> 钩子可能有副作用（记录日志、弹审批、修改状态），让它们按模型发出的顺序确定性地发生，比让它们竞态要可预测得多。而真正的执行（读文件、跑命令）是耗时的，并行它们才有收益。于是：</p>
+<p>为什么要"预检串行、执行并行"？因为 <code>beforeToolCall</code> 钩子可能有副作用（记日志、走审批、改状态），让它们按模型发出的顺序确定性地发生，比让它们竞态要可预测得多。而真正的执行（读文件、跑命令）是耗时的，并行才有收益。于是事件和消息各走各的序：</p>
 
 <ul>
 <li><strong><code>tool_execution_start</code></strong> 按原始顺序发出（预检是串行的）</li>
-<li><strong><code>tool_execution_end</code></strong> 按<strong>完成顺序</strong>发出（谁先跑完谁先发，UI 可以即时显示）</li>
+<li><strong><code>tool_execution_end</code></strong> 按<strong>完成顺序</strong>发出（谁先跑完谁先发，UI 即时显示）</li>
 <li><strong><code>toolResult</code> 消息</strong>按<strong>原始顺序</strong>追加进上下文（保证转录的确定性）</li>
 </ul>
 
 <figure class="fig">
   <div class="fig-box"><canvas data-fig="parallel" data-w="880" data-h="460"></canvas></div>
-  <figcaption>图 3：预检串行、执行并行。事件按完成顺序发出，<code>toolResult</code> 消息按原始顺序追加进上下文——UI 想要即时反馈，转录必须保持确定。</figcaption>
+  <figcaption>图 3：预检串行、执行并行。事件按完成顺序发出，<code>toolResult</code> 消息按原始顺序追加——UI 想要即时反馈，转录必须保持确定。</figcaption>
 </figure>
 
-<p>这个"事件按完成序、消息按原始序"的区分很关键：UI 想要即时反馈（谁好了先显示谁），但模型看到的转录必须是确定的（同样的输入产生同样的消息序列，否则缓存和重放都会出问题）。Pi Agent 用 <code>Promise.all</code> 保住了执行顺序与数组顺序的一致，从而让消息序列确定。</p>
+<p>"事件按完成序、消息按原始序"的区分很关键：UI 想要谁好了先显示谁，但模型看到的转录必须确定——同样的输入产生同样的消息序列，否则缓存和重放都会出问题。<code>Promise.all</code> 保住了执行顺序与数组顺序的一致，从而让消息序列确定。</p>
 
-<h3 id="terminate">终止信号</h3>
+<h3 id="terminate">终止信号：全票通过</h3>
 
 <p>一批工具执行完后，<code>shouldTerminateToolBatch</code> 决定是否停止循环：</p>
 
-<pre class="code" data-lang="ts">function shouldTerminateToolBatch(finalizedCalls: FinalizedToolCallOutcome[]): boolean {
+<pre class="code" data-lang="ts" data-file="packages/agent/src/agent-loop.ts">function shouldTerminateToolBatch(finalizedCalls: FinalizedToolCallOutcome[]): boolean {
 	return finalizedCalls.length &gt; 0 &amp;&amp; finalizedCalls.every((finalized) =&gt; finalized.result.terminate === true);
 }</pre>
 
-<p>只有当<strong>每一个</strong>最终结果都设置了 <code>terminate: true</code>，这一批才终止循环。这是一个"全票通过"的规则：只要有一个工具没说"该停了"，循环就继续。这避免了某个工具过早地掐断还在进行中的工作。</p>
+<p>只有当<strong>每一个</strong>最终结果都设置了 <code>terminate: true</code>，这一批才终止循环。全票通过制：只要有一个工具没说"该停了"，循环就继续——避免某个工具过早掐断还在进行中的工作。</p>
 
 <hr class="sep">
 
 <h2 id="mutex">文件互斥：并行写同一个文件怎么办</h2>
 
-<p>并行执行带来一个真实的危险：如果模型在同一批里发出两个 <code>edit</code> 调用，都改同一个文件，会怎样？两个写操作交错，文件可能被写坏。</p>
+<p>并行执行带来一个真实的危险：模型在同一批里发出两个 <code>edit</code> 调用，都改同一个文件，两个写操作交错，文件可能被写坏。</p>
 
-<p>Pi Agent 的解法是一个按路径的互斥队列 <code>withFileMutationQueue</code>（<code>packages/agent/src/harness/tools/file-mutation-queue.ts</code>）。它的核心是一个 <code>WeakMap</code>，按 <code>ExecutionEnv</code> 维护一张"路径 → promise 链"的表：</p>
+<p>Pi Agent 的解法是一个按路径的互斥队列 <code>withFileMutationQueue</code>（<code>packages/coding-agent/src/core/tools/file-mutation-queue.ts</code>，全文 61 行）。v1.8.0 的它比旧版书里的版本瘦了一大圈——旧版按 <code>ExecutionEnv</code> 用 <code>WeakMap</code> 维护队列，随着 Harness 被请出核心（第 6 章详述），执行环境抽象没了，队列也简化成了模块级的 promise 链表：</p>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/tools/file-mutation-queue.ts">const states = new WeakMap&lt;ExecutionEnv, MutationQueueState&gt;();
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/tools/file-mutation-queue.ts">const fileMutationQueues = new Map&lt;string, Promise&lt;void&gt;&gt;();
+let registrationQueue = Promise.resolve();
 
-export async function withFileMutationQueue&lt;T&gt;(env: ExecutionEnv, path: string, fn: () =&gt; Promise&lt;T&gt;): Promise&lt;T&gt; {
-	const state = getState(env);
-	const registration = state.registration.then(async () =&gt; {
-		const key = await getMutationQueueKey(env, path); // 规范化路径作为 key
-		const currentQueue = state.queues.get(key) ?? Promise.resolve();
+async function getMutationQueueKey(filePath: string): Promise&lt;string&gt; {
+	const resolvedPath = resolve(filePath);
+	try {
+		return await realpath(resolvedPath);
+	} catch (error) {
+		if (isMissingPathError(error)) {
+			return resolvedPath; // 路径还不存在（比如即将创建的 write）就用 resolve 后的路径
+		}
+		throw error;
+	}
+}
 
-		let releaseNext = () =&gt; {};
-		const nextQueue = new Promise&lt;void&gt;((resolve) =&gt; { releaseNext = resolve; });
+/**
+ * Serialize file mutation operations targeting the same file.
+ * Operations for different files still run in parallel.
+ */
+export async function withFileMutationQueue&lt;T&gt;(filePath: string, fn: () =&gt; Promise&lt;T&gt;): Promise&lt;T&gt; {
+	const registration = registrationQueue.then(async () =&gt; {
+		const key = await getMutationQueueKey(filePath);
+		const currentQueue = fileMutationQueues.get(key) ?? Promise.resolve();
+		let releaseNext!: () =&gt; void;
+		const nextQueue = new Promise&lt;void&gt;((resolveQueue) =&gt; { releaseNext = resolveQueue; });
 		const chainedQueue = currentQueue.then(() =&gt; nextQueue);
-		state.queues.set(key, chainedQueue);
+		fileMutationQueues.set(key, chainedQueue);
 		return { key, currentQueue, chainedQueue, releaseNext };
 	});
-	state.registration = registration.then(() =&gt; undefined, () =&gt; undefined);
+	registrationQueue = registration.then(() =&gt; undefined, () =&gt; undefined);
 
 	const { key, currentQueue, chainedQueue, releaseNext } = await registration;
 	await currentQueue; // 等前面的写操作完成
@@ -363,26 +413,126 @@ export async function withFileMutationQueue&lt;T&gt;(env: ExecutionEnv, path: st
 		return await fn();
 	} finally {
 		releaseNext(); // 放行下一个
-		if (state.queues.get(key) === chainedQueue) state.queues.delete(key);
+		if (fileMutationQueues.get(key) === chainedQueue) fileMutationQueues.delete(key);
 	}
 }</pre>
 
-<p>机制是经典的"promise 链互斥"：每个针对同一规范化路径的写操作，都把自己接到该路径当前 promise 链的末尾，先 <code>await currentQueue</code> 等前面的完成，执行完再 <code>releaseNext()</code> 放行下一个。于是并行的 <code>edit</code>/<code>write</code> 调用到了文件层面会自动排成串行，彼此不交错。</p>
+<p>机制是经典的"promise 链互斥"：每个针对同一文件的写操作，把自己接到该文件当前 promise 链的末尾，先 <code>await currentQueue</code> 等前面的完成，执行完再 <code>releaseNext()</code> 放行下一个。并行的 <code>edit</code>/<code>write</code> 到了文件层面自动排成串行。<code>edit.ts</code> 和 <code>write.ts</code> 把自己的执行体包在这个队列里，<code>read</code> 不需要（读不冲突）。</p>
 
 <figure class="fig">
   <div class="fig-box"><canvas data-fig="mutex" data-w="880" data-h="420"></canvas></div>
   <figcaption>图 4：按路径的 promise 链互斥。循环层允许并行，工具层用规范化路径把同一文件的写操作排成串行，两者各司其职。</figcaption>
 </figure>
 
-<p>两个细节值得注意。其一，key 是<strong>规范化路径</strong>（<code>canonicalPath</code>）——这样 <code>./foo/bar.ts</code> 和 <code>/abs/foo/bar.ts</code> 指向同一个队列，不会因为写法不同而漏掉互斥。其二，用 <code>WeakMap</code> 以 <code>ExecutionEnv</code> 为键，意味着不同执行环境（比如不同的沙箱）有各自独立的队列，且环境被回收时队列也自动清理。<code>createEditTool</code> 和 <code>createWriteTool</code> 把自己的执行体包在这个队列里，而 <code>read</code> 不需要（读不冲突）。</p>
+<p>两个细节。其一，key 是 <code>realpath(resolve(path))</code> 规范化路径——<code>./foo/bar.ts</code> 和符号链接绕过去的写法都指向同一个队列；路径还不存在时（即将创建的 <code>write</code>）退回 <code>resolve</code> 结果。其二，注册本身也过一条 <code>registrationQueue</code>——两个并发的 <code>withFileMutationQueue</code> 调用不会同时读到同一个 <code>currentQueue</code> 而双双插队。</p>
 
-<p>这是一个"在正确的层次解决并发"的好例子：循环层允许工具并行（收益），工具层用路径互斥消除写冲突（安全），两者各司其职。</p>
+<p>这是"在正确的层次解决并发"的例子：循环层允许工具并行（收益），工具层用路径互斥消除写冲突（安全）。互斥不需要循环知情——它是工具自己的事。</p>
 
 <hr class="sep">
 
-<h2 id="builtin-tools">七个内置工具</h2>
+<h2 id="exposure">曝光模型：模型如何够得着一个工具</h2>
 
-<p>产品层提供七个内置工具，每个都在 <code>packages/coding-agent/src/core/tools/</code> 下有自己的文件：</p>
+<p>以上都是 v0.83.0 时代就有的机制。v1.x 在工具系统上最大的新增，是一个此前不存在的概念：<strong>曝光（exposure）</strong>。它回答的问题是——工具注册进了系统，模型就一定能看见它吗？</p>
+
+<p>答案是：不一定。MCP 服务器可能带来几十个工具，全部声明给模型会淹掉上下文；一个只偶尔用到的工具不值得常驻声明。<code>ToolExposure</code>（<code>packages/coding-agent/src/core/extensions/types.ts</code>）给出五档：</p>
+
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/extensions/types.ts">/**
+ * How the model reaches a tool. "Callable" means callable from other tools through
+ * `ctx.executeTool()`, as the `codemode` tool does.
+ *
+ * - `direct`: declared to the model while active, and callable while active.
+ * - `model-only`: declared to the model while active, never callable. Use it for orchestrating or
+ *   interactive tools.
+ * - `codemode`: callable whenever registered. Not declared to the model unless explicitly
+ *   activated. Codemode tools list it in their description.
+ * - `deferred`: like `codemode`, but codemode tools do not list it; tool search can find it.
+ * - `hidden`: registered but unreachable. Activating it has no effect.
+ *
+ * `direct` and `model-only` tools are activated when they are registered; the others are not.
+ * The active tool set (`getActiveTools`/`setActiveTools`) is the set declared to the model.
+ */
+export type ToolExposure = "direct" | "model-only" | "codemode" | "deferred" | "hidden";</pre>
+
+<p>把它压成一张表：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>曝光</th><th>声明给模型？</th><th>可被其他工具调用？</th><th>注册时激活？</th></tr></thead>
+<tbody>
+<tr><td><code>direct</code>（默认）</td><td>激活时是</td><td>激活时是</td><td>是</td></tr>
+<tr><td><code>model-only</code></td><td>激活时是</td><td>否（编排/交互类工具用）</td><td>是</td></tr>
+<tr><td><code>codemode</code></td><td>否（除非显式激活）</td><td>是</td><td>否</td></tr>
+<tr><td><code>deferred</code></td><td>否</td><td>是</td><td>否</td></tr>
+<tr><td><code>hidden</code></td><td>否</td><td>否</td><td>否</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>注意"声明"与"可调用"是<strong>两个正交的集合</strong>。声明集合（active tools）是模型在工具声明里看得见的；可调用集合是其他工具通过 <code>ctx.executeTool()</code> 能够得着的。产品层的计算逻辑（<code>packages/coding-agent/src/core/agent-session.ts</code>）直白得像一行注释：</p>
+
+<blockquote>
+<p>Tools callable through <code>ctx.executeTool()</code>: the active <code>direct</code> tools and every registered <code>codemode</code> or <code>deferred</code> tool.</p>
+</blockquote>
+
+<p>于是两个集合的关系是：<strong>active 的 direct 工具既被声明又可被调用；codemode/deferred 工具永远可被调用，但只在被 <code>tool_search</code> 加载或显式激活时才被声明；model-only 只能被模型直接调用、不能被脚本调用；hidden 两边都进不去。</strong></p>
+
+<figure class="fig">
+  <div class="fig-box"><canvas data-fig="exposure" data-w="880" data-h="400"></canvas></div>
+  <figcaption>图 5：五档曝光，两个正交集合。左边是"模型看得见"的声明集合，右边是"其他工具够得着"的可调用集合——direct 横跨两界，codemode/deferred 藏在右边，hidden 哪边都不去。</figcaption>
+</figure>
+
+<h3 id="loadout">加载配置：<code>prepareLoadout</code> 与隐藏声明</h3>
+
+<p>曝光解决了"谁能看见"，但编排类工具（比如 codemode）还有一个更细的需求：它想<strong>改写模型眼前的工具声明</strong>——在自己的描述里列出可调用的工具清单，或者把某些声明从请求里藏掉。<code>ToolDefinition.prepareLoadout</code> 就是这个钩子：每当激活工具集变化，它拿到一份 <code>ToolLoadout</code>（声明的、可调用的、注册的全部工具），返回 <code>ToolLoadoutChanges</code>：</p>
+
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/extensions/types.ts">/** Changes {@link ToolDefinition.prepareLoadout} makes to what the model sees. */
+export interface ToolLoadoutChanges {
+	/** Model-facing descriptions of declared tools, by tool name. */
+	descriptions?: Readonly&lt;Record&lt;string, string&gt;&gt;;
+	/**
+	 * Declared tools whose declarations requests leave out. They stay active and callable, and the
+	 * transcript still declares them, so the active set survives `/tree` and resume.
+	 */
+	hiddenDeclarations?: readonly string[];
+}</pre>
+
+<p><code>descriptions</code> 按名字覆盖声明描述；<code>hiddenDeclarations</code> 更微妙——被列出的工具<strong>保持激活、保持可调用</strong>，只是声明从发给模型的请求里拿掉，而转录里仍然声明着它们（所以激活集合能挺过 <code>/tree</code> 与恢复）。产品层在 <code>_applyToolLoadout</code> 里执行这些变更，然后才把最终的工具数组赋给 <code>agent.state.tools</code>。</p>
+
+<p>回忆第 3 章的 <code>declareToolChanges</code>：可执行集合与转录声明的差值会以 system 消息向模型播报。曝光变更、加载配置变更，最终都落到这条播报管道上——循环负责 faithfully 播报，不关心背后的策略。</p>
+
+<h3 id="nested-calls">嵌套调用：<code>runToolCall</code> 与 <code>nestedCalls</code></h3>
+
+<p>codemode 脚本、tool_search 这类"工具调工具"的场景，靠的是核心新导出的 <code>runToolCall</code>（<code>packages/agent/src/agent-loop.ts</code>）。它的文档一句话说明存在理由：</p>
+
+<blockquote>
+<p>Run one tool call through the same steps as a model-issued call: argument preparation, schema validation, <code>beforeToolCall</code>, execution, and <code>afterToolCall</code>. Emits no events and adds no messages. <strong>Tools that call other tools use this so the hooks (for example permission checks) apply to those calls too.</strong></p>
+</blockquote>
+
+<p>也就是说：<strong>嵌套调用不抄后门，它们走和模型发起的调用完全相同的管线</strong>——同样的校验、同样的钩子、同样"失败是数据"的契约（绝不 reject，一切失败都变成 <code>isError: true</code>）。工具由此获得的 <code>ctx.executeTool()</code> 在扩展上下文里长这样：</p>
+
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/extensions/types.ts">export interface ExtensionToolContext extends ExtensionContext {
+	/** Tools {@link executeTool} can call. */
+	readonly tools: readonly AgentTool[];
+	/**
+	 * Run another tool. The call gets the id `&lt;calling id&gt;/&lt;n&gt;`, and the `tool_call`, `tool_result`,
+	 * and `tool_execution_*` events carry `parentToolCallId`. It does not appear in the transcript;
+	 * a bounded record of it is kept as `nestedCalls` on the calling tool's result message.
+	 *
+	 * Never rejects for tool failures: unknown tools, validation errors, blocked calls, and thrown
+	 * errors come back as `isError: true`.
+	 */
+	executeTool(name: string, args: unknown, options?: ExecuteToolOptions): Promise&lt;AgentToolCallOutcome&gt;;
+}</pre>
+
+<p>嵌套调用的 id 形如 <code>父调用id/序号</code>，事件带 <code>parentToolCallId</code>，但它<strong>不进转录</strong>——转录里只有模型发起的那次调用。那嵌套调用的痕迹去哪了？产品层的 <code>NestedCallRecorder</code>（<code>packages/coding-agent/src/core/nested-tool-calls.ts</code>）把它们收进调用方工具结果消息上的 <code>nestedCalls</code> 字段，且带硬上限：最多 256 条记录、单条参数 8KB、总参数 32KB、错误文本 500 字符，超限就标记记录不完整；嵌套调用的 usage 则照常累加进消息的 <code>usage</code>。</p>
+
+<p>这是"最小化"在工具层的又一次现身：循环对嵌套一无所知，转录保持扁平，但审计信息（谁调了谁、传了什么、花了多少 token）以有界的形式留了下来。</p>
+
+<hr class="sep">
+
+<h2 id="builtin">八个内置工具与四个默认激活</h2>
+
+<p>产品层注册八个内置工具定义（<code>packages/coding-agent/src/core/tools/</code>），<code>ToolName</code> 联合与 <code>allToolNames</code> 集合列在 <code>index.ts</code>：</p>
 
 <div class="table-wrap">
 <table>
@@ -392,6 +542,7 @@ export async function withFileMutationQueue&lt;T&gt;(env: ExecutionEnv, path: st
 <tr><td><code>bash</code></td><td><code>bash.ts</code></td><td>执行 shell 命令</td><td>是</td></tr>
 <tr><td><code>edit</code></td><td><code>edit.ts</code></td><td>精确字符串替换编辑</td><td>是</td></tr>
 <tr><td><code>write</code></td><td><code>write.ts</code></td><td>写入/创建文件</td><td>是</td></tr>
+<tr><td><code>powershell</code></td><td><code>powershell.ts</code></td><td>Windows PowerShell 版 bash（新成员）</td><td>否</td></tr>
 <tr><td><code>grep</code></td><td><code>grep.ts</code></td><td>内容搜索（只读）</td><td>否</td></tr>
 <tr><td><code>find</code></td><td><code>find.ts</code></td><td>文件查找（只读）</td><td>否</td></tr>
 <tr><td><code>ls</code></td><td><code>ls.ts</code></td><td>列目录（只读）</td><td>否</td></tr>
@@ -399,14 +550,14 @@ export async function withFileMutationQueue&lt;T&gt;(env: ExecutionEnv, path: st
 </table>
 </div>
 
-<p>注册表在 <code>packages/coding-agent/src/core/tools/index.ts</code>：</p>
+<p><code>AgentSession</code> 启动时用 <code>createAllToolDefinitions()</code> 把八个定义全部注册，默认激活集合则来自 <code>DEFAULT_TOOL_NAMES</code>（<code>packages/coding-agent/src/core/settings-manager.ts</code>）：</p>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/tools/index.ts">export type ToolName = "read" | "bash" | "edit" | "write" | "grep" | "find" | "ls";
-export const allToolNames: Set&lt;ToolName&gt; = new Set(["read", "bash", "edit", "write", "grep", "find", "ls"]);
-export function createCodingToolDefinitions(cwd, options?)  // read, bash, edit, write
-export function createReadOnlyToolDefinitions(cwd, options?) // read, grep, find, ls</pre>
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/settings-manager.ts">/** Tools enabled at startup when `defaultTools` does not change them. */
+export const DEFAULT_TOOL_NAMES: readonly string[] = ["read", "bash", "edit", "write"];</pre>
 
-<p>默认激活集合是 <code>["read", "bash", "edit", "write"]</code>（在 <code>packages/coding-agent/src/core/sdk.ts</code> 里设定）。<code>grep</code>/<code>find</code>/<code>ls</code> 可用但默认关闭——因为有 <code>bash</code> 在，模型完全可以用 <code>rg</code>/<code>find</code>/<code>ls</code> 命令达到同样目的；这三个只读工具是给"想要一个更受限工具集"的场景准备的（通过 <code>--tools</code> 显式开启）。</p>
+<p>和旧版一样：<code>grep</code>/<code>find</code>/<code>ls</code> 可用但默认关闭——有 <code>bash</code> 在，模型完全可以用 <code>rg</code>/<code>find</code>/<code>ls</code> 达到同样目的。<code>powershell</code> 是 v1.x 新增的第八个成员：它和 <code>bash</code> 共享同一套 shell 执行原语（<code>createShellToolDefinition</code>），只是命令语法换成 PowerShell，并带着 Windows 特有的边角料修复（比如 PowerShell 5.1 把重定向的 stderr 当错误记录导致退出码误判的 issue #8842）。默认激活的仍然是经典的四件套。</p>
+
+<p>激活集合可以通过 <code>defaultTools</code> 设置或 <code>--tools</code> 参数调整，语法有两层：纯名字列表<strong>替换</strong>默认集合，<code>+name</code>/<code>-name</code> 修饰符在继承的集合上<strong>增删</strong>——两者不能混用（<code>getToolListError</code> 会拒掉混合写法）。这套"替换或修饰"的语义和设置文件的分层合并是同一个思路。</p>
 
 <p>看一个具体工具的定义（<code>read.ts</code>，节选）：</p>
 
@@ -416,53 +567,66 @@ export function createReadOnlyToolDefinitions(cwd, options?) // read, grep, find
 	limit: Type.Optional(Type.Number({ description: "Maximum number of lines to read" })),
 });
 
-export function createReadToolDefinition(cwd, options?): ToolDefinition&lt;typeof readSchema, ReadToolDetails | undefined&gt; {
-	return {
-		name: "read",
-		label: "read",
-		description: `Read the contents of a file. Supports text files and images ...`,
-		promptSnippet: "Read file contents",
-		promptGuidelines: ["Use read to examine files instead of cat or sed."],
-		parameters: readSchema,
-		async execute(_toolCallId, { path, offset, limit }, signal?, _onUpdate?, ctx?) {
-			// 读文件/图片，截断过长内容
-		},
-		renderCall(args, theme, context) { /* 返回一个 pi-tui Text 组件 */ },
-		renderResult(result, options, theme, context) { /* 语法高亮预览 */ },
-	};
-}
+/**
+ * Result for programmatic callers such as codemode scripts: the text for text files, and an image
+ * block for images that codemode's `image()` accepts. ...
+ */
+const readOutputSchema = Type.Union([
+	Type.String(),
+	Type.Object({ type: Type.Literal("image"), data: Type.String(), mimeType: Type.String(), note: Type.String() }),
+]);
 
-export function createReadTool(cwd, options?): AgentTool&lt;typeof readSchema&gt; {
-	return wrapToolDefinition(createReadToolDefinition(cwd, options));
-}</pre>
+export const readToolSystemPromptContribution = {
+	snippet: "Read file contents",
+	guidelines: ["Use read to examine files instead of cat or sed."],
+} as const;</pre>
 
-<p>这个定义把工具的一切都说清楚了：参数 schema（<code>readSchema</code>）、给模型的描述（<code>description</code>）、提示词里的一行简介（<code>promptSnippet</code>）、激活时的指南（<code>promptGuidelines</code>）、执行逻辑（<code>execute</code>）、以及两个 TUI 渲染器。<code>createReadTool</code> 只是 <code>wrapToolDefinition(createReadToolDefinition(...))</code>——丰富定义投影成精简 <code>AgentTool</code>。</p>
+<p>这个定义把工具的一切都说清楚了：参数 schema、给模型与程序调用方的两份输出 schema（<code>readOutputSchema</code> 就是 <code>outputSchema</code> 的落地——codemode 脚本读到的不是文本而是结构化的 <code>structuredContent</code>）、提示词贡献、执行逻辑与渲染器。默认截断上限来自 <code>truncate.ts</code>：<code>DEFAULT_MAX_LINES = 2000</code>、<code>DEFAULT_MAX_BYTES = 50KB</code>；bash 的输出则走 <code>OutputAccumulator</code>——流式跟踪、只保留有界的解码尾部、完整输出溢出到临时文件，模型看到的永远是截断后的尾部加一个文件路径。</p>
 
-<p>工具还可以有可插拔的 <code>operations</code>（比如 <code>ReadOperations</code>），让文件 IO 可以委托给远程系统（如 SSH）。这是为远程执行场景留的接缝，第 15 章会回到。</p>
+<p>工具还有可插拔的 <code>operations</code>（<code>ReadOperations</code>、<code>BashOperations</code> 等），把文件 IO / 命令执行委托给别的系统（比如远程主机）。这是留给远程执行场景的接缝。</p>
+
+<h3 id="builtin-extensions">最后，别忘了工具也可以住进扩展</h3>
+
+<p>本章讲的注册、曝光、加载配置全是通用机制——而 <code>codemode</code>、<code>tool_search</code>、MCP 工具这三个"重量级成员"，自己就是以<strong>内置扩展</strong>的形态注册进来的（<code>packages/coding-agent/src/extensions/index.ts</code>）：</p>
+
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/extensions/index.ts">export const builtInExtensions: InlineExtension[] = [
+	{ name: "llama.cpp", factory: llamaExtension, builtin: true },
+	// Replaceable: an extension that registers `codemode`, `tool_search`, or `/mcp` (such as a third-party
+	// MCP extension) takes over instead of running alongside the built-in one.
+	{ name: "codemode", factory: codemodeExtension, replaceable: true, builtin: true },
+	{ name: "tool-search", factory: toolSearchExtension, replaceable: true, builtin: true },
+	{ name: "mcp", factory: mcpExtension, replaceable: true, builtin: true },
+];</pre>
+
+<p>连产品自己的招牌工具都走扩展注册通道，且可被第三方扩展<strong>替换</strong>（<code>replaceable: true</code>）——这是对"工具系统没有特权通道"最彻底的证明。MCP 工具的默认曝光映射也藏着一个值得玩味的细节：MCP 配置里的 <code>"exposure": "codemode"</code>（默认值）在工具层被映射为 <code>deferred</code>（<code>extensions/mcp/tools.ts</code> 的 <code>toToolExposure</code>）——因为 MCP 工具连 codemode 的描述都不进，只能被 <code>searchTools()</code> / <code>tool_search</code> 发现。至于这些曝光策略背后的完整故事——MCP 的态度反转与 codemode 的执行范式——是第 15、16 章的主角，本章只交付机制。</p>
 
 <hr class="sep">
 
 <h2 id="practice">实践应用</h2>
 
-<p>Pi Agent 的工具系统为"如何设计可扩展的工具/插件机制"提供了四条可迁移的模式。</p>
+<p>Pi Agent 的工具系统为"如何设计可扩展的工具/插件机制"提供了五条可迁移的模式。</p>
 
-<p><strong>工具自描述，编排器无知。</strong> 让每个工具声明自己的参数 schema、并发模式、提示词片段、UI 渲染方式；编排器（循环）只读这些声明，不"了解"任何具体工具。它解决的问题是：中央编排器变成上帝对象，每加一个工具都要改它。当工具自描述，新增第 N+1 个工具对现有代码的改动是零。</p>
+<p><strong>工具自描述，编排器无知。</strong> 让每个工具声明自己的参数 schema、并发模式、提示词片段、UI 渲染方式；编排器只读这些声明，不"了解"任何具体工具。它解决的问题是：中央编排器变成上帝对象，每加一个工具都要改它。当工具自描述，新增第 N+1 个工具对现有代码的改动是零。</p>
 
-<p><strong>丰富接口 + 精简接口 + 薄包装。</strong> 核心只需要工具的执行能力，产品还需要提示词和渲染元数据——用两个接口分别表达，用一个薄函数投影。它解决的问题是：核心被迫背上产品层的关注点。当 <code>AgentTool</code> 不知道 <code>renderCall</code> 的存在，核心就能在任何没有 UI 的环境（SDK、浏览器、守护进程）里复用。</p>
+<p><strong>丰富接口 + 精简接口 + 薄包装。</strong> 核心只需要工具的执行能力，产品还需要提示词、曝光、渲染元数据——用两个接口分别表达，用一个薄函数投影，并在投影时注入上下文。它解决的问题是：核心被迫背上产品层的关注点。当 <code>AgentTool</code> 不知道 <code>renderCall</code> 的存在，核心就能在任何没有 UI 的环境里复用。</p>
 
-<p><strong>预检串行，执行并行。</strong> 把有副作用、需要确定顺序的预检（校验、审批钩子）串行执行，把耗时的真正执行并行。它解决的问题是：要么全串行（慢），要么全并行（预检竞态、转录不确定）。这个拆分同时拿到了并行的速度和确定的顺序。</p>
+<p><strong>预检串行，执行并行。</strong> 有副作用、需要确定顺序的预检（校验、钩子）串行执行，耗时的真正执行并行；事件按完成序、消息按原始序。它解决的问题是：要么全串行（慢），要么全并行（预检竞态、转录不确定）。这个拆分同时拿到了并行的速度和确定的顺序。</p>
 
-<p><strong>在正确的层次解决并发。</strong> 循环层允许工具并行以提速，工具层用按路径的 promise 链互斥消除写冲突。它解决的问题是：要么在循环层粗暴地全串行（牺牲并发收益），要么对冲突视而不见（写坏文件）。把互斥下沉到"实际共享资源"的层次，并发与安全才能兼得。</p>
+<p><strong>在正确的层次解决并发。</strong> 循环层允许工具并行以提速，工具层用按路径的 promise 链互斥消除写冲突，循环对此一无所知。它解决的问题是：要么在循环层粗暴地全串行，要么对冲突视而不见。把互斥下沉到"实际共享资源"的层次，并发与安全才能兼得。</p>
+
+<p><strong>把"模型看得见"做成策略，而不是机制的副产品。</strong> 声明集合与可调用集合正交，五档曝光 + <code>prepareLoadout</code> 让"工具太多"从架构问题降级为配置问题；嵌套调用走同一条管线，权限与审计不因"工具调工具"而旁落。它解决的问题是：工具数量增长时，要么淹掉模型上下文，要么砍功能。当曝光是显式的策略维度，扩容就不再是威胁。</p>
 
 <hr class="sep">
 
 <h2 id="summary">总结</h2>
 
-<p>Pi Agent 的工具是自描述对象：核心认识精简的 <code>AgentTool</code>，产品使用丰富的 <code>ToolDefinition</code>，两者由 <code>wrapToolDefinition</code> 桥接。每个工具调用经过 prepare（查工具、预处理、校验、<code>beforeToolCall</code>）、execute（执行 + 进度上报 + 异常捕获）、finalize（<code>afterToolCall</code> 事后修改）三个阶段。并发上，预检串行、执行并行，事件按完成序发出而消息按原始序追加；写冲突由按规范化路径的 promise 链互斥消除。</p>
+<p>Pi Agent 的工具是自描述对象：核心认识精简的 <code>AgentTool</code>，产品使用丰富的 <code>ToolDefinition</code>，两者由 <code>wrapToolDefinition</code> 桥接并注入执行上下文。每个工具调用经过 prepare（中止检查、查工具、预处理、校验、<code>beforeToolCall</code>）、execute（执行 + 进度上报 + 异常捕获 + 计时）、finalize（<code>afterToolCall</code> 事后修改）三个阶段；并发上预检串行、执行并行，事件按完成序、消息按原始序；写冲突由按规范化路径的 promise 链互斥消除。</p>
 
-<p>七个内置工具（read/bash/edit/write/grep/find/ls）各自把参数、描述、提示词片段、渲染器说清楚，默认激活前四个。整个系统没有一处"了解所有工具"的中央代码——这正是它能线性扩展的原因。</p>
+<p>v1.x 给工具系统新增的关键一层是曝光模型：五档 <code>ToolExposure</code> 把"声明给模型"与"可被其他工具调用"拆成两个正交集合，<code>prepareLoadout</code> 允许编排工具改写模型眼前的声明，<code>runToolCall</code> 保证嵌套调用走同一条管线。八个内置工具、四个默认激活，而 codemode / tool_search / MCP 这些成员本身就是扩展——工具系统连"内置"二字都没有特权。</p>
 
-<p>下一章，我们看工具产生的消息如何被组织进状态——以及 Pi Agent 那个独特的、把转录建模为可分支树的设计。</p>
+<p><strong>工具系统真正的跃迁，不是让手变得更有力量，而是把"模型能看见什么"从副产品变成了可支配度的资源。</strong></p>
+
+<p>工具执行产生的消息最终都有去处：进入内存转录、被持久化、下次再喂回模型。这条"记忆之路"上有哪些讲究——状态如何归约、消息如何过滤、转录为什么是一棵树——第 5 章展开。</p>
 
 <div id="pb-nav-holder"></div>
 </article>
@@ -472,27 +636,27 @@ export function createReadTool(cwd, options?): AgentTool&lt;typeof readSchema&gt
 <script src="common.js?v=__CACHE_BUST__"></script>
 <script>
 PB.fig("two-faces", function (d) {
-  d.box({ id: "at", x: 40, y: 50, w: 270, h: 140, title: "AgentTool（精简）", lines: ["label / prepareArguments / execute", "executionMode / 参数 schema", "核心循环唯一认识的接口"], tone: "teal", titleSize: 13 });
-  d.box({ id: "wrap", x: 345, y: 90, w: 190, h: 70, title: "wrapToolDefinition", lines: ["丰富 → 精简 的投影"], tone: "gold", titleSize: 12.5 });
-  d.box({ id: "td", x: 560, y: 50, w: 260, h: 140, title: "ToolDefinition（丰富）", lines: ["+ promptSnippet / promptGuidelines", "+ renderCall / renderResult", "产品层与扩展使用的接口"], tone: "violet", titleSize: 13 });
+  d.box({ id: "at", x: 40, y: 50, w: 270, h: 150, title: "AgentTool（精简）", lines: ["label / prepareArguments / execute", "outputSchema / replay / executionMode", "核心循环唯一认识的接口"], tone: "teal", titleSize: 13 });
+  d.box({ id: "wrap", x: 345, y: 90, w: 190, h: 70, title: "wrapToolDefinition", lines: ["投影 + 注入 ctx"], tone: "gold", titleSize: 12.5 });
+  d.box({ id: "td", x: 560, y: 50, w: 260, h: 150, title: "ToolDefinition（丰富）", lines: ["+ promptSnippet / promptGuidelines", "+ exposure / prepareLoadout / namespace", "+ renderCall / renderResult"], tone: "violet", titleSize: 13 });
 
   d.arrow("td", "wrap", { from: "left", to: "right", label: "投影" });
   d.arrow("wrap", "at", { from: "left", to: "right", label: "精简接口" });
 
-  d.box({ id: "loop", x: 40, y: 260, w: 270, h: 64, title: "核心循环 (Agent)", lines: ["只消费 AgentTool，照单全收"], tone: "slate", titleSize: 12.5 });
-  d.box({ id: "reg", x: 560, y: 260, w: 260, h: 64, title: "产品层 / 扩展", lines: ["以 ToolDefinition 注册自定义工具"], tone: "slate", titleSize: 12.5 });
+  d.box({ id: "loop", x: 40, y: 262, w: 270, h: 64, title: "核心循环 (Agent)", lines: ["只消费 AgentTool，照单全收"], tone: "slate", titleSize: 12.5 });
+  d.box({ id: "reg", x: 560, y: 262, w: 260, h: 64, title: "产品层 / 扩展", lines: ["以 ToolDefinition 注册工具"], tone: "slate", titleSize: 12.5 });
 
   d.arrow("at", "loop", { from: "bottom", to: "top" });
   d.arrow("td", "reg", { from: "bottom", to: "top" });
 
-  d.text("核心只拿它需要的，产品保留它额外的，两者互不污染", 430, 358, { size: 12, color: d.theme.muted, halo: true });
+  d.text("曝光、提示词、渲染器这些产品关切全部留在右边，核心只拿它需要的", 430, 358, { size: 12, color: d.theme.muted, halo: true });
 });
 
 PB.fig("pipeline", function (d) {
   d.box({ id: "call", x: 30, y: 50, w: 150, h: 70, title: "toolCall", lines: ["模型发出的工具调用"], tone: "gold", titleSize: 12.5 });
-  d.box({ id: "prepare", x: 230, y: 40, w: 200, h: 110, title: "阶段一 prepare", lines: ["查工具 → 找不到即报错", "prepareArguments 预处理", "validateToolArguments 校验", "beforeToolCall 钩子 (可 block)"], tone: "teal", titleSize: 13 });
-  d.box({ id: "execute", x: 480, y: 40, w: 200, h: 110, title: "阶段二 execute", lines: ["tool.execute(...) 真正执行", "onUpdate → 进度事件", "异常 → isError 结果"], tone: "accent", titleSize: 13 });
-  d.box({ id: "finalize", x: 720, y: 40, w: 160, h: 110, title: "阶段三 finalize", lines: ["afterToolCall 事后修改", "覆盖 content / details", "usage / terminate / isError"], tone: "violet", titleSize: 12.5 });
+  d.box({ id: "prepare", x: 230, y: 40, w: 200, h: 110, title: "阶段一 prepare", lines: ["中止 / 查工具 → 即报错", "prepareArguments 预处理", "validateToolArguments 校验", "beforeToolCall 钩子 (可 block)"], tone: "teal", titleSize: 13 });
+  d.box({ id: "execute", x: 480, y: 40, w: 200, h: 110, title: "阶段二 execute", lines: ["tool.execute(...) 真正执行", "onUpdate → 进度事件", "异常 → isError 结果", "durationMs 单调计时"], tone: "accent", titleSize: 13 });
+  d.box({ id: "finalize", x: 720, y: 40, w: 160, h: 110, title: "阶段三 finalize", lines: ["afterToolCall 事后修改", "覆盖 content / details", "terminate / structuredContent"], tone: "violet", titleSize: 12.5 });
 
   d.arrow("call", "prepare", { from: "right", to: "left" });
   d.arrow("prepare", "execute", { from: "right", to: "left" });
@@ -537,7 +701,7 @@ PB.fig("mutex", function (d) {
   d.box({ id: "t3", x: 35, y: 195, w: 160, h: 52, title: "edit(bar.ts)", tone: "gold", titleSize: 12.5 });
 
   d.group({ x: 290, y: 36, w: 280, h: 186, label: "工具层：按路径 promise 链互斥", tone: "teal" });
-  d.box({ id: "qfoo", x: 305, y: 60, w: 250, h: 66, title: "foo.ts 队列", lines: ["edit → write 自动排队串行", "key = canonicalPath 规范化路径"], tone: "violet", titleSize: 12.5 });
+  d.box({ id: "qfoo", x: 305, y: 60, w: 250, h: 66, title: "foo.ts 队列", lines: ["edit → write 自动排队串行", "key = realpath 规范化路径"], tone: "violet", titleSize: 12.5 });
   d.box({ id: "qbar", x: 305, y: 150, w: 250, h: 52, title: "bar.ts 队列", lines: ["与 foo.ts 互不干扰"], tone: "violet", titleSize: 12.5 });
 
   d.group({ x: 620, y: 36, w: 240, h: 186, label: "文件层：写操作不交错", tone: "accent" });
@@ -550,8 +714,29 @@ PB.fig("mutex", function (d) {
   d.arrow("qfoo", "f1", { from: "right", to: "left", label: "串行落盘" });
   d.arrow("qbar", "f2", { from: "right", to: "left" });
 
-  d.text("read 不需要互斥（读不冲突）；不同 ExecutionEnv 有各自独立的队列", 440, 320, { size: 12, color: d.theme.muted, halo: true });
-  d.text("WeakMap 以 ExecutionEnv 为键，环境被回收时队列自动清理", 440, 345, { size: 12, color: d.theme.muted, halo: true });
+  d.text("read 不需要互斥（读不冲突）；队列是模块级 Map，不绑定任何执行环境", 440, 320, { size: 12, color: d.theme.muted, halo: true });
+  d.text("realpath 规范化让 ./foo 与符号链接绕路指向同一队列；注册本身也过一条串行队列", 440, 345, { size: 12, color: d.theme.muted, halo: true });
+});
+
+PB.fig("exposure", function (d) {
+  var Y = 56, H = 118, W = 156;
+  d.box({ id: "e-direct", x: 20, y: Y, w: W, h: H, title: "direct（默认）", lines: ["激活时声明给模型", "激活时可被调用", "注册即激活"], tone: "teal", titleSize: 12.5, size: 10.5 });
+  d.box({ id: "e-model", x: 194, y: Y, w: W, h: H, title: "model-only", lines: ["激活时声明给模型", "永不可被脚本调用", "注册即激活"], tone: "accent", titleSize: 12.5, size: 10.5 });
+  d.box({ id: "e-code", x: 368, y: Y, w: W, h: H, title: "codemode", lines: ["不声明给模型", "注册即可被调用", "列在 codemode 描述里"], tone: "violet", titleSize: 12.5, size: 10.5 });
+  d.box({ id: "e-def", x: 542, y: Y, w: W, h: H, title: "deferred", lines: ["不声明给模型", "注册即可被调用", "由 tool_search 发现加载"], tone: "gold", titleSize: 12.5, size: 10.5 });
+  d.box({ id: "e-hide", x: 716, y: Y, w: W, h: H, title: "hidden", lines: ["注册但不可达", "激活也无效"], tone: "slate", titleSize: 12.5, size: 10.5 });
+
+  d.box({ id: "declared", x: 60, y: 230, w: 340, h: 76, title: "声明集合 · active tools", lines: ["模型在工具声明里看得见的集合", "--tools / defaultTools / setActiveTools"], tone: "accent", titleSize: 12.5, size: 10.5 });
+  d.box({ id: "callable", x: 480, y: 230, w: 340, h: 76, title: "可调用集合 · ctx.executeTool()", lines: ["active 的 direct + 全部注册的 codemode / deferred"], tone: "teal", titleSize: 12.5, size: 10.5 });
+
+  d.arrow("e-direct", "declared", { from: "bottom", to: "top", dashed: true });
+  d.arrow("e-model", "declared", { from: "bottom", to: "top", dashed: true });
+  d.arrow("e-direct", "callable", { from: "bottom", to: "top", dashed: true });
+  d.arrow("e-code", "callable", { from: "bottom", to: "top", dashed: true });
+  d.arrow("e-def", "callable", { from: "bottom", to: "top", dashed: true });
+
+  d.text("两个正交集合：direct 横跨两界，codemode / deferred 藏在右边，hidden 哪边都不去", 440, 340, { size: 12, color: d.theme.muted, halo: true });
+  d.text("MCP 工具默认 deferred、codemode 注册不激活——策略故事在第 15、16 章", 440, 366, { size: 12, color: d.theme.muted, halo: true });
 });
 </script>
 </body>

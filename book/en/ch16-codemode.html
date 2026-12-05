@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 16 · Codemode: When Tools Become a Programming Language | Pi Agent Source Code Analysis</title>
+<link rel="stylesheet" href="../style.css?v=__CACHE_BUST__">
+</head>
+<body data-chapter="ch16">
+
+<div id="pb-main">
+<div class="pb-content-col">
+<article class="chapter">
+
+<header class="chapter-head">
+  <p class="chapter-kicker">Part VI · Extensions &amp; Connectivity</p>
+  <h1>Chapter 16: Codemode — When Tools Become a Programming Language</h1>
+  <p class="chapter-sub">The model writes scripts, the scripts call tools: how one QuickJS sandbox compresses N tool round-trips into a single output</p>
+</header>
+
+<h2 id="hook">Every Tool Call Is a Round-Trip</h2>
+
+<p>Start with the simplest cost structure of the tool system. Every time the model calls a tool, it pays for a full round-trip: the model generates a tool call → the tool executes → the result re-enters the context as a new message → the model keeps reasoning with a longer context. Ten tool calls means ten round-trips; every tool result crowds into the context untouched, even though nine tenths of it will never be used in this turn.</p>
+
+<p>The industry has two typical answers to this bill. One keeps giving the model better tools: stronger search, finer filter parameters, higher per-call return limits — the tools get heavier, the declarations get longer. The other is more radical: <strong>if the model can write code, why not let it write code to call tools?</strong></p>
+
+<p>The end of the last chapter already planted the seed: MCP tools default to <code>codemode</code> exposure — their declarations never enter the model's context and exist only at script runtime. Now let's open the door to that scripting world. Its definition is one sentence, in the README of <code>packages/codemode</code>:</p>
+
+<blockquote>
+<p>Runs model-written JavaScript in a QuickJS VM (compiled to WebAssembly) where the only capability is calling injected tools. Nested tool calls never enter the LLM context; only the script's output and return value do.</p>
+</blockquote>
+
+<p>Model-written JavaScript running in a QuickJS VM (compiled to WebAssembly), <strong>whose only capability is calling injected tools</strong>; nested tool calls never enter the LLM context — only the script's output and return value do. Two sentences, one sandbox, one new execution paradigm.</p>
+
+<hr class="sep">
+
+<h2 id="sandbox">The Sandbox: The Only Capability Is Calling Tools</h2>
+
+<p>Start with the security model, because it is the most counter-intuitive and most critical part of the design.</p>
+
+<p>The usual way we imagine a sandbox is <strong>perimeter-style</strong>: build a wall, what's inside is dangerous and what's outside is safe, inspect every motion that tries to climb over. The codemode sandbox is not like that. Its idea is <strong>capability-based</strong>: the sandbox is given nothing — no file system, no network, no process — and then a list is injected. The capabilities on the list are the sandbox's whole world.</p>
+
+<p>The "given nothing" list, verbatim from the README:</p>
+
+<blockquote>
+<p>Nothing else: no timers, <code>fetch</code>, <code>process</code>, <code>require</code>, modules, or <code>WebAssembly</code>. <code>eval</code> and <code>Function</code> work but only produce more code inside the same VM.</p>
+</blockquote>
+
+<p>No timers, no <code>fetch</code>, no <code>process</code>, no <code>require</code>, no module system — not even <code>WebAssembly</code>. <code>eval</code> and <code>Function</code> do work — but they can only produce more code inside the same VM; they cannot climb over the wall. <strong>The sandbox's security does not rest on inspecting climbing motions; it rests on there being no doors outside the wall at all.</strong> If a script wants to touch the outside world, it has exactly one road: call an injected tool.</p>
+
+<p>Under the hood, <code>packages/codemode</code> compiles QuickJS to WebAssembly and runs each execution in a sandbox instance inside a worker thread (on Node/Bun this is <code>CodemodeSandbox</code>; environments without worker threads, like Cloudflare Workers, get <code>RemoteCodemodeSandbox</code> and <code>InlineCodemodeSandbox</code> — same API). Resource limits are explicit: <code>timeoutMs</code> is a hard deadline (including any wait for a free worker), and <code>memoryLimitBytes</code> caps the VM's heap — over it, the script itself raises <code>InternalError: out of memory</code>. One easily missed detail: <strong>a script waiting on a promise nothing can settle fails immediately</strong> — with no timers or I/O in the sandbox, hanging is a deadlock; better to error out at once than to hang until the end of time.</p>
+
+<p>Worth noting is the package's self-positioning: it depends on no pi package, and the README says outright that it can be used standalone to expose any functions — remote APIs, MCP servers, application services — to model-written scripts. <strong>The sandbox is general-purpose; the coding agent is merely its first tenant.</strong> The same old principle from ch01 again: the capability lives in its own package, and the product is just a renter.</p>
+
+<figure class="fig">
+  <div class="fig-box"><canvas data-fig="fig-codemode-sandbox" data-w="880" data-h="470"></canvas></div>
+  <figcaption>Figure 1: The sandbox wall. Scripts cannot climb out — there are no doors; the only two-way channel is tool calls and their results, and what returns to the model gets filtered one more time.</figcaption>
+</figure>
+
+<h2 id="globals">The World Inside the Script</h2>
+
+<p>What lives inside the sandbox? A set of injected globals, each corresponding to a capability that previously existed only in the product layer:</p>
+
+<ul>
+<li><strong><code>tools.&lt;name&gt;(args)</code></strong>: call a tool. Returns a promise; arguments and results make one JSON round-trip; a tool that throws rejects with an <code>Error</code> carrying the same message. Tool names are also identifiers: characters invalid in identifiers become <code>_</code>, so the MCP tool <code>mcp__dev-radius__search</code> is written <code>tools.mcp__dev_radius__search</code>.</li>
+<li><strong><code>ALL_TOOLS</code> / <code>searchTools(query)</code> / <code>describeTool(name)</code> / <code>describeNamespace(name)</code></strong>: the tool directory. The first two list or rank (BM25, default 8 results) every callable tool; the latter two return the description and TypeScript declaration of a tool or of a namespace (say, an MCP server). <strong>This is the other half of the default exposure</strong>: tools that never enter the model's declarations are discovered here, by scripts.</li>
+<li><strong><code>text(value)</code> / <code>image(value)</code> / <code>console.log(...)</code></strong>: output. Only these enter the tool result; <code>image()</code> accepts base64 data URLs and image blocks, rejects remote URLs, and saves images to a temp file.</li>
+<li><strong><code>store(key, value)</code> / <code>load(key)</code></strong>: small state across script calls. One value at most 256 KiB of JSON, all values together at most 1 MiB; writes are kept only when the script succeeds — a successful script appends its writes to the session as <code>codemode-store</code> custom entries, and <strong>each branch of the session tree sees only the values written on its own path</strong> (the session tree of ch05, echoed inside codemode).</li>
+<li><strong><code>models</code></strong>: the model catalog and non-LLM models. Classifier models (<code>classify()</code>, answering structured choice / score / bool questions) and image models (<code>generateImages()</code>) can run with the session's credentials; chat models are listed but cannot be run. At most four such calls run concurrently per script; their usage is added to the <code>codemode</code> tool result and counts toward session cost.</li>
+<li><strong><code>exit()</code> / the <code>// @options:</code> line</strong>: <code>exit()</code> ends the script successfully right away; the options line must be the first line and supports <code>max_output_tokens</code> (default 10000) and <code>timeout_ms</code> (hard deadline). The options line is replaced by an empty line — so stack-trace line numbers still match the input.</li>
+</ul>
+
+<p>A minimal example (from the README): the script reads a file, counts its length, and returns the name to the model — the model never sees the middle:</p>
+
+<pre class="code" data-lang="js" data-file="packages/codemode/README.md">
+const result = await sandbox.execute(`
+	const source = await tools.read({ path: "package.json" });
+	text("bytes " + source.length);
+	return JSON.parse(source).name;
+`);
+</pre>
+
+<h2 id="pipeline">Nested Calls Walk Through the Front Door</h2>
+
+<p>When a script calls a tool, does it go through the same pipeline as when the model calls a tool directly? It does. This must be emphasized, because it is what keeps "capability-based security" from becoming "bypass security." The header comment of <code>tool.ts</code> says it plainly:</p>
+
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/extensions/codemode/tool.ts">
+/**
+ * The `codemode` tool: the model writes JavaScript that calls other tools. ...
+ *
+ * Scripts can call the agent loop's nested tools: active `direct` tools and every `codemode` or
+ * `deferred` tool. Nested calls run through the agent loop's tool pipeline (`ctx.executeTool`), so
+ * validation, `tool_call`/`tool_result` hooks, and permission checks apply exactly as for direct
+ * calls. Only the script's output reaches the model; nested results do not.
+ */
+</pre>
+
+<p>The range a script can call: active <code>direct</code> tools, plus every <code>codemode</code> and <code>deferred</code> tool — exactly the whole set the model's declarations cannot see. Every nested call goes through <code>ctx.executeTool</code>, the agent loop's tool pipeline: argument validation, <code>tool_call</code> / <code>tool_result</code> hooks, permission checks — <strong>exactly as for direct calls</strong>. What the last chapter said about MCP tools "walking through the front door" holds for every <code>tools.*</code> call inside a codemode script: hook subscribers see every call, and permission extensions block every overreach.</p>
+
+<p>The results handed to the script are also careful. Tools declaring an <code>outputSchema</code> resolve to structured values; other tools resolve to text. <code>bash</code> resolves to a structured object — <code>{ output, truncated, full_output_path?, exit_code, wall_time_seconds }</code> — whose <code>output</code> holds up to 1 MiB; longer output keeps its first and last 512 KiB around an omission marker, with the full output at <code>full_output_path</code>. Compare this with the model calling <code>bash</code> directly and seeing only a truncated 2000 lines / 50 KB: <strong>the script sees raw data twenty times larger than the model does</strong> — and the model only needs the conclusion the script processed. Failed calls reject with an <code>Error</code> carrying the tool's error text; scripts keep the successful parts with <code>Promise.allSettled()</code>; a failing script keeps its partial output, followed by <code>Script error:</code> and the error.</p>
+
+<h2 id="directory">The Description Is a Directory</h2>
+
+<p>How does the model know which tools it may write into scripts? Not by reading tool declarations, but by reading the <code>codemode</code> tool's description — which is itself a directory: <strong>grouped by namespace, each tool carrying its TypeScript declaration</strong>, sharing a budget of about 3000 estimated tokens (the <code>codemode.inlineBudget</code> setting). Within budget are the <code>direct</code> tools; <code>deferred</code> tools (including default-exposure MCP tools) are <strong>not listed</strong> — so the description does not change by a single word before or after MCP servers connect, and the model's tool declarations do not suddenly swell because ten servers connected in the background. For the unlisted tools, scripts use <code>searchTools()</code>, <code>describeTool()</code>, <code>describeNamespace()</code>, or filter <code>ALL_TOOLS</code>.</p>
+
+<p>The <code>codemode.mode</code> setting further changes how the other tools are presented: with <code>on</code> (default), declared tools stay declared and their descriptions explain how to call them from scripts; with <code>only</code>, they disappear from the model and are listed in the <code>codemode</code> description instead — the model is forced onto the script road.</p>
+
+<p>Finally, the tool's origin, a detail that shows the spirit: <code>codemode</code> is <strong>registered inactive by default</strong> (it is one of the built-in extensions ch14 will detail, and <code>replaceable: true</code>). There are three ways to activate it: the <code>--tools</code> flag, the <code>defaultTools</code> setting, or — as mentioned last chapter — the MCP extension activates it automatically when MCP tools are only reachable from scripts (unless <code>autoEnableCodemode</code> is turned off). <strong>A tool that changes the execution paradigm is itself woken up on demand</strong>: a session that does not use it need not even carry its description.</p>
+
+<figure class="fig">
+  <div class="fig-box"><canvas data-fig="fig-codemode-flow" data-w="880" data-h="480"></canvas></div>
+  <figcaption>Figure 2: The complete journey of one codemode call. The model sends one snippet of source and receives one snippet of output; the N tool round-trips in between — the parallelism and the filtering — all happen between sandbox and pipeline.</figcaption>
+</figure>
+
+<h2 id="why">Why This Is Actually Safer</h2>
+
+<p>"Letting the model write executable code" sounds far more dangerous than "letting the model call tools." But put the structure above side by side, and the conclusion is the opposite.</p>
+
+<p><strong>Security has not been lowered, because every side-effect call is still inside the original pipeline.</strong> Codemode opened no privileged channel for scripts: validation, hooks, and permission checks — not one missing — and the script cannot even reach anything outside the sandbox; its capability list was fixed at the moment of injection. Compared with handing the model a real shell and praying it does not misbehave, "the only capability is calling injected tools" is an <strong>enumerable, auditable, testable</strong> security statement.</p>
+
+<p><strong>The context has not gotten dirty, because intermediate results are eaten by the script.</strong> In the traditional mode every tool result enters the context as-is and the model must find the signal in the noise; in codemode mode the script calls in parallel, filters, and aggregates, and the model receives only the conclusion. What the token bill saves is not just input length but also the hidden cost of "the model getting lost in a hundred KB of transcript."</p>
+
+<p><strong>The core has not grown bigger, because this is again the same old recipe.</strong> The sandbox is a standalone package (zero pi dependencies), the integration is a replaceable built-in extension, activation is on demand (not registered by default), and the exposure policy was already laid out last chapter. Codemode is not a patch on the minimal core but the execution of "complexity lives outside the core" down to the execution layer: <strong>even "how the model calls tools" has been externalized into a replaceable sandbox.</strong></p>
+
+<p>Of course there are costs: script debugging gains a layer (errors live in the VM, stacks in the worker), one failed script may waste a whole turn of already-completed tool calls (they are not undone), and "the model writes code" demands more from prompt engineering. Pi's choice is to hand these costs to those willing to use it — the default of not activating it pushes that decision outside as well.</p>
+
+<hr class="sep">
+
+<h2 id="practice">Practice</h2>
+
+<p><strong>A capability list beats a boundary check.</strong> Rather than build a sandbox that "inspects dangerous motions," build one that "has nothing except the injected capabilities." The former's security depends on the completeness of its checks; the latter's depends on the restraint of its injection — and the latter can be enumerated, audited, and written into the first sentence of a README.</p>
+
+<p><strong>Make nested calls reuse the main pipeline.</strong> Any new "batch execution" or "proxy execution" mechanism should route every actual call back through the original validation, hook, and permission pipeline (here, <code>ctx.executeTool</code>). Otherwise the new mechanism becomes a back door around governance, and governance code can never catch up with the speed of bypasses.</p>
+
+<p><strong>Manage "model visibility" as a budget.</strong> Tool declarations have a token budget (3000), output has a token budget (default 10000), and nested results do not enter the budget at all — Pi treats the model's context as a balance sheet to be budgeted to the penny. When designing an agent product, first list "what will enter the context," then decide the price of each item.</p>
+
+<p><strong>An aggressive new paradigm, a conservative default value.</strong> Codemode is inactive by default, MCP tools are undeclared by default, and the options line must be on the first line — every "off by default" says: the right to use a new capability belongs to the user; the system only guarantees it is available on demand. Radical innovation coexisting with conservative defaults is what keeps upgrades from becoming shocks.</p>
+
+<hr class="sep">
+
+<h2 id="summary">Summary</h2>
+
+<p>Codemode rewrites "the model calls tools" as "the model writes scripts that call tools": <code>packages/codemode</code> runs scripts in a QuickJS (WASM) sandbox with no timers, network, process, or modules — the only capability is the injected tool list; nested calls go through <code>ctx.executeTool</code>, the exact same validation, hooks, and permissions as direct calls; scripts organize parallel calls and filtering with <code>tools</code> / <code>searchTools</code> / <code>store</code> / <code>models</code>, and only output and return values reach the model context; the tool description is grouped by namespace with a 3000-token budget, deferred tools unlisted, so MCP connections never perturb the model's declarations.</p>
+
+<p>It is the "minimal core" continued at the execution layer: the sandbox is a standalone package, the integration a replaceable extension, activation left to the use case. The next chapter switches to a completely different question — when behavior itself becomes part of the product, how do you write tests for "behavior"? pi-evals gives Pi's answer.</p>
+
+<div id="pb-nav-holder"></div>
+</article>
+</div>
+</div>
+
+<script src="../common.js?v=__CACHE_BUST__"></script>
+<script>
+PB.fig("fig-codemode-sandbox", function (d) {
+  d.box({ id: "model", x: 40, y: 30, w: 190, h: 60, title: "Model", lines: ["sends source, receives output"], tone: "accent", titleSize: 13 });
+  d.box({ id: "tool", x: 40, y: 150, w: 190, h: 56, title: "The codemode tool", lines: ["built-in extension · inactive by default"], tone: "gold", titleSize: 12 });
+  d.box({ id: "sandbox", x: 300, y: 90, w: 260, h: 260, title: "QuickJS sandbox (WASM · worker)", lines: ["no timers / fetch / process", "no modules / no network"], tone: "teal", titleSize: 12 });
+  d.box({ id: "globals", x: 330, y: 190, w: 200, h: 120, title: "Injected globals", lines: ["tools.* · ALL_TOOLS", "text / image / console", "store / load · models"], tone: "slate", titleSize: 11 });
+  d.box({ id: "pipeline", x: 630, y: 130, w: 210, h: 90, title: "Tool pipeline", lines: ["ctx.executeTool", "validation / hooks / permissions"], tone: "violet", titleSize: 12 });
+  d.box({ id: "tools", x: 630, y: 270, w: 210, h: 70, title: "Real tools", lines: ["read / bash / edit …", "mcp__server__tool …"], tone: "slate", titleSize: 12 });
+
+  d.arrow("model", "tool", { from: "bottom", to: "top", label: "a snippet of JS source", labelDy: -8 });
+  d.arrow("tool", "sandbox", { from: "right", to: "left", label: "execute(source)", labelDy: -8 });
+  d.arrow("sandbox", "pipeline", { from: "right", to: "left", label: "tools.X(...) the only exit", labelDy: -8 });
+  d.arrow("pipeline", "sandbox", { from: "bottom", to: "right", label: "structured results", labelDy: 12 });
+  d.arrow("pipeline", "tools", { from: "bottom", to: "top" });
+  d.arrow("sandbox", "model", { from: "top", to: "right", label: "only output & return value", labelDy: -10, dashed: true });
+});
+
+PB.fig("fig-codemode-flow", function (d) {
+  d.sequence({
+    x: 30, y: 16, w: 840, rowH: 38, tailPad: 10,
+    participants: [
+      { id: "M", label: "Model", tone: "accent" },
+      { id: "CM", label: "codemode tool", tone: "gold" },
+      { id: "VM", label: "QuickJS sandbox", tone: "teal" },
+      { id: "TP", label: "Tool pipeline", tone: "violet" },
+      { id: "T", label: "External tools", tone: "slate" }
+    ],
+    steps: [
+      { from: "M", to: "CM", label: "one tool call: a snippet of JS source" },
+      { from: "CM", to: "VM", label: "execute(source), a fresh worker" },
+      { from: "VM", to: "VM", kind: "self", label: "script runs: Promise.all in parallel" },
+      { from: "VM", to: "TP", label: "tools.read(...) ×N" },
+      { from: "TP", to: "TP", kind: "self", label: "validation / tool_call hook / permissions" },
+      { from: "TP", to: "VM", kind: "return", label: "structured results (bash ≤ 1 MiB)" },
+      { kind: "note", label: "nested results never enter the model context: the script filters, aggregates, keeps the conclusion" },
+      { from: "VM", to: "M", kind: "return", label: "only output & return value" }
+    ]
+  });
+});
+</script>
+</body>
+</html>

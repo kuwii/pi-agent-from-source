@@ -15,22 +15,22 @@
 <header class="chapter-head">
   <p class="chapter-kicker">第一部分 · 基础</p>
   <h1>第 2 章：与模型对话——pi-ai 统一 LLM 层</h1>
-  <p class="chapter-sub">如何让约 38 个 LLM 提供商看起来像一个：协议是少的，端点是多的</p>
+  <p class="chapter-sub">如何让 43 个 LLM 提供商看起来像一个：协议是少的，端点是多的</p>
 </header>
 
 <h2 id="hook">一个被低估的难题</h2>
 
-<p>表面上，"调用一个大模型"很简单：发一个 HTTP 请求，读一段流式响应。但当你需要同时支持 OpenAI、Anthropic、Google、AWS Bedrock、Google Vertex、OpenRouter、Groq、xAI、DeepSeek……约 38 个提供商时，简单的事就变得棘手。每个提供商都有自己的：</p>
+<p>表面上，"调用一个大模型"很简单：发一个 HTTP 请求，读一段流式响应。但当你需要同时支持 Anthropic、OpenAI、Google、AWS Bedrock、Azure、OpenRouter、Groq、xAI、DeepSeek、小米……43 个内置提供商时（数自 <code>packages/ai/src/providers/all.ts</code>），简单的事就变得棘手。每个提供商都有自己的：</p>
 
 <ul>
 <li>请求格式（消息怎么表示、工具怎么声明、thinking 怎么开关）</li>
 <li>流式协议（SSE 事件名、增量结构、终止信号）</li>
-<li>认证方式（API key、OAuth、AWS 凭证、ADC 文件、环境变量）</li>
+<li>认证方式（API key、OAuth、AWS 凭证、环境变量）</li>
 <li>用量与计费口径（缓存读/写、reasoning token、分层定价）</li>
 <li>错误语义（哪些该重试、哪些是永久失败）</li>
 </ul>
 
-<p>如果为每个提供商写一套端到端适配，你会得到 38 份彼此微妙不同的代码，每新增一个厂商都是一次复制粘贴的灾难。<code>pi-ai</code>（<code>packages/ai</code>）的存在就是为了消灭这种重复。它的 <code>package.json</code> 自我描述是：</p>
+<p>如果为每个提供商写一套端到端适配，你会得到 43 份彼此微妙不同的代码，每新增一个厂商都是一次复制粘贴的灾难。<code>pi-ai</code>（<code>packages/ai</code>）的存在就是为了消灭这种重复。它的 <code>package.json</code> 自我描述是：</p>
 
 <blockquote>
 <p>Unified LLM API with automatic model discovery and provider configuration.</p>
@@ -45,19 +45,19 @@
 <p><code>pi-ai</code> 把"跟模型对话"拆成两个正交的概念。这是理解整个包的组织原则。</p>
 
 <figure class="fig">
-  <div class="fig-box"><canvas data-fig="api-provider" data-w="940" data-h="620"></canvas></div>
-  <figcaption>图 1：Api 与 Provider 的映射。左侧约 10 种线缆协议，右侧约 38 个 Provider 复用它们——箭头表示 Provider 绑定到它所说的协议方言。</figcaption>
+  <div class="fig-box"><canvas data-fig="api-provider" data-w="940" data-h="640"></canvas></div>
+  <figcaption>图 1：Api 与 Provider 的映射。左侧 10 种聊天线缆协议，右侧 43 个 Provider 复用它们——箭头表示 Provider 绑定到它所说的协议方言。</figcaption>
 </figure>
 
-<p><strong><code>Api</code>（线缆协议）</strong> 回答"如何与<em>一族</em>服务器对话"。它实现于 <code>packages/ai/src/api/*.ts</code>，约 10 种：<code>openai-completions</code>、<code>openai-responses</code>、<code>openai-codex-responses</code>、<code>azure-openai-responses</code>、<code>anthropic-messages</code>、<code>bedrock-converse-stream</code>、<code>google-generative-ai</code>、<code>google-vertex</code>、<code>mistral-conversations</code>、<code>pi-messages</code>。</p>
+<p><strong><code>Api</code>（线缆协议）</strong> 回答"如何与<em>一族</em>服务器对话"。它实现于 <code>packages/ai/src/api/*.ts</code>。聊天模型共 10 种已知协议（<code>KnownApi</code>）：<code>openai-completions</code>、<code>openai-responses</code>、<code>openai-codex-responses</code>、<code>azure-openai-responses</code>、<code>anthropic-messages</code>、<code>bedrock-converse-stream</code>、<code>google-generative-ai</code>、<code>google-vertex</code>、<code>mistral-conversations</code>、<code>pi-messages</code>；另有 3 种图像协议与 5 种分类器协议（见后文"不止聊天"一节）。</p>
 
-<p><strong><code>Provider</code>（配置好的端点）</strong> 回答"具体连到哪个服务"。它实现于 <code>packages/ai/src/providers/*.ts</code>，约 38 个。一个 Provider 携带 <code>id</code>、<code>baseUrl</code>、认证配置、一份模型目录，以及到一个或多个 <code>Api</code> 的绑定。</p>
+<p><strong><code>Provider</code>（配置好的端点）</strong> 回答"具体连到哪个服务"。它实现于 <code>packages/ai/src/providers/*.ts</code>，共 43 个。一个 Provider 携带 <code>id</code>、<code>baseUrl</code>、认证配置、一份模型目录，以及到一个或多个 <code>Api</code> 的绑定。</p>
 
-<p>关键的复用在于：<strong>许多 Provider 说同一种方言。</strong> OpenRouter、Groq、Together 都说 <code>openai-completions</code>/<code>openai-responses</code>。于是约 10 个协议适配器就统一了约 38 个厂商。新增一个"说 OpenAI 方言"的提供商，你几乎不用碰任何协议代码——只需要写一个工厂函数和一个模型目录。</p>
+<p>关键的复用在于：<strong>许多 Provider 说同一种方言。</strong> OpenRouter、Groq、Together 都说 <code>openai-completions</code>/<code>openai-responses</code>。于是 10 个协议适配器就统一了 43 个厂商。新增一个"说 OpenAI 方言"的提供商，你几乎不用碰任何协议代码——只需要写一个工厂函数和一份模型目录。</p>
 
-<h3>统一的请求输入：<code>Context</code></h3>
+<h3>统一的请求输入：<code>Context</code> 与 <code>TranscriptContext</code></h3>
 
-<p>无论哪个提供商，循环喂给 <code>pi-ai</code> 的都是同一个 <code>Context</code>（<code>packages/ai/src/types.ts</code>）：</p>
+<p>无论哪个提供商，公开入口接收的都是同一个 <code>Context</code>（<code>packages/ai/src/types.ts</code>）：</p>
 
 <pre class="code" data-lang="ts" data-file="packages/ai/src/types.ts">export interface Context {
 	systemPrompt?: string;
@@ -65,11 +65,18 @@
 	tools?: Tool[];
 }</pre>
 
-<p><code>Message</code> 是一个联合类型（<code>UserMessage | AssistantMessage | ToolResultMessage</code>），其内容块（content block）被规范化为 <code>TextContent</code>、<code>ThinkingContent</code>、<code>ImageContent</code>、<code>ToolCall</code> 几种。每个提供商的 <code>Api</code> 适配器负责把这个统一表示翻译成自己的线上格式——第 2 章后半部分会看到翻译的细节。</p>
+<p>但 v1.x 在这里加了一道旧版没有的闸门。系统提示词和工具声明不再以散落字段的形式直达提供商——它们先被 <code>normalizeContext()</code> 折叠进转录开头的一条 system 消息，产出一个带品牌标记（branded type）的 <code>TranscriptContext</code>：</p>
+
+<pre class="code" data-lang="ts" data-file="packages/ai/src/types.ts">export type TranscriptContext = {
+	messages: Message[];
+	readonly [transcriptContextBrand]: true;
+};</pre>
+
+<p>类型注释写得很直白：只有 <code>normalizeContext()</code> 能产出这个类型，"一份原始的 <code>Context</code> 不可能意外抵达提供商代码"。这也是第 3 章里 <code>StreamFn</code> 收到的东西——"提示词与工具住在 system 消息里"的统一约定，从这一层开始生效。</p>
 
 <h3>统一的输出：<code>AssistantMessage</code> 与 <code>Usage</code></h3>
 
-<p>每个提供商的响应都被折叠成同一个 <code>AssistantMessage</code>，它携带规范化的用量与成本（<code>packages/ai/src/types.ts</code>）：</p>
+<p>每个提供商的响应都被折叠成同一个 <code>AssistantMessage</code>，它携带规范化的用量与成本（<code>packages/ai/src/types.ts</code>，节选）：</p>
 
 <pre class="code" data-lang="ts" data-file="packages/ai/src/types.ts">export interface Usage {
 	input: number;
@@ -78,82 +85,29 @@
 	cacheWrite: number;
 	cacheWrite1h?: number; // 仅 Anthropic 报告 1h 缓存写入的细分
 	reasoning?: number; // reasoning/thinking token，是 output 的子集
+	imageOutput?: number; // 图像输出 token，同样是 output 的子集
 	totalTokens: number;
-	cost: {
-		input: number;
-		output: number;
-		cacheRead: number;
-		cacheWrite: number;
-		total: number;
-	};
+	cost: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
 }
 
-export type StopReason = "pending" | "stop" | "length" | "toolUse" | "error" | "aborted";</pre>
+export type StopReason = "pending" | "stop" | "length" | "toolUse" | "error" | "aborted" | "deferred";</pre>
 
-<p>注意 <code>Usage</code> 把"缓存读/写""reasoning token""成本"都纳入了统一口径。这意味着上层（Agent 循环、产品 UI、evals）拿到的用量数字是跨提供商可比的——你不需要知道这次调用走的是 Anthropic 还是 Groq，就能正确显示 token 数和花费。<code>calculateCost(model, usage)</code>（<code>packages/ai/src/models.ts</code>）根据模型的费率（$/百万 token）和分层定价计算成本，并对 Anthropic 的 1h 缓存写入做了 2 倍计价的特判。</p>
+<p>注意 <code>Usage</code> 把"缓存读/写""reasoning token""图像输出 token""成本"都纳入了统一口径——上层拿到的用量数字是跨提供商可比的。<code>calculateCost(model, usage)</code>（<code>packages/ai/src/models.ts</code>）根据模型费率计算成本。</p>
 
-<p><code>StopReason</code> 的规范化同样关键。Anthropic 的 <code>end_turn</code>、OpenAI 的 <code>stop</code>、各家不同的"达到上限""触发工具"信号，都被映射到这六个值之一。回忆第 1 章：核心循环只检查 <code>stopReason === "error" | "aborted"</code> 来处理失败，检查 <code>toolUse</code> 来决定是否继续——它能这么简洁，正是因为 <code>pi-ai</code> 已经把各家方言翻译成了这套统一词汇。</p>
-
-<hr class="sep">
-
-<h2 id="factories"><code>Provider</code> 与 <code>Models</code>：两个工厂</h2>
-
-<h3><code>Provider</code> 接口</h3>
-
-<p>一个 Provider 的形状（<code>packages/ai/src/models.ts</code>）：</p>
-
-<pre class="code" data-lang="ts" data-file="packages/ai/src/models.ts">export interface Provider&lt;TApi extends Api = Api&gt; {
-	readonly id: string;
-	readonly name: string;
-	readonly baseUrl?: string;
-	readonly headers?: ProviderHeaders;
-	readonly auth: ProviderAuth;
-	getModels(): readonly Model&lt;TApi&gt;[];
-	refreshModels?(context: RefreshModelsContext): Promise&lt;void&gt;;
-	filterModels?(models, credential): readonly Model&lt;TApi&gt;[];
-	stream&lt;T extends TApi&gt;(model, context, options?): AssistantMessageEventStream;
-	streamSimple(model, context, options?): AssistantMessageEventStream;
-}</pre>
-
-<p>Provider 由工厂函数 <code>createProvider(input)</code> 构建。这个工厂的核心职责是 <strong>API 分派</strong>：<code>api</code> 参数可以是单个 <code>ProviderStreams</code>，也可以是一个按 <code>model.api</code> 索引的映射（当一个提供商说多种方言时）；<code>apiFor(model)</code> 选出正确的实现，若某个模型的 <code>api</code> 没有对应条目，<code>dispatch(...)</code> 会产生一个流式错误。</p>
-
-<h3><code>ProviderStreams</code>：每个协议模块的統一形状</h3>
-
-<p>每个 <code>src/api/*.ts</code> 模块都满足同一个接口（<code>packages/ai/src/types.ts</code>）：</p>
-
-<pre class="code" data-lang="ts" data-file="packages/ai/src/types.ts">export interface ProviderStreams {
-	stream(model: Model&lt;Api&gt;, context: Context, options?: StreamOptions): AssistantMessageEventStream;
-	streamSimple(model: Model&lt;Api&gt;, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream;
-}</pre>
-
-<p><code>stream</code> 是全功能版（暴露提供商特有的选项），<code>streamSimple</code> 是精简版（Agent 循环用的就是它）。模块本身就是这个接口的实现——<code>anthropic-messages.ts</code> 导出 <code>stream</code> 和 <code>streamSimple</code> 两个函数，它们直接满足 <code>ProviderStreams</code>。这种"模块即接口"的约定让协议适配器可以被当作值传递、惰性包装。</p>
-
-<h3><code>Models</code>：提供商的集合</h3>
-
-<p><code>Models</code>（由 <code>createModels()</code> 构建，<code>packages/ai/src/models.ts</code>）持有一个 <code>Map</code> 的提供商集合，负责认证解析与分派。<code>Models.stream()</code> 查找拥有该模型的提供商，应用认证/请求头/环境变量，然后调用 <code>provider.stream(...)</code>。<code>complete()</code> 只是 <code>stream(...).result()</code> 的便捷封装。<code>builtinModels()</code>（<code>packages/ai/src/providers/all.ts</code>）注册所有内置提供商。</p>
+<p><code>StopReason</code> 的规范化同样关键，而且 v1.8.0 比旧版多了一个值：<code>"deferred"</code>。它对应一个新能力——<strong>延迟响应</strong>：请求可以要求提供商返回一个持久句柄（<code>DeferredHandle</code>：response id/batch id + 过期时间 + 重建最终消息所需的转换数据），把生成转入异步，之后再取回结果。对上层来说，"失败编码进流"的契约没有变，只是"流"可以晚一点才结束。</p>
 
 <hr class="sep">
 
 <h2 id="eventstream"><code>EventStream</code>：贯穿全栈的流原语</h2>
 
-<p><code>pi-ai</code> 的流式响应不是回调，也不是 RxJS 式的 Observable，而是一个极简的异步可迭代原语 <code>EventStream</code>（<code>packages/ai/src/utils/event-stream.ts</code>）。它是整个系统流式处理的基石，值得完整看一眼：</p>
+<p><code>pi-ai</code> 的流式响应不是回调，也不是 RxJS 式的 Observable，而是一个极简的异步可迭代原语 <code>EventStream</code>（<code>packages/ai/src/utils/event-stream.ts</code>）。v1.8.0 的实现比旧版更讲究：内部队列换成了 O(1) 出队的双半队列 <code>FifoQueue</code>，并新增了 <code>end(result?)</code> 方法（允许不经过终止事件直接收尾）：</p>
 
 <pre class="code" data-lang="ts" data-file="packages/ai/src/utils/event-stream.ts">export class EventStream&lt;T, R = T&gt; implements AsyncIterable&lt;T&gt; {
-	private queue: T[] = [];
-	private waiting: ((value: IteratorResult&lt;T&gt;) =&gt; void)[] = [];
-	private done = false;
+	private queue = new FifoQueue&lt;T&gt;();
+	private waiting = new FifoQueue&lt;(value: IteratorResult&lt;T&gt;) =&gt; void&gt;();
+	protected done = false;
 	private finalResultPromise: Promise&lt;R&gt;;
-	private resolveFinalResult!: (result: R) =&gt; void;
-	private isComplete: (event: T) =&gt; boolean;
-	private extractResult: (event: T) =&gt; R;
-
-	constructor(isComplete: (event: T) =&gt; boolean, extractResult: (event: T) =&gt; R) {
-		this.isComplete = isComplete;
-		this.extractResult = extractResult;
-		this.finalResultPromise = new Promise((resolve) =&gt; {
-			this.resolveFinalResult = resolve;
-		});
-	}
+	// ... isComplete / extractResult 两个判定函数
 
 	push(event: T): void {
 		if (this.done) return;
@@ -161,53 +115,39 @@ export type StopReason = "pending" | "stop" | "length" | "toolUse" | "error" | "
 			this.done = true;
 			this.resolveFinalResult(this.extractResult(event));
 		}
-		const waiter = this.waiting.shift();
+		// Deliver to waiting consumer or queue it
+		const waiter = this.waiting.dequeue();
 		if (waiter) waiter({ value: event, done: false });
-		else this.queue.push(event);
+		else this.queue.enqueue(event);
 	}
 
-	async *[Symbol.asyncIterator](): AsyncIterator&lt;T&gt; {
-		while (true) {
-			if (this.queue.length &gt; 0) yield this.queue.shift()!;
-			else if (this.done) return;
-			else {
-				const result = await new Promise&lt;IteratorResult&lt;T&gt;&gt;((resolve) =&gt; this.waiting.push(resolve));
-				if (result.done) return;
-				yield result.value;
-			}
+	end(result?: R): void {
+		this.done = true;
+		if (result !== undefined) this.resolveFinalResult(result);
+		while (this.waiting.length &gt; 0) {
+			this.waiting.dequeue()!({ value: undefined as any, done: true });
 		}
 	}
+
+	async *[Symbol.asyncIterator](): AsyncIterator&lt;T&gt; { /* 队列 → yield；done → 退出；否则挂起等待 */ }
 
 	result(): Promise&lt;R&gt; {
 		return this.finalResultPromise;
 	}
 }</pre>
 
-<p>这个类只做一件事：把"生产者推事件"和"消费者拉事件"解耦。它内部是一个队列加一个等待者列表——如果消费者正在等，<code>push</code> 直接交付；否则入队。它同时提供两种消费方式：</p>
+<p>这个类只做一件事：把"生产者推事件"和"消费者拉事件"解耦。它提供两种消费方式：</p>
 
 <ul>
 <li><code>for await (const event of stream)</code> —— 逐个处理增量事件（TUI 增量渲染用这个）</li>
 <li><code>await stream.result()</code> —— 直接拿最终结果（<code>complete()</code> 和循环的最终消息用这个）</li>
 </ul>
 
-<p><code>AssistantMessageEventStream</code> 是它的特化：完成条件是事件类型为 <code>done</code> 或 <code>error</code>，结果提取器从 <code>done</code> 取出 <code>AssistantMessage</code>、从 <code>error</code> 取出携带错误的 <code>AssistantMessage</code>：</p>
-
-<pre class="code" data-lang="ts" data-file="packages/ai/src/utils/event-stream.ts">export class AssistantMessageEventStream extends EventStream&lt;AssistantMessageEvent, AssistantMessage&gt; {
-	constructor() {
-		super(
-			(event) =&gt; event.type === "done" || event.type === "error",
-			(event) =&gt; {
-				if (event.type === "done") return event.message;
-				else if (event.type === "error") return event.error;
-				throw new Error("Unexpected event type for final result");
-			},
-		);
-	}
-}</pre>
+<p><code>AssistantMessageEventStream</code> 是它的特化：完成条件是事件类型为 <code>done</code> 或 <code>error</code>，结果提取器从 <code>done</code> 取出 <code>AssistantMessage</code>、从 <code>error</code> 取出携带错误的 <code>AssistantMessage</code>。v1.8.0 还给它加了一份职责：<strong>计时</strong>——流的构造时刻记为起点，最终消息会被补上 <code>durationMs</code>（单调时钟测量）。</p>
 
 <p>这里藏着第 1 章提到的"失败编码进流"约定的实现细节：<code>error</code> 事件不是异常，而是流的一个合法终止事件，它的 payload 就是一个 <code>stopReason: "error"</code> 的 <code>AssistantMessage</code>。<code>result()</code> 在出错时依然正常 resolve（resolve 成那个错误消息），而不是 reject。这就是为什么上层永远不需要 <code>try/catch</code> 模型调用。</p>
 
-<p>事件协议本身是一个可辨识联合 <code>AssistantMessageEvent</code>：<code>start</code>、<code>text_start/delta/end</code>、<code>thinking_start/delta/end</code>、<code>toolcall_start/delta/end</code>、<code>done</code>、<code>error</code>。每个提供商的适配器把自己原生的流式事件翻译成这套统一的事件词汇。</p>
+<p>事件协议本身是一个可辨识联合 <code>AssistantMessageEvent</code>：<code>start</code>、<code>text_start/delta/end</code>、<code>thinking_start/delta/end</code>、<code>toolcall_start/delta/end</code>、<code>done</code>、<code>error</code>。每个事件都携带 <code>partial</code>——"截至目前的完整响应"的共享活引用，消费者不必自己拼装增量。每个提供商的适配器负责把原生流式事件翻译成这套统一词汇。</p>
 
 <hr class="sep">
 
@@ -217,35 +157,37 @@ export type StopReason = "pending" | "stop" | "length" | "toolUse" | "error" | "
 
 <h3>手写 SSE：Anthropic</h3>
 
-<p>Anthropic 适配器（<code>packages/ai/src/api/anthropic-messages.ts</code>）是手撕 SSE 的典范。它不依赖 SDK 的流式封装，而是直接拿到原始 <code>Response</code> 的 <code>ReadableStream</code>，自己解析 server-sent events：</p>
+<p>Anthropic 适配器（<code>packages/ai/src/api/anthropic-messages.ts</code>，近两千行，是全包最大的协议模块）是手撕 SSE 的典范。它不依赖 SDK 的流式封装，而是直接拿到原始 <code>Response</code> 的 <code>ReadableStream</code>，自己解析 server-sent events：</p>
 
 <pre class="code" data-lang="ts" data-file="packages/ai/src/api/anthropic-messages.ts">async function* iterateSseMessages(
 	body: ReadableStream&lt;Uint8Array&gt;,
 	signal?: AbortSignal,
 ): AsyncGenerator&lt;ServerSentEvent&gt;
 
-function decodeSseLine(line: string, state: SseDecoderState): ServerSentEvent | null
-
 async function* iterateAnthropicEvents(
 	response: Response,
 	signal?: AbortSignal,
 ): AsyncGenerator&lt;RawMessageStreamEvent&gt;</pre>
 
-<p><code>iterateSseMessages</code> 用 <code>body.getReader()</code> 读块，用 <code>TextDecoder({ stream: true })</code> 解码（正确处理跨块的多字节字符），按行切分（<code>consumeLine</code>/<code>nextLineBreakIndex</code> 处理 <code>\r</code>、<code>\n</code>、<code>\r\n</code> 三种换行），重组出 SSE 的 <code>event:</code>/<code>data:</code> 帧。<code>iterateAnthropicEvents</code> 过滤出 Anthropic 的事件类型，用 <code>parseJsonWithRepair</code> 解析每个 <code>data</code>，遇到 <code>event: error</code> 抛错，并校验 <code>message_start</code> 必有配对的 <code>message_stop</code>。</p>
-
-<p>然后主 <code>stream</code> 函数把这些原始事件折叠进统一的 <code>AssistantMessage</code>：<code>message_start</code> 种下 <code>usage</code>；<code>content_block_start/delta/stop</code> 构建 <code>text</code>/<code>thinking</code>/<code>toolCall</code> 块（工具参数作为 <code>partialJson</code> 累积，用 <code>parseStreamingJson</code> 增量解析）；<code>message_delta</code> 更新 <code>stopReason</code>（经 <code>mapStopReason</code>）和最终用量。</p>
+<p><code>iterateSseMessages</code> 用 <code>body.getReader()</code> 读块，交给 <code>SseDecoder</code> 重组出 SSE 的 <code>event:</code>/<code>data:</code> 帧；<code>iterateAnthropicEvents</code> 过滤出 Anthropic 的事件类型并解析 JSON，还校验 <code>message_start</code> 必有配对的 <code>message_stop</code>。然后主 <code>stream</code> 函数把这些原始事件折叠进统一的 <code>AssistantMessage</code>：<code>message_start</code> 种下 <code>usage</code>；<code>content_block_start/delta/stop</code> 构建 <code>text</code>/<code>thinking</code>/<code>toolCall</code> 块（工具参数用增量 JSON 解析累积）；<code>message_delta</code> 经 <code>mapStopReason</code> 更新终止原因和最终用量。</p>
 
 <p>值得注意的是，请求本身仍走官方 SDK，但被强制返回原始 <code>Response</code>：</p>
 
-<pre class="code" data-lang="ts" data-file="packages/ai/src/api/anthropic-messages.ts">client.messages.create({ ...params, stream: true }, { maxRetries: 0 }).asResponse()</pre>
+<pre class="code" data-lang="ts" data-file="packages/ai/src/api/anthropic-messages.ts">const send = (body: ThreadedParams) =&gt;
+	retryProviderRequest(() =&gt; client.beta.messages.create(body, requestOptions).asResponse(), {
+		maxRetries: options?.maxRetries,
+		maxRetryDelayMs: options?.maxRetryDelayMs,
+		signal: options?.signal,
+		onErrorResponse: (errorResponse) =&gt; options?.onResponse?.(errorResponse, model),
+	});</pre>
 
-<p><code>maxRetries: 0</code> 是故意的——重试由 <code>pi-ai</code> 自己的 <code>retryProviderRequest(...)</code> 统一接管（见后文），因为官方 SDK 的重试不响应 <code>AbortSignal</code>。</p>
+<p>SDK 调用里的 <code>maxRetries: 0</code> 是故意的——重试由 <code>pi-ai</code> 自己的 <code>retryProviderRequest(...)</code> 统一接管（见后文），因为官方 SDK 的重试不响应 <code>AbortSignal</code>。</p>
 
 <h3>SDK 迭代器：OpenAI 家族</h3>
 
-<p>OpenAI 家族的适配器（<code>packages/ai/src/api/openai-completions.ts</code>）走了另一条路——直接用官方 SDK 的异步迭代器：</p>
+<p>OpenAI 家族的适配器（<code>packages/ai/src/api/openai-completions.ts</code>）走了另一条路——用官方 SDK 发起请求，再迭代 SDK 给的异步流：</p>
 
-<pre class="code" data-lang="ts" data-file="packages/ai/src/api/openai-completions.ts">const response = await retryProviderRequest(
+<pre class="code" data-lang="ts" data-file="packages/ai/src/api/openai-completions.ts">const { data: openaiStream, response } = await retryProviderRequest(
 	() =&gt; client.chat.completions.create(params, requestOptions).withResponse(),
 	...,
 );
@@ -254,7 +196,7 @@ for await (const chunk of openaiStream) {
 	// 把每个 chunk 翻译成统一的 AssistantMessageEvent
 }</pre>
 
-<p>Google、Mistral、Bedrock、OpenAI Responses 都遵循同样的模块模式（<code>stream</code> + <code>streamSimple</code>），各自把原生事件映射到共享的 <code>AssistantMessageEvent</code> 协议。</p>
+<p>Google、Mistral、Bedrock、OpenAI Responses 都遵循同样的模块模式，各自把原生事件映射到共享的 <code>AssistantMessageEvent</code> 协议。</p>
 
 <p>两种风格各有取舍：手写 SSE 给你完全的控制（比如增量 JSON 修复、精确的终止校验），但要自己处理协议细节；SDK 迭代器省事，但你被 SDK 的行为约束。<code>pi-ai</code> 允许每个协议按自身情况选择——这本身就是一种务实的最小化：不强制统一实现手段，只统一对外契约。</p>
 
@@ -262,19 +204,19 @@ for await (const chunk of openaiStream) {
 
 <p>每个 <code>src/api/*.ts</code> 都有一个配套的 <code>*.lazy.ts</code>。<code>lazyApi(load)</code>（<code>packages/ai/src/api/lazy.ts</code>）把一个动态 <code>import()</code> 的协议模块包装成 <code>ProviderStreams</code>，让沉重的 SDK（比如 <code>@anthropic-ai/sdk</code>）只在第一次真正用到时才加载：</p>
 
-<pre class="code" data-lang="ts" data-file="packages/ai/src/api/lazy.ts">export function lazyApi(load: () =&gt; Promise&lt;ProviderStreams&gt;): ProviderStreams</pre>
+<pre class="code" data-lang="ts" data-file="packages/ai/src/api/lazy.ts">export function lazyApi(load: () =&gt; Promise&lt;ProviderStreams&gt;, capabilities?: LazyApiCapabilities): ProviderStreams</pre>
 
 <p><code>lazyStream(model, setup)</code> 则同步返回一个 <code>AssistantMessageEventStream</code>，同时在它背后异步执行 setup（认证、动态 import），通过 <code>forwardStream</code> 转发内部事件，并把 setup 失败转换成一个 <code>error</code> 事件。这又一次体现了"失败编码进流"——连"加载协议模块失败"都不是异常，而是一个流事件。</p>
 
-<p>惰性加载对启动速度至关重要。<code>pi</code> 命令启动时不需要加载全部 10 个协议的 SDK，只需要加载你实际使用的那一个。第 8 章会看到启动流水线如何受益于这种设计。</p>
+<p>惰性加载对启动速度至关重要。<code>pi</code> 命令启动时不需要加载全部协议的 SDK，只需要加载你实际使用的那一个。第 8 章会看到启动流水线如何受益于这种设计。</p>
 
 <hr class="sep">
 
 <h2 id="new-provider">新增一个提供商：三个文件</h2>
 
-<p>抽象好不好，看新增一个提供商要写多少代码。答案是：一个工厂文件 + 一个模型目录文件 + 在注册表里加一行。</p>
+<p>抽象好不好，看新增一个提供商要写多少代码。答案是：一个工厂文件 + 一份模型目录 + 在注册表里加一行。</p>
 
-<p><strong>工厂</strong>（<code>packages/ai/src/providers/anthropic.ts</code> 是最小模板）：</p>
+<p><strong>工厂</strong>（<code>packages/ai/src/providers/anthropic.ts</code> 是最小模板，节选）：</p>
 
 <pre class="code" data-lang="ts" data-file="packages/ai/src/providers/anthropic.ts">export function anthropicProvider(): Provider&lt;"anthropic-messages"&gt; {
 	return createProvider({
@@ -283,24 +225,26 @@ for await (const chunk of openaiStream) {
 		baseUrl: "https://api.anthropic.com",
 		auth: {
 			apiKey: anthropicApiKeyAuth(),
-			oauth: lazyOAuth({ name: "Anthropic (Claude Pro/Max)", load: loadAnthropicOAuth }),
+			oauth: lazyOAuth({
+				name: "Anthropic (Claude Pro/Max)",
+				isSubscription: true,
+				load: loadAnthropicOAuth,
+			}),
 		},
 		models: Object.values(ANTHROPIC_MODELS),
 		api: anthropicMessagesApi(), // 来自 ../api/anthropic-messages.lazy.ts
 	});
 }</pre>
 
-<p><code>auth.apiKey.resolve()</code> 回调是把环境变量/凭证翻译成 <code>{ apiKey }</code> 或 <code>{ headers }</code> 的地方。说多种方言的提供商则传一个按 <code>model.api</code> 索引的 <code>api</code> 映射。</p>
+<p><code>auth</code> 现在是必填项，且注释明确要求"每个提供商都有认证语义——连只有环境变量的提供商也要提供 <code>apiKey</code> auth，由其 <code>resolve()</code> 报告提供商是否已配置"。说多种方言的提供商则传一个按 <code>model.api</code> 索引的 <code>api</code> 映射；图像与分类器能力分别走 <code>images</code>/<code>classifiers</code> 字段。</p>
 
-<p><strong>模型目录</strong>（<code>packages/ai/src/providers/anthropic.models.ts</code>）：</p>
+<p><strong>模型目录</strong>（<code>packages/ai/src/providers/anthropic.models.ts</code>，生成物）：</p>
 
 <pre class="code" data-lang="ts" data-file="packages/ai/src/providers/anthropic.models.ts">import values from "./data/anthropic.json" with { type: "json" };
-import { flattenModelCatalog, type ModelCatalog } from "../model-catalog.ts";
+import { flattenChatModelCatalog, flattenClassifierModelCatalog, flattenImageModelCatalog, type ChatModelCatalog, type ClassifierModelCatalog, type ImageModelCatalog } from "../model-catalog.ts";
 
-export const ANTHROPIC_MODELS: ModelCatalog&lt;typeof values, "anthropic"&gt; =
-	flattenModelCatalog("anthropic", values);</pre>
-
-<p><code>flattenModelCatalog</code>（<code>packages/ai/src/model-catalog.ts</code>）把按 API 分组的 JSON 合并成一个扁平的 <code>{ [modelId]: Model }</code> 映射，并保留强类型。</p>
+export const ANTHROPIC_MODELS: ChatModelCatalog&lt;typeof values, "anthropic"&gt; =
+	flattenChatModelCatalog("anthropic", values);</pre>
 
 <p><strong>注册</strong>（<code>packages/ai/src/providers/all.ts</code>）：<code>builtinProviders()</code> 实例化工厂，<code>builtinModels()</code> 注册进 <code>Models</code>。</p>
 
@@ -308,23 +252,37 @@ export const ANTHROPIC_MODELS: ModelCatalog&lt;typeof values, "anthropic"&gt; =
 
 <hr class="sep">
 
-<h2 id="models-dev">模型元数据：从 models.dev 生成</h2>
+<h2 id="models-dev">模型元数据：一条生成管线</h2>
 
-<p>每个模型的元数据（context window、max tokens、价格、reasoning 能力、输入模态）不是手写的，而是<strong>生成</strong>的。<code>packages/ai/src/models.generated.ts</code> 文件头写着：</p>
+<p>每个模型的元数据（context window、max tokens、价格、reasoning 能力、输入模态）不是手写的，而是<strong>生成</strong>的。v1.8.0 把旧版的单个生成脚本升级成了一条完整的管线（<code>packages/ai/catalog/</code>）：</p>
 
-<blockquote>
-<p>Do not edit manually - run 'npm run generate-models'.</p>
-</blockquote>
+<figure class="fig">
+  <div class="fig-box"><canvas data-fig="catalog" data-w="640" data-h="580"></canvas></div>
+  <figcaption>图 2：模型目录的生成管线。上游是公开数据源，中间是带人工修正的生成器，下游是提交进仓库的数据与类型化目录，运行时再叠加在线刷新。</figcaption>
+</figure>
 
-<p>生成器 <code>packages/ai/scripts/generate-models.ts</code> 的主数据源是 <a href="https://models.dev">models.dev</a> 的 API：</p>
+<p>数据源在 <code>catalog/sources/</code> 里声明：主源仍是 <a href="https://models.dev">models.dev</a> 的 v2 API，另加 OpenRouter 与 Vercel AI Gateway 的模型接口。每个提供商在 <code>catalog/providers/</code> 里有一份定义，记录它如何映射上游数据、以及需要哪些人工修正（models.dev 与实际不符的地方，源码里大段注释留痕）。生成器 <code>catalog/generate.ts</code> 把它们合并，写出两样东西：</p>
 
-<pre class="code" data-lang="ts" data-file="packages/ai/scripts/generate-models.ts">await fetch("https://models.dev/api.json")</pre>
+<ul>
+<li><code>src/providers/data/&lt;id&gt;.json</code> —— 每个提供商的原始数据，外加一份 <code>.manifest.json</code>（schema 版本 + 每个文件的哈希，构建时校验，防篡改）；</li>
+<li><code>src/models.generated.ts</code> 与各提供商的 <code>*.models.ts</code> —— 强类型的编译期目录（文件头写着 "Do not edit manually"）。</li>
+</ul>
 
-<p>它还会补充查询活的提供商端点（NVIDIA、OpenRouter、AI-Gateway 的 models 接口），把 <code>ModelsDevModel</code>（成本、限制、模态、<code>reasoning_options</code>）映射成内部的 <code>Model</code> 形状，应用大量逐提供商的人工修正（源码里大段注释记录了 models.dev 数据与实际不符的地方），最后写出每个提供商的 <code>data/&lt;id&gt;.json</code> 和总的 <code>models.generated.ts</code>。</p>
+<p>运行时还有第三条腿：<code>models-store.ts</code> 负责持久化动态发现的模型，产品层（<code>packages/coding-agent/src/core/remote-catalog-provider.ts</code>）会从 pi.dev 叠加更新的上游目录——离线构建用仓库内数据，联网时吃最新数据。这套机制的价值在于：模型目录是<strong>数据</strong>，不是代码。当某个提供商发布了新模型或调整了价格，更新来自数据刷新，而不是改代码、过 review、发版。</p>
 
-<p><code>Model</code> 记录（<code>packages/ai/src/types.ts</code>）是统一的模型元数据：<code>id, name, api, provider, baseUrl, reasoning, thinkingLevelMap?, input: ("text"|"image")[], cost: ModelCost, contextWindow, maxTokens, headers?, compat?</code>。其中 <code>compat</code> 字段是一个条件类型，按 <code>api</code> 选出 <code>OpenAICompletionsCompat</code> / <code>AnthropicMessagesCompat</code> / <code>BedrockCompat</code> 等——这些标志位是单个 <code>Api</code> 适配器吸收厂商怪癖的地方（比如 <code>thinkingFormat</code>、<code>supportsStrictMode</code>、<code>cacheControlFormat</code>）。</p>
+<hr class="sep">
 
-<p>这套机制的价值在于：模型目录是<strong>数据</strong>，不是代码。当某个提供商发布了新模型或调整了价格，更新来自数据刷新，而不是改代码、过 review、发版。<code>AGENTS.md</code> 甚至专门规定：永远不要手改 <code>models.generated.ts</code>，要改 <code>generate-models.ts</code> 然后重新生成。</p>
+<h2 id="beyond-text">不止聊天：图像、分类器、OAuth 与缓存预热</h2>
+
+<p>旧版书写时，<code>pi-ai</code> 基本等于"聊天补全的统一层"。v1.8.0 里它长成了三条产品线，全部挂在同一根 <code>Provider</code>/<code>Api</code>/<code>Model</code> 脊柱上：</p>
+
+<ul>
+<li><strong>图像模型</strong>：<code>image-models.ts</code>、<code>images.ts</code>、<code>images-api-registry.ts</code>。统一的 <code>ImageModel</code> 与 3 种图像协议（<code>openrouter-chat-images</code>、<code>openrouter-images</code>、<code>pi-image</code>），生成接口与聊天接口同构。<code>Models.getModelOfType("image", ...)</code> 是统一入口。</li>
+<li><strong>分类器模型</strong>：5 种分类器协议（<code>typesafe-system-one</code>、<code>cloudflare-workers-ai-system-one</code>、<code>llama-cpp-classify</code>、<code>openai-decisions</code>、<code>pi-decision</code>）。第 16 章会看到，codemode 沙箱里的非 LLM 模型通道（<code>models</code> 全局对象）背后就是它们。</li>
+<li><strong>认证与运维</strong>：<code>auth/</code> 目录承载 OAuth 流程（设备码、回调、凭据存储），<code>lazy-oauth.ts</code> 用字面量动态 import 让每个 OAuth 流程各自成块、首次使用时才加载；<code>cache-warming.ts</code> 是共享的提示词缓存预热<strong>策略</strong>（什么时候该发预热请求、重放是否可行、预热是否划算——宿主负责调度，这个模块负责算数）；<code>telemetry.ts</code> 把 <code>pi-telemetry</code> 的契约接进来；<code>session-resources.ts</code> 维护一个会话级资源清理注册表。</li>
+</ul>
+
+<p>注意这里的分寸感：新增的每一条产品线都没有引入新的抽象层级——图像和分类器复用 <code>Provider</code>（多一个 <code>images</code>/<code>classifiers</code> 字段）、复用生成管线、复用 <code>Models</code> 集合。地基没有变宽，只是楼加盖了。</p>
 
 <hr class="sep">
 
@@ -332,16 +290,13 @@ export const ANTHROPIC_MODELS: ModelCatalog&lt;typeof values, "anthropic"&gt; =
 
 <p>工具是 Agent 的核心，而每个提供商声明工具、返回工具调用的格式都不同。<code>pi-ai</code> 在两个方向上做规范化。</p>
 
-<p><strong>统一的工具输入</strong>是 <code>Tool { name; description; parameters: TSchema; constrainedSampling? }</code>（TypeBox schema），统一的工具调用是 <code>ToolCall</code>，结果是 <code>ToolResultMessage</code>。每个 <code>Api</code> 适配器双向转换：</p>
+<p><strong>统一的工具输入</strong>是 <code>Tool { name; description; parameters; constrainedSampling? }</code>（<code>packages/ai/src/types.ts</code>）。一个值得注意的变化：<code>parameters</code> 不再是 TypeBox schema，而是普通的 JSON Schema 对象（由 <code>pi-schema</code> 的 builder 提供类型）——schema 库从"类型体操"退回了"数据"。</p>
 
-<ul>
-<li><strong>Anthropic</strong>：<code>convertTools(...)</code> 构建 <code>input_schema</code>（<code>{ type: "object", properties, required }</code>），按 compat 标志加上 <code>strict</code>/<code>eager_input_streaming</code>/<code>cache_control</code>；<code>convertMessages(...)</code> 处理 thinking 块、<code>tool_use</code>，并把连续的 <code>toolResult</code> 合并进一个带 <code>tool_result</code> 块的 <code>user</code> 轮次；<code>normalizeToolCallId(id)</code> 把 id 清洗成 Anthropic 允许的字符集（<code>id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64)</code>）。</li>
-<li><strong>OpenAI</strong>：<code>convertTools(...)</code> 输出 <code>{ type: "function", function: {...} }</code>；<code>convertMessages(...)</code> 处理 OpenAI 的消息/工具调用/工具结果形状。</li>
-</ul>
+<p>每个 <code>Api</code> 适配器双向转换：Anthropic 侧构建 <code>input_schema</code>、处理 thinking 块与 <code>tool_use</code>、把连续的工具结果合并进一个 <code>user</code> 轮次、把工具调用 id 清洗成 Anthropic 允许的字符集；OpenAI 侧输出 <code>{ type: "function", ... }</code> 形状。</p>
 
-<p><strong>共享的规范化</strong>在 <code>packages/ai/src/api/transform-messages.ts</code>：<code>transformMessages(messages, model, normalizeToolCallId)</code> 在提供商特定转换之前调用，包含 <code>downgradeUnsupportedImages</code>（当模型 <code>input</code> 不含 <code>"image"</code> 时把图片替换成占位文本）和工具调用 id 规范化。<code>constrained-sampling.ts</code> 把统一的 <code>constrainedSampling</code> 配置映射到提供商的 <code>strict</code>/grammar 行为。</p>
+<p><strong>共享的规范化</strong>在 <code>packages/ai/src/api/transform-messages.ts</code>：<code>transformMessages(...)</code> 在提供商特定转换之前调用，包含"当模型 <code>input</code> 不含 image 时把图片降级为占位文本"和工具调用 id 规范化。<code>constrained-sampling.ts</code> 把统一的 <code>constrainedSampling</code> 配置映射到提供商的 strict/grammar 行为。</p>
 
-<p>一个有趣的细节：Anthropic 适配器里有 <code>toClaudeCodeName</code>/<code>fromClaudeCodeName</code>，在使用 OAuth token 时把工具名重映射成 Claude Code 的规范大小写。这是为了兼容 Anthropic 服务端对特定工具名的预期——一个真实的、来自生产环境的怪癖。</p>
+<p>一个有趣的细节：Anthropic 适配器里有 <code>toClaudeCodeName</code>，在使用 OAuth token 时把工具名重映射成 Claude Code 的规范大小写。这是为了兼容 Anthropic 服务端对特定工具名的预期——一个真实的、来自生产环境的怪癖。</p>
 
 <hr class="sep">
 
@@ -356,7 +311,7 @@ export const ANTHROPIC_MODELS: ModelCatalog&lt;typeof values, "anthropic"&gt; =
 	options: ProviderRetryOptions = {},
 ): Promise&lt;T&gt;</pre>
 
-<p>它复刻了 OpenAI/Anthropic SDK 的退避逻辑，但让 sleep 可被 <code>AbortSignal</code> 中断（官方 SDK 会忽略 signal，所以适配器都用 <code>maxRetries: 0</code> 调用 SDK，再包这一层）。<code>isRetryableProviderError</code> 尊重 <code>x-should-retry</code> 头，重试 408/409/429/5xx；<code>getRetryDelayMs</code> 先读 <code>retry-after-ms</code>/<code>retry-after</code>，再退回到带抖动的指数退避；超过 <code>maxRetryDelayMs</code>（默认 60s）的延迟直接快速失败。</p>
+<p>它复刻了 OpenAI/Anthropic SDK 的退避逻辑，但让 sleep 可被 <code>AbortSignal</code> 中断（官方 SDK 会忽略 signal，所以适配器都用 <code>maxRetries: 0</code> 调用 SDK，再包这一层）。<code>isRetryableProviderError</code> 尊重 <code>x-should-retry</code> 头，重试可重试的状态码；<code>getRetryDelayMs</code> 先读服务端的 <code>retry-after</code> 类头，再退回到带抖动的指数退避；超过 <code>maxRetryDelayMs</code>（默认 60s）的延迟直接快速失败。</p>
 
 <p><strong>第二层：助手级重试</strong>（<code>packages/ai/src/utils/retry.ts</code>）：</p>
 
@@ -369,23 +324,23 @@ export const ANTHROPIC_MODELS: ModelCatalog&lt;typeof values, "anthropic"&gt; =
 
 export function isRetryableAssistantError(message: AssistantMessage): boolean</pre>
 
-<p>这一层工作在 <code>AssistantMessage</code> 层面。<code>isRetryableAssistantError</code> 用两组正则分类：<code>RETRYABLE_PROVIDER_ERROR_PATTERN</code>（overloaded、限流、429/5xx、网络/socket/超时、流提前结束、gRPC <code>ResourceExhausted</code> 等）减去 <code>NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN</code>（配额/账单/预算耗尽，如 <code>insufficient_quota</code>）。这个减法很关键：配额耗尽不该重试（重试只会白白浪费时间），而临时过载应该重试。</p>
+<p>这一层工作在 <code>AssistantMessage</code> 层面。<code>isRetryableAssistantError</code> 用两组正则做减法：<code>RETRYABLE_PROVIDER_ERROR_PATTERN</code>（过载、限流、网络/超时、流提前结束等）减去 <code>NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN</code>（配额/账单/预算耗尽）。这个减法很关键：配额耗尽不该重试（重试只会白白浪费时间），而临时过载应该重试。</p>
 
 <p>两层重试的分工：传输层管"HTTP 请求本身失败了"，助手层管"请求成功了但模型返回了一个表示临时问题的响应"。而所有最终没能恢复的失败，都按契约编码进流的 <code>error</code> 事件——上层永远只看到一个 <code>stopReason: "error"</code> 的消息。</p>
 
 <h3>token 估算</h3>
 
-<p><code>packages/ai/src/utils/estimate.ts</code> 提供启发式 token 估算（<code>CHARS_PER_TOKEN = 4</code>，<code>ESTIMATED_IMAGE_CHARS = 4800</code>）：</p>
+<p><code>packages/ai/src/utils/estimate.ts</code> 提供启发式 token 估算（<code>CHARS_PER_TOKEN = 3.5</code>，<code>ESTIMATED_IMAGE_CHARS = 4800</code>——前者在 v1.x 从 4 调到了 3.5）：</p>
 
-<pre class="code" data-lang="ts" data-file="packages/ai/src/utils/estimate.ts">export function estimateContextTokens(context: Context | readonly Message[]): ContextUsageEstimate</pre>
+<pre class="code" data-lang="ts" data-file="packages/ai/src/utils/estimate.ts">export function estimateContextTokens(context: TranscriptContext | readonly Message[]): ContextUsageEstimate</pre>
 
-<p>它的聪明之处在于：优先以最近一次助手响应里 API 报告的权威 <code>usage</code> 作为锚点，只估算锚点之后新增的消息（<code>getLastAssistantUsageInfo</code>）。这样估算误差被限制在"最近一轮新增的内容"，而不是累积整个对话。真实的 token 数来自提供商 <code>usage</code>，估算只在没有权威数字时兜底。第 7 章的上下文压缩会大量使用这个函数。</p>
+<p>它的聪明之处在于：优先以最近一次助手响应里 API 报告的权威 <code>usage</code> 作为锚点，只估算锚点之后新增的消息。这样估算误差被限制在"最近一轮新增的内容"，而不是累积整个对话。第 7 章的上下文压缩会大量使用这个函数。</p>
 
 <hr class="sep">
 
 <h2 id="entry">公共入口的克制</h2>
 
-<p><code>pi-ai</code> 的主入口 <code>packages/ai/src/index.ts</code> 刻意保持最小、无副作用——它只重新导出类型和核心辅助函数，<strong>不</strong>导出提供商工厂和生成的模型目录。那些东西藏在子路径导出后面：<code>@earendil-works/pi-ai/providers/*</code>、<code>/api/*</code>、<code>/compat</code>。</p>
+<p><code>pi-ai</code> 的主入口 <code>packages/ai/src/index.ts</code> 刻意保持克制——它导出类型、模型集合、重试/估算等公共辅助函数，但<strong>不</strong>导出提供商工厂和生成的模型目录。那些东西藏在子路径导出后面：<code>@earendil-works/pi-ai/providers/*</code>、<code>/compat</code>、<code>/models</code>、<code>/session-resources</code>。</p>
 
 <p>这意味着仅仅 <code>import { ... } from "@earendil-works/pi-ai"</code> 不会触发任何提供商 SDK 的加载。结合惰性加载，<code>pi-ai</code> 把"按需付费"贯彻到了模块系统层面：你用到什么，才加载什么。</p>
 
@@ -393,23 +348,25 @@ export function isRetryableAssistantError(message: AssistantMessage): boolean</p
 
 <h2 id="practice">实践应用</h2>
 
-<p><code>pi-ai</code> 为"如何统一多个外部服务"提供了四条可迁移的模式，这些模式适用于任何需要适配多个第三方 API 的系统。</p>
+<p><code>pi-ai</code> 为"如何统一多个外部服务"提供了四条可迁移的模式，适用于任何需要适配多个第三方 API 的系统。</p>
 
 <p><strong>分离"协议"与"端点"。</strong> 识别出你的服务商共享的少数几种"方言"（协议），为每种方言写一个适配器；把每个具体服务商建模为"端点 = 配置 + 协议绑定"。它解决的问题是：N 个服务商 × M 种能力 = N×M 份适配代码。当协议是少的、端点是多的，适配代码量从乘法降成加法。</p>
 
-<p><strong>统一用量与终止词汇。</strong> 把各家不同的 token 口径、缓存语义、停止原因，规范化成一套统一的 <code>Usage</code> 和 <code>StopReason</code>。它解决的问题是：上层逻辑被迫了解每个提供商的怪癖。当 <code>StopReason</code> 只有六个值，循环的停止判断就能退化成一次字段比较。</p>
+<p><strong>统一用量与终止词汇。</strong> 把各家不同的 token 口径、缓存语义、停止原因，规范化成一套统一的 <code>Usage</code> 和 <code>StopReason</code>。它解决的问题是：上层逻辑被迫了解每个提供商的怪癖。当 <code>StopReason</code> 只有有限的几个值，循环的停止判断就能退化成一次字段比较。</p>
 
 <p><strong>失败是数据，不是异常。</strong> 用 <code>EventStream</code> 把错误编码成流的一个终止事件，让 <code>result()</code> 在出错时也正常 resolve。它解决的问题是：异步流式管道里 <code>try/catch</code> 散落、消费者不知道何时断开。当失败是 payload，错误处理就统一成了"检查终止事件的类型"。</p>
 
-<p><strong>目录是数据，不是代码。</strong> 把频繁变动、来自外部的信息（模型列表、价格）做成生成物，从权威数据源刷新，而不是手写进代码。它解决的问题是：外部世界的变化被迫走代码发布流程。当模型目录是 <code>generate-models.ts</code> 的产物，更新价格就是一次数据刷新，而非一次代码评审。</p>
+<p><strong>目录是数据，不是代码。</strong> 把频繁变动、来自外部的信息（模型列表、价格）做成带哈希校验的生成物，从权威数据源刷新，而不是手写进代码。它解决的问题是：外部世界的变化被迫走代码发布流程。当模型目录是生成管线的产物，更新价格就是一次数据刷新，而非一次代码评审。</p>
 
 <hr class="sep">
 
 <h2 id="summary">总结</h2>
 
-<p><code>pi-ai</code> 是整个系统的地基，它回答了一个问题：如何让约 38 个 LLM 提供商看起来像一个？答案是引入 <code>Api</code>/<code>Provider</code> 二层抽象——约 10 个协议适配器统一了说几种方言的约 38 个端点。统一的 <code>Context</code> 进，统一的 <code>AssistantMessage</code>（带规范化 <code>Usage</code> 和 <code>StopReason</code>）出，中间用 <code>EventStream</code> 这个异步可迭代原语承载流式与失败。</p>
+<p><code>pi-ai</code> 是整个系统的地基，它回答了一个问题：如何让 43 个 LLM 提供商看起来像一个？答案是引入 <code>Api</code>/<code>Provider</code> 二层抽象——10 个聊天协议适配器统一了说几种方言的 43 个端点。统一的 <code>Context</code> 进（经 <code>normalizeContext()</code> 折叠为转录），统一的 <code>AssistantMessage</code>（带规范化 <code>Usage</code> 和七值 <code>StopReason</code>）出，中间用 <code>EventStream</code> 这个异步可迭代原语承载流式与失败。</p>
 
-<p>它还示范了一种克制的工程品味：惰性加载把重 SDK 挡在启动之外，模型目录是生成物而非手写代码，重试分两层各管一段，公共入口不引入任何副作用。这些选择共同服务一个目标——让上层（Agent 循环）面对一个简单、统一、永不抛出的模型接口。</p>
+<p>v1.8.0 的它比旧版更宽：图像与分类器两条新产品线挂在同一根脊柱上，OAuth、缓存预热策略、遥测契约、延迟响应各就各位——但没有一条新增线引入新的抽象层级。克制的工程品味依旧：惰性加载把重 SDK 挡在启动之外，模型目录是带校验的生成物，重试分两层各管一段。</p>
+
+<p><strong>地基没有变宽，只是楼加盖了——这就是"统一层"扩展的正确姿势。</strong></p>
 
 <p>下一章，我们站上这个地基，看 Agent 循环如何消费 <code>StreamFn</code>、发出 <code>AgentEvent</code>、执行工具，并决定何时停止。</p>
 
@@ -421,32 +378,43 @@ export function isRetryableAssistantError(message: AssistantMessage): boolean</p
 <script src="common.js?v=__CACHE_BUST__"></script>
 <script>
 PB.fig("api-provider", function (d) {
-  d.group({ x: 40, y: 70, w: 340, h: 530, label: "Api（线缆协议，约 10 种）", tone: "accent", fill: d.theme.panel });
-  d.group({ x: 480, y: 70, w: 420, h: 530, label: "Provider（配置好的端点，约 38 个）", tone: "gold", fill: d.theme.panel });
+  d.group({ x: 40, y: 70, w: 340, h: 500, label: "Api（聊天线缆协议，10 种）", tone: "accent", fill: d.theme.panel });
+  d.group({ x: 480, y: 70, w: 420, h: 500, label: "Provider（配置好的端点，43 个）", tone: "gold", fill: d.theme.panel });
 
-  d.box({ id: "A1", x: 60, y: 115, w: 300, h: 50, title: "openai-completions", tone: "accent", titleSize: 13 });
-  d.box({ id: "A2", x: 60, y: 185, w: 300, h: 50, title: "openai-responses", tone: "accent", titleSize: 13 });
-  d.box({ id: "A3", x: 60, y: 255, w: 300, h: 50, title: "anthropic-messages", tone: "accent", titleSize: 13 });
-  d.box({ id: "A4", x: 60, y: 325, w: 300, h: 50, title: "google-generative-ai", tone: "accent", titleSize: 13 });
-  d.box({ id: "A5", x: 60, y: 395, w: 300, h: 50, title: "bedrock-converse-stream", tone: "accent", titleSize: 13 });
-  d.box({ id: "A6", x: 60, y: 465, w: 300, h: 50, title: "mistral-conversations", tone: "accent", titleSize: 13 });
-  d.box({ id: "A7", x: 60, y: 535, w: 300, h: 50, title: "...", tone: "accent", titleSize: 13 });
+  d.box({ id: "A1", x: 60, y: 110, w: 300, h: 46, title: "openai-completions", tone: "accent", titleSize: 13 });
+  d.box({ id: "A2", x: 60, y: 172, w: 300, h: 46, title: "openai-responses", tone: "accent", titleSize: 13 });
+  d.box({ id: "A3", x: 60, y: 234, w: 300, h: 46, title: "anthropic-messages", tone: "accent", titleSize: 13 });
+  d.box({ id: "A4", x: 60, y: 296, w: 300, h: 46, title: "google-generative-ai", tone: "accent", titleSize: 13 });
+  d.box({ id: "A5", x: 60, y: 358, w: 300, h: 46, title: "bedrock-converse-stream", tone: "accent", titleSize: 13 });
+  d.box({ id: "A6", x: 60, y: 420, w: 300, h: 46, title: "mistral-conversations", tone: "accent", titleSize: 13 });
+  d.box({ id: "A7", x: 60, y: 482, w: 300, h: 46, title: "...（另有 3 种图像、5 种分类器协议）", tone: "accent", titleSize: 11.5 });
 
-  d.box({ id: "P1", x: 500, y: 115, w: 380, h: 50, title: "openai", tone: "gold", titleSize: 13 });
-  d.box({ id: "P2", x: 500, y: 185, w: 380, h: 50, title: "openrouter", tone: "gold", titleSize: 13 });
-  d.box({ id: "P3", x: 500, y: 255, w: 380, h: 50, title: "groq", tone: "gold", titleSize: 13 });
-  d.box({ id: "P4", x: 500, y: 325, w: 380, h: 50, title: "together", tone: "gold", titleSize: 13 });
-  d.box({ id: "P5", x: 500, y: 395, w: 380, h: 50, title: "xai", tone: "gold", titleSize: 13 });
-  d.box({ id: "P6", x: 500, y: 465, w: 380, h: 50, title: "anthropic", tone: "gold", titleSize: 13 });
-  d.box({ id: "P7", x: 500, y: 535, w: 380, h: 50, title: "...", tone: "gold", titleSize: 13 });
+  d.box({ id: "P1", x: 500, y: 110, w: 380, h: 46, title: "openai", tone: "gold", titleSize: 13 });
+  d.box({ id: "P2", x: 500, y: 172, w: 380, h: 46, title: "openrouter", tone: "gold", titleSize: 13 });
+  d.box({ id: "P3", x: 500, y: 234, w: 380, h: 46, title: "groq", tone: "gold", titleSize: 13 });
+  d.box({ id: "P4", x: 500, y: 296, w: 380, h: 46, title: "together", tone: "gold", titleSize: 13 });
+  d.box({ id: "P5", x: 500, y: 358, w: 380, h: 46, title: "xai", tone: "gold", titleSize: 13 });
+  d.box({ id: "P6", x: 500, y: 420, w: 380, h: 46, title: "anthropic", tone: "gold", titleSize: 13 });
+  d.box({ id: "P7", x: 500, y: 482, w: 380, h: 46, title: "...", tone: "gold", titleSize: 13 });
 
   d.arrow("P1", "A1", { from: "left", to: "right" });
-  d.arrow("P1", [360, 204], { from: "left", to: "center" });
-  d.arrow("P2", [360, 124], { from: "left", to: "center" });
-  d.arrow("P3", [360, 148], { from: "left", to: "center" });
-  d.arrow("P4", [360, 156], { from: "left", to: "center" });
-  d.arrow("P5", [360, 216], { from: "left", to: "center" });
+  d.arrow("P1", [360, 188], { from: "left", to: "center" });
+  d.arrow("P2", [360, 118], { from: "left", to: "center" });
+  d.arrow("P3", [360, 142], { from: "left", to: "center" });
+  d.arrow("P4", [360, 150], { from: "left", to: "center" });
+  d.arrow("P5", [360, 208], { from: "left", to: "center" });
   d.arrow("P6", "A3", { from: "left", to: "right" });
+});
+
+PB.fig("catalog", function (d) {
+  d.box({ id: "src", x: 170, y: 30, w: 300, h: 92, title: "数据源（catalog/sources/）", lines: ["models.dev v2 目录", "OpenRouter · Vercel AI Gateway 模型接口"], tone: "slate", titleSize: 13, size: 11.5 });
+  d.box({ id: "gen", x: 170, y: 172, w: 300, h: 84, title: "catalog/generate.ts", lines: ["每提供商定义（catalog/providers/）", "+ 数据出入的人工修正"], tone: "accent", titleSize: 13, size: 11.5 });
+  d.box({ id: "art", x: 120, y: 306, w: 400, h: 92, title: "生成物（提交进仓库）", lines: ["providers/data/*.json + .manifest.json（哈希校验）", "models.generated.ts + 每提供商 *.models.ts"], tone: "teal", titleSize: 13, size: 11.5 });
+  d.box({ id: "rt", x: 120, y: 448, w: 400, h: 92, title: "运行时叠加", lines: ["models-store.ts 持久化动态模型", "coding-agent 从 pi.dev 拉取最新目录叠加"], tone: "violet", titleSize: 13, size: 11.5 });
+
+  d.arrow("src", "gen", { from: "bottom", to: "top" });
+  d.arrow("gen", "art", { from: "bottom", to: "top" });
+  d.arrow("art", "rt", { from: "bottom", to: "top", dashed: true, label: "离线用仓库数据，联网吃新数据" });
 });
 </script>
 </body>

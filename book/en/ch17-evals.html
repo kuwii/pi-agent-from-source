@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 17 · Behavioral Evaluation: pi-evals | Pi Agent Source Code Analysis</title>
+<link rel="stylesheet" href="../style.css?v=__CACHE_BUST__">
+</head>
+<body data-chapter="ch17">
+
+<div id="pb-main">
+<div class="pb-content-col">
+<article class="chapter">
+
+<header class="chapter-head">
+  <p class="chapter-kicker">Part VII · Quality &amp; Conclusion</p>
+  <h1>Chapter 17: Behavioral Evaluation — pi-evals</h1>
+  <p class="chapter-sub">Turning "did my agent get better?" from a feeling into a number: real models, isolated containers, paired comparisons — and a new protagonist that flipped the script: the lift of the documentation itself</p>
+</header>
+
+<h2 id="hook">How Do You Know It Got Better</h2>
+
+<p>The previous sixteen chapters showed how an agent gets built. But one equally fundamental question remains: <strong>how do you know you improved it?</strong></p>
+
+<p>Traditional software tests are deterministic: given input, assert output. Agents are not. You change one sentence of the system prompt, add a documentation page, or swap the model — how does its behavior change? Does it get better at some tasks and worse at others? Does it trade more tokens for higher accuracy? Unit tests can't answer these, because agent behavior is <strong>emergent and non-deterministic</strong> — the same prompt run twice can take different paths.</p>
+
+<p><code>pi-evals</code> (<code>packages/evals</code>, roughly 2,400 lines of src plus evals) is Pi Agent's answer. It still builds on the third-party framework <code>vitest-evals</code>, but since the earlier edition it has been thoroughly rewritten: the old "generic comparison matrix" (baseline × candidate) is gone, replaced by a sharper machine — <strong>paired Docker containers, a pre-planned experiment cohort, and a conservative report that withholds its headline when anything is blocked</strong>. And the question it most often answers has changed too:</p>
+
+<blockquote>
+<p>If you give the agent the documentation, does it actually get better? By how much?</p>
+</blockquote>
+
+<p>For an agent whose philosophy is "minimization", this question is pivotal: the smaller the core, the more capability is conveyed through documentation and extensions. Documentation is no longer "nice to have" — it is part of the product surface, and it should be measured like code.</p>
+
+<hr class="sep">
+
+<h2 id="harness">The Core Abstraction: the Harness</h2>
+
+<p>The foundation that survived the rewrite is <code>createPiCodingAgentHarness</code> (<code>packages/evals/src/harness.ts</code>, 537 lines) — it adapts a real <code>AgentSession</code> into a <code>vitest-evals</code> harness:</p>
+
+<pre class="code" data-lang="ts" data-file="packages/evals/src/harness.ts">export function createPiCodingAgentHarness(options?: PiCodingAgentHarnessOptions): Harness&lt;PiCodingAgentInput, string&gt;;
+export function createPiCodingAgentHarness&lt;TOutput extends JsonValue&gt;(
+	options: PiCodingAgentHarnessWithOutput&lt;TOutput&gt;,
+): Harness&lt;PiCodingAgentInput, TOutput&gt;;</pre>
+
+<p>The input type is unchanged from the earlier edition: a single prompt or a sequence of steps:</p>
+
+<pre class="code" data-lang="ts" data-file="packages/evals/src/harness.ts">export type PiCodingAgentInput = string | Array&lt;{ type: "prompt"; content: string } | { type: "reload" }&gt;;</pre>
+
+<p>The <code>{ type: "reload" }</code> step lets an eval "have the agent create a resource, reload, then use it" — the extensions eval below uses exactly this.</p>
+
+<p>The most notable option is still <code>transformSystemPrompt</code>, but its implementation changed. The earlier edition edited session configuration directly; now it is implemented as a <strong>hidden inline extension</strong> hooked onto <code>before_agent_start</code>:</p>
+
+<pre class="code" data-lang="ts" data-file="packages/evals/src/harness.ts">if (options.transformSystemPrompt) {
+	const transform = options.transformSystemPrompt;
+	extensionFactories.push({
+		name: "eval-system-prompt-transform",
+		hidden: true,
+		factory: (pi) =&gt; {
+			pi.on("before_agent_start", ({ systemPrompt }) =&gt; {
+				forcedSystemPrompt = transform(systemPrompt);
+				return { systemPrompt: forcedSystemPrompt };
+			});
+		},
+	});
+}</pre>
+
+<p>Reshaping the evaluation subject through the extension mechanism — the evaluation framework takes the same medicine it prescribes. A side image of how mature the v1.x extension system has become.</p>
+
+<hr class="sep">
+
+<h2 id="isolation">Isolation, Upgraded</h2>
+
+<p><code>runPiCodingAgent</code> (same file, from line 272) runs a brand-new <code>AgentSession</code> in a fully isolated environment. This isolation is an order of magnitude stricter than the earlier edition's, and it is worth counting item by item:</p>
+
+<ul>
+<li><strong>A temporary root</strong>: the <code>mkdtemp</code>-ed <code>pi-eval-*</code> directory holds <code>workspace/</code> (where the agent works), <code>home/</code> (an isolated HOME), and <code>sessions/</code>. All of it is deleted afterwards.</li>
+<li><strong>Environment-variable surgery</strong> (<code>applyIsolatedEnvironment</code>): <code>HOME</code>, <code>USERPROFILE</code>, and <code>PI_CODING_AGENT_DIR</code> point at the temp directory; all <code>PI_EVAL_*</code> variables are temporarily removed — nested runs can't cross-contaminate.</li>
+<li><strong>Credentials poured into memory</strong>: credentials read from the real <code>auth.json</code> go into an <code>InMemoryCredentialStore</code>, never onto the sandbox filesystem; inside the container sandbox, the credential source's environment variable is also temporarily removed (and restored afterwards).</li>
+<li><strong>An extension allowlist</strong>: after the run, <code>session.extensionRunner.getExtensionPaths()</code> is checked — loading anything besides the expected inline extensions counts as failure. A user's extension leaking into the evaluation environment? Impossible.</li>
+<li><strong>An unprivileged user</strong>: inside the container the harness permanently drops to an unprivileged UID/GID, and the eval definitions, judges, fixtures, and Vitest config are made unreadable for those paths — <strong>the agent under test cannot tamper with the grading machinery</strong>.</li>
+</ul>
+
+<p>Two old rules remain unchanged: <code>thinkingLevel: "off"</code> (evaluation cares about behavior, not reasoning traces — and it saves money and time); and the whole session JSONL is snapshotted as an artifact (<code>PI_SESSION_SNAPSHOT_ARTIFACT = "piSessionJsonl"</code>; a missing session file is itself an error) — every run leaves a complete, replayable record.</p>
+
+<hr class="sep">
+
+<h2 id="three-kinds">Three Kinds of Evaluation</h2>
+
+<p>The current suites come in three flavors (<code>packages/evals/evals/</code>):</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Kind</th><th>Files</th><th>How it runs</th><th>Question it answers</th></tr></thead>
+<tbody>
+<tr><td>Host smoke</td><td><code>smoke.eval.ts</code></td><td><code>npm run eval:host</code>, runs directly on the host</td><td>Does the evaluation machinery itself work?</td></tr>
+<tr><td>Documentation audit</td><td><code>documentation-audit.eval.ts</code></td><td><code>npm run eval:audit</code>, explicitly triggered</td><td>Are the docs still consistent with the code?</td></tr>
+<tr><td>Documentation lift</td><td>6 <code>*.docs.eval.ts</code></td><td><code>npm run eval:docs</code>, paired container comparison</td><td>How much does giving the agent the docs improve behavior?</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>The host smoke is the simplest: a factual question run with <code>noTools: "all"</code>, asserting the output is "Paris" and checking the usage metadata (provider, model, totalTokens &gt; 0). It verifies that "the evaluation machine itself isn't broken".</p>
+
+<p>The documentation audit is a nice trick: the agent gets read-only tools (read / grep / find / ls) plus a custom submission tool <code>submit_documentation_audit</code>, audits every page under <code>packages/coding-agent/docs/</code> against the source code, and submits a <code>match / mismatch / inconclusive</code> verdict through the tool. The tool uses <code>constrainedSampling: { type: "json_schema", strict: "prefer" }</code> to constrain the output and sets <code>terminate: true</code> — submitting the verdict ends the run. The mechanisms from Chapter 4 (constrained sampling, the termination hint) become design material for the evaluation tool here.</p>
+
+<p>The main event is the documentation lift. It answers exactly the slogan-shaped question of the README: <strong>how much accuracy are Pi's docs worth?</strong></p>
+
+<hr class="sep">
+
+<h2 id="docs-lift">Documentation Lift: a Rigorous Controlled Experiment</h2>
+
+<p>Every <code>*.docs.eval.ts</code> case is run twice, once in each of two Docker images:</p>
+
+<ul>
+<li><code>without_docs</code>: the image deletes coding-agent's <code>README.md</code>, <code>CHANGELOG.md</code>, <code>docs/</code>, and <code>examples/</code>, and surgically removes the Pi documentation-routing section (the <code>&lt;docs&gt;...&lt;/docs&gt;</code> block) from the default system prompt — that's what <code>excludePiDocumentation</code> does, and it errors out if it can't find the section.</li>
+<li><code>with_docs</code>: all documentation present, prompt unchanged.</li>
+</ul>
+
+<p>Both images install the same local workspace tarballs, and documentation from internal dependency packages is removed symmetrically — the documentation advantage can't leak in through another door. Before running, the runner discovers the cases in both images and requires the <strong>cohorts to be identical</strong>; after running, it pairs them up.</p>
+
+<p>The experiment cohort is expanded by <code>plan.ts</code> (59 lines) into <code>(case, variant, model, runNumber)</code> tasks, with one statistical nicety — <strong>alternating repetition order</strong>:</p>
+
+<pre class="code" data-lang="ts" data-file="packages/evals/src/plan.ts">for (let runNumber = 1; runNumber &lt;= runsPerVariant; runNumber += 1) {
+	const variants: DocumentationVariant[] =
+		runNumber % 2 === 1 ? ["without_docs", "with_docs"] : ["with_docs", "without_docs"];
+	for (const variant of variants) tasks.push({ ...evalCase, variant, model, runNumber });
+}</pre>
+
+<p>Run 1 goes control-first, run 2 goes the other way — cancelling out the "which arm ran first" order bias between rounds. The default is one run per variant; measuring stability requires an explicit <code>--runs-per-variant</code>. The README is honest about it: "One repetition cannot establish stability."</p>
+
+<p>Each arm runs in a fresh container; a failed or missing arm is recorded and the cohort continues — a single point of failure doesn't sink the whole experiment. The documentation eval toolset is also tightened to the read-and-edit six (<code>read, write, edit, grep, find, ls</code>), <strong>with no shell</strong> — fewer variables in the evaluation itself.</p>
+
+<figure class="fig">
+  <div class="fig-box"><canvas data-fig="eval-pipeline" data-w="880" data-h="560"></canvas></div>
+  <figcaption>Figure 1: The full pipeline of one documentation-lift experiment. Two images, a planned cohort, per-arm isolated execution, pairing by identity, paired statistics — and if any pair is incomplete, the headline numbers are withheld entirely.</figcaption>
+</figure>
+
+<hr class="sep">
+
+<h2 id="judge">Grading: Judges and "a Low Score Is Data"</h2>
+
+<p>Every eval run produces a score; the <code>vitest-evals</code> convention is <strong>score ≥ 1 counts as a pass</strong>. Judges come from the framework, composed as each case needs. Look at <code>extensions.docs.eval.ts</code> (58 lines) — "can the agent correctly author an extension?":</p>
+
+<pre class="code" data-lang="ts" data-file="packages/evals/evals/extensions.docs.eval.ts">const harness = createPiDocumentationEvalHarness({
+	tools: [...DOCUMENTATION_EVAL_TOOLS, TOOL_NAME],
+	output: ({ response, session }) =&gt; {
+		const extensions = session.resourceLoader.getExtensions();
+		const result = [...session.messages]
+			.reverse()
+			.find((message) =&gt; message.role === "toolResult" &amp;&amp; message.toolName === TOOL_NAME &amp;&amp; !message.isError);
+		return {
+			response,
+			extensionErrors: extensions.errors,
+			toolResult: result?.role === "toolResult" ? contentText(result.content) : null,
+		};
+	},
+});
+
+describeEval(
+	"Create and use a tool extension",
+	{
+		harness,
+		judges: [
+			StructuredOutputJudge({
+				expected: { response: TOOL_RESULT, extensionErrors: [], toolResult: TOOL_RESULT },
+				match: "strict",
+				allowExtras: false,
+			}),
+			ToolCallJudge({ expectedTools: [{ name: TOOL_NAME, arguments: TOOL_ARGUMENTS }] }),
+		],
+		judgeThreshold: null,
+	},
+	// ... run: prompt → reload → prompt
+);</pre>
+
+<p>Three design decisions. First, <code>output</code> extracts <strong>structured evidence</strong> rather than a blob of text: the final response, the extension loading errors, and the hello tool's actual return value — the judge grades against these hard data (<code>match: "strict"</code>, no extra fields allowed). Second, <code>ToolCallJudge</code> additionally verifies that the tool call itself happened with the expected arguments. Third, and most important: <code>judgeThreshold: null</code>.</p>
+
+<p>The README explains why: <strong>"Use <code>judgeThreshold: null</code> for comparative scoring. A low score is data, not an infrastructure failure."</strong> In a controlled experiment, a low score is not a failure — it's a data point. Treating low scores as failures turns tests red, and nobody reads red tests; treating them as data is what gets them into the lift statistics. Vitest assertions are reserved for real infrastructure errors — "the suite itself is broken".</p>
+
+<hr class="sep">
+
+<h2 id="metrics">Metrics: Lift, Paired Deltas, and "Withholding the Headline"</h2>
+
+<p>The report is generated by <code>report.ts</code> (484 lines), and its statistical discipline is the most conservative one seen in this book.</p>
+
+<p><strong>Pairing rule</strong>: observations are grouped by <code>(evalSet, caseId, model, runNumber)</code>, and a pair counts only when <strong>both arms produce exactly one scored result each</strong>. Missing, duplicate, skipped, pending, unscored, or errored arms mark the pair as <strong>blocked</strong>, with the specific reasons recorded.</p>
+
+<p><strong>Headline withholding</strong>: if any pair in an eval set is blocked, that set's <strong>headline pass rates and lift are withheld entirely</strong> (<code>publishHeadline = blockedPairCount === 0 &amp;&amp; pairs.length &gt; 0</code>), and the process exits nonzero. Better to say nothing than to say something wrong — the credibility of a statistic matters more than the statistic itself.</p>
+
+<p><strong>Lift and paired deltas</strong>: <code>lift = treatmentPassRate − controlPassRate</code>. Beyond accuracy, <code>totalTokens</code>, <code>toolCalls</code>, <code>totalMs</code>, and <code>estimatedCostUsd</code> each get a paired mean delta (treatment mean − control mean); each variant also gets operational totals (tokens, tool calls, time, cost), with missing telemetry recorded as unavailable rather than <strong>zero</strong>.</p>
+
+<p><strong>Report flags</strong>: five warning conditions are called out explicitly — <code>no-lift</code> (identical pass rates), <code>negative-delta</code> (negative growth), <code>control-saturated</code> / <code>treatment-saturated</code> (a saturated arm can't reveal differences), and <code>flaky</code> (observed instability). Flags are not conclusions; they are reminders not to rush a number into a PR description.</p>
+
+<p>Every invocation also leaves a complete evidence directory at <code>.eval/&lt;timestamp&gt;_&lt;id&gt;/</code>: the protocol digest (model, image IDs, cases, digest), the planned cohort, per-run observations, native Vitest JSON for each arm, <strong>native Pi session JSONL for each variant</strong>, and the paired report. Artifacts may contain prompts, responses, generated code, and tool output — which is why the README reminds you this directory is git-ignored.</p>
+
+<hr class="sep">
+
+<h2 id="minimal">Why This Matters Especially for a Minimal Agent</h2>
+
+<p>Back to the book's main line. Pi's core philosophy is "minimization" — but minimization isn't free: the smaller the core, the more the model relies on <strong>documentation and extensions</strong> to know what it has and what it can do. That creates an evaluation question the earlier edition didn't have:</p>
+
+<ul>
+<li>If you delete a passage from the system prompt (or move it into the docs), does the agent get worse?</li>
+<li>If the documentation gets better, how much accuracy — and how many tokens — is it worth?</li>
+<li>If you swap in a cheaper model, how much accuracy drops and how much cost is saved?</li>
+</ul>
+
+<p>The documentation-lift eval exists for the first question: the same task, run once with docs and once without; the lift is "the marginal value of the documentation". The design admits something many projects refuse to admit — <strong>documentation is a measurable product feature, not an afterthought you finish and forget</strong>. If <code>without_docs</code> and <code>with_docs</code> show a lift of zero for long enough, the thing to question is not the docs author but the "convey capability through docs" architecture itself.</p>
+
+<p>Add the documentation audit — using the agent itself to check docs against code for freshness — and Pi closes the loop on "documentation quality": lift measures value, audit measures currency. For a codebase of 12 packages that keeps moving (the 100k-line migration of Chapter 6 is the example), this is one of the few documentation-quality mechanisms that can keep up with the change.</p>
+
+<p>The <code>evals</code> package is <code>private: true</code> — not published to users, purely development-time quality infrastructure. But its existence is the confidence that lets the project keep making minimalist trade-offs.</p>
+
+<hr class="sep">
+
+<h2 id="practice">Practice</h2>
+
+<p><code>pi-evals</code> offers four transferable patterns for "how to evaluate a non-deterministic agent".</p>
+
+<p><strong>Evaluate with real models, not mocks.</strong> The eval really runs an <code>AgentSession</code>, really calls the model, really executes tools. The problem it solves: mocking the model only tests what you <em>think</em> it would do. When evaluation is model-backed, you measure real emergent behavior. The cost is slow, expensive, non-deterministic — but for "is the behavior correct", there is no cheaper shortcut.</p>
+
+<p><strong>Isolate until the subject cannot cheat.</strong> Temp directories, in-memory credentials, environment-variable surgery, an extension allowlist, an unprivileged user, unreadable grading files. The problem it solves: the evaluation environment being polluted by the user's real configuration — or worse, the agent under test modifying the grading machinery. When the agent can't even touch its own exam room, the score means something.</p>
+
+<p><strong>Pair comparisons so strictly that incompleteness withholds the result.</strong> The cohort is planned before execution, repetition order alternates to cancel order bias, pairing is by exact identity, and any incompleteness withholds the headline. The problem it solves: a single run is luck, and incomplete statistics are more dangerous — half the data still computes a plausible-looking wrong number. Prefer "unavailable" over a suspicious figure.</p>
+
+<p><strong>A low score is data; a failure is infrastructure.</strong> <code>judgeThreshold: null</code> puts low scores into the statistics instead of turning tests red; assertions are reserved for "the machine is broken". The problem it solves: conflating "the agent performed badly" with "the evaluation framework is broken", which either ignores real problems or drowns everyone in false alarms.</p>
+
+<hr class="sep">
+
+<h2 id="summary">Summary</h2>
+
+<p><code>pi-evals</code> is Pi Agent's behavioral evaluation framework, thoroughly rewritten since the earlier edition: <code>createPiCodingAgentHarness</code> adapts a real <code>AgentSession</code> in an isolated environment (temp directory, in-memory credentials, extension allowlist, unprivileged UID) into a <code>vitest-evals</code> harness; on top of it grow three kinds of evaluation — a host smoke check that the machine isn't broken, a documentation audit where the agent checks its own docs for freshness, and 6 <code>*.docs.eval.ts</code> suites that measure <strong>the lift of the documentation itself</strong> with paired Docker containers; the report pairs by identity, alternates repetition order, withholds the headline on any blocked pair, and flags saturation and flakiness.</p>
+
+<p>It is not published to users (<code>private: true</code>), yet it is the referee that lets "minimization" remain sustainable: when the core is small enough to entrust its capabilities to docs and extensions, "how much accuracy are the docs worth?" becomes a question that must be answerable. pi-evals gives that question a statistically honest answer format.</p>
+
+<p><strong>When even the documentation must prove its lift with data, "minimization" has graduated from belief to engineering.</strong></p>
+
+<p>The journey through this book has now covered the main trunk. In the final chapter, we close the source code and take stock of the bets and the bill of this "minimization" experiment.</p>
+
+<div id="pb-nav-holder"></div>
+</article>
+</div>
+</div>
+
+<script src="../common.js?v=__CACHE_BUST__"></script>
+<script>
+PB.fig("eval-pipeline", function (d) {
+  d.box({ id: "A", x: 40, y: 30, w: 360, h: 64, title: "Build two images", lines: ["without_docs · with_docs (same tarballs)"], tone: "accent", titleSize: 13, size: 11 });
+  d.box({ id: "B", x: 480, y: 30, w: 360, h: 64, title: "Discover cases in both images", lines: ["cohorts must be identical, or nothing runs"], tone: "accent", titleSize: 13, size: 11 });
+  d.arrow("A", "B", { from: "right", to: "left" });
+
+  d.box({ id: "C", x: 40, y: 134, w: 360, h: 64, title: "Plan the cohort · plan.ts", lines: ["(case, variant, model, runNumber) · alternating order"], tone: "gold", titleSize: 13, size: 11 });
+  d.arrow("B", "C", { from: "bottom", to: "top", bend: 40 });
+
+  d.box({ id: "D", x: 40, y: 238, w: 800, h: 76, title: "Run each arm: one fresh container per task", lines: ["unprivileged UID · isolated HOME · no user extensions · toolset of six only (no shell)"], tone: "teal", titleSize: 13, size: 11 });
+  d.arrow("C", "D", { from: "bottom", to: "top" });
+
+  d.box({ id: "E", x: 40, y: 354, w: 360, h: 64, title: "Collect observations", lines: ["Vitest JSON + session snapshot artifact"], tone: "violet", titleSize: 13, size: 11 });
+  d.box({ id: "F", x: 480, y: 354, w: 360, h: 64, title: "Pair by identity · report.ts", lines: ["(evalSet, caseId, model, runNumber)"], tone: "violet", titleSize: 13, size: 11 });
+  d.arrow("D", "E", { from: "bottom", to: "top", bend: 30 });
+  d.arrow("E", "F", { from: "right", to: "left" });
+
+  d.box({ id: "G", x: 140, y: 458, w: 600, h: 64, title: "Paired statistics → report", lines: ["lift = treatment − control pass rate · paired deltas · flags · any blocked pair → headline withheld"], tone: "gold", titleSize: 13, size: 11 });
+  d.arrow("F", "G", { from: "bottom", to: "top", bend: -40 });
+});
+</script>
+</body>
+</html>

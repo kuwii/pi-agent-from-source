@@ -31,18 +31,19 @@
         { file: "ch03-agent-loop.html", no: "03", title: "Agent Loop：两层嵌套循环", part: "第二部分 · Agent 核心" },
         { file: "ch04-tools.html", no: "04", title: "工具系统：从定义到执行", part: "第二部分 · Agent 核心" },
         { file: "ch05-state-and-session-tree.html", no: "05", title: "状态、消息与会话树", part: "第二部分 · Agent 核心" },
-        { file: "ch06-harness.html", no: "06", title: "AgentHarness：可持久化的编排器", part: "第三部分 · 持久化编排" },
+        { file: "ch06-harness.html", no: "06", title: "从 AgentHarness 到 pi-durable：持久化编排的迁徙", part: "第三部分 · 持久化编排" },
         { file: "ch07-compaction.html", no: "07", title: "上下文压缩与分支摘要", part: "第三部分 · 持久化编排" },
         { file: "ch08-bootstrap.html", no: "08", title: "启动流水线：从 cli.ts 到模式分发", part: "第四部分 · 编码 Agent 产品" },
         { file: "ch09-agent-session.html", no: "09", title: "AgentSession：中央编排器", part: "第四部分 · 编码 Agent 产品" },
         { file: "ch10-system-prompt.html", no: "10", title: "系统提示词与资源装配", part: "第四部分 · 编码 Agent 产品" },
-        { file: "ch11-modes.html", no: "11", title: "三种运行模式", part: "第四部分 · 编码 Agent 产品" },
+        { file: "ch11-modes.html", no: "11", title: "运行模式：交互、打印、JSON 与 RPC", part: "第四部分 · 编码 Agent 产品" },
         { file: "ch12-tui-rendering.html", no: "12", title: "pi-tui：自研渲染器", part: "第五部分 · 终端界面" },
         { file: "ch13-input-and-editor.html", no: "13", title: "输入、按键与编辑器", part: "第五部分 · 终端界面" },
         { file: "ch14-extensions.html", no: "14", title: "扩展系统：最小化核心的延伸", part: "第六部分 · 扩展与连接" },
-        { file: "ch15-remote.html", no: "15", title: "远程控制：守护进程、RPC 与协议", part: "第六部分 · 扩展与连接" },
-        { file: "ch16-evals.html", no: "16", title: "行为评估：pi-evals", part: "第七部分 · 质量与结语" },
-        { file: "ch17-epilogue.html", no: "17", title: "结语：最小化的赌注", part: "第七部分 · 质量与结语" }
+        { file: "ch15-mcp.html", no: "15", title: "MCP：那个曾经「不做」的协议", part: "第六部分 · 扩展与连接" },
+        { file: "ch16-codemode.html", no: "16", title: "Codemode：当工具变成一门编程语言", part: "第六部分 · 扩展与连接" },
+        { file: "ch17-evals.html", no: "17", title: "行为评估：pi-evals", part: "第七部分 · 质量与结语" },
+        { file: "ch18-epilogue.html", no: "18", title: "结语：最小化的赌注", part: "第七部分 · 质量与结语" }
       ]
     },
     en: {
@@ -55,18 +56,19 @@
         { file: "ch03-agent-loop.html", no: "03", title: "Agent Loop: Two Nested Loops", part: "Part II · Agent Core" },
         { file: "ch04-tools.html", no: "04", title: "The Tool System: From Definition to Execution", part: "Part II · Agent Core" },
         { file: "ch05-state-and-session-tree.html", no: "05", title: "State, Messages, and the Session Tree", part: "Part II · Agent Core" },
-        { file: "ch06-harness.html", no: "06", title: "AgentHarness: A Persistable Orchestrator", part: "Part III · Persistent Orchestration" },
+        { file: "ch06-harness.html", no: "06", title: "From AgentHarness to pi-durable: The Migration of Persistent Orchestration", part: "Part III · Persistent Orchestration" },
         { file: "ch07-compaction.html", no: "07", title: "Context Compaction and Branch Summaries", part: "Part III · Persistent Orchestration" },
         { file: "ch08-bootstrap.html", no: "08", title: "The Bootstrap Pipeline: From cli.ts to Mode Dispatch", part: "Part IV · Coding Agent Product" },
         { file: "ch09-agent-session.html", no: "09", title: "AgentSession: The Central Orchestrator", part: "Part IV · Coding Agent Product" },
         { file: "ch10-system-prompt.html", no: "10", title: "System Prompts and Resource Assembly", part: "Part IV · Coding Agent Product" },
-        { file: "ch11-modes.html", no: "11", title: "Three Operating Modes", part: "Part IV · Coding Agent Product" },
+        { file: "ch11-modes.html", no: "11", title: "Operating Modes: Interactive, Print, JSON, and RPC", part: "Part IV · Coding Agent Product" },
         { file: "ch12-tui-rendering.html", no: "12", title: "pi-tui: A Homegrown Renderer", part: "Part V · Terminal UI" },
         { file: "ch13-input-and-editor.html", no: "13", title: "Input, Keybindings, and the Editor", part: "Part V · Terminal UI" },
         { file: "ch14-extensions.html", no: "14", title: "The Extension System: Extending the Minimal Core", part: "Part VI · Extensions & Connectivity" },
-        { file: "ch15-remote.html", no: "15", title: "Remote Control: Daemon, RPC, and Protocols", part: "Part VI · Extensions & Connectivity" },
-        { file: "ch16-evals.html", no: "16", title: "Behavioral Evaluation: pi-evals", part: "Part VII · Quality & Conclusion" },
-        { file: "ch17-epilogue.html", no: "17", title: "Epilogue: The Minimalist Bet", part: "Part VII · Quality & Conclusion" }
+        { file: "ch15-mcp.html", no: "15", title: "MCP: The Protocol We Once Refused", part: "Part VI · Extensions & Connectivity" },
+        { file: "ch16-codemode.html", no: "16", title: "Codemode: When Tools Become a Programming Language", part: "Part VI · Extensions & Connectivity" },
+        { file: "ch17-evals.html", no: "17", title: "Behavioral Evaluation: pi-evals", part: "Part VII · Quality & Conclusion" },
+        { file: "ch18-epilogue.html", no: "18", title: "Epilogue: The Minimalist Bet", part: "Part VII · Quality & Conclusion" }
       ]
     }
   };

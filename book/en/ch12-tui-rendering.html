@@ -15,258 +15,209 @@
 <header class="chapter-head">
   <p class="chapter-kicker">Part V · Terminal UI</p>
   <h1>Chapter 12: pi-tui — A Homegrown Renderer</h1>
-  <p class="chapter-sub">Bringing rendering back to "lines + ANSI": components output string arrays, the renderer compares line by line and writes only what changed — a homegrown, flicker-free, scrollable terminal renderer</p>
+  <p class="chapter-sub">Rendering reduced to "lines + ANSI": components output arrays of strings, the renderer compares line by line and writes only what changed — a homegrown, flicker-free, scrollable terminal renderer, now with native acceleration and a color system</p>
 </header>
 
 <h2 id="unusual">An Unusual Decision</h2>
 
-<p>Chapter 11's interactive mode renders <code>AgentSessionEvent</code> onto the terminal screen. Underneath those screens is <code>pi-tui</code> (<code>packages/tui</code>) — Pi Agent's terminal UI library.</p>
+<p>Chapter 11's interactive mode renders <code>AgentSessionEvent</code>s into terminal screens. Underneath those screens is <code>pi-tui</code> (<code>packages/tui</code>) — Pi's terminal UI library, now roughly 14,400 lines of source with native modules for three platforms.</p>
 
-<p>One unusual decision deserves to be stated up front: <strong><code>pi-tui</code> is not based on React/Ink.</strong> No virtual DOM, no JSX, no reconciler. In an era where "terminal UI" is nearly synonymous with Ink, Pi Agent wrote a renderer from scratch.</p>
+<p>One unusual decision deserves stating up front: <strong><code>pi-tui</code> is not built on React/Ink.</strong> No virtual DOM, no JSX, no reconciler. In an era when "terminal UI" is practically synonymous with Ink, Pi wrote a renderer from scratch.</p>
 
-<p>Why? Because Pi Agent's needs are in fundamental tension with Ink's model. Ink models the terminal as a fixed-height viewport and diffs a virtual DOM. But a coding agent's output is a <strong>streaming, ever-growing document</strong> — assistant replies pour out line by line, tool results get appended chunk by chunk, and the user needs to scroll up to review. Ink's "fixed viewport + full recompute" model flickers in this scenario and loses scroll history. What Pi Agent wants is "to write the ever-growing document efficiently into the terminal's scrollback buffer, rewriting only the lines that changed."</p>
+<p>Why? Because a coding agent's output is a <strong>streaming, ever-growing document</strong> — assistant replies pour out line by line, tool results append segment by segment, and the user needs to scroll back up. Ink's "fixed viewport + virtual-DOM diff" model flickers in this scenario and loses scroll history. What Pi wanted was "write the ever-growing document efficiently into the terminal's scrollback buffer, rewriting only the changed lines."</p>
 
-<p>So <code>pi-tui</code>'s core model is almost naively simple: <strong>components render into arrays of strings, and the renderer compares line by line, writing only what changed.</strong> This chapter dissects that model and shows how, with very little abstraction, it achieves flicker-free, scrollable terminal rendering with image and IME support.</p>
+<p>So <code>pi-tui</code>'s core model is simple to the point of naivety: <strong>components render into arrays of strings; the renderer compares line by line and writes only what changed.</strong> v1.x has grown plenty on this plain foundation — a fullscreen viewport, application-owned scrolling, a search panel, OKLCH colors, a native clipboard — but the foundation is still the same foundation. This chapter takes it apart.</p>
 
 <hr class="sep">
 
-<h2 id="contract">The Component Contract: <code>render(width) =&gt; string[]</code></h2>
+<h2 id="contract">The Component Contract: <code>render(width) =&gt; readonly string[]</code></h2>
 
-<p><code>pi-tui</code> components are not React functions but an interface (<code>packages/tui/src/tui.ts</code>):</p>
+<p>A <code>pi-tui</code> component is not a React function but an interface (<code>packages/tui/src/tui.ts</code>):</p>
 
 <pre class="code" data-lang="ts" data-file="packages/tui/src/tui.ts">export interface Component {
-	/** 把组件渲染成给定视口宽度下的若干行 */
-	render(width: number): string[];
-	/** 获得焦点时的键盘输入处理（可选） */
+	/** Render the component to lines for the given viewport width.
+	 *  Components may return a cached array: callers must not modify it. */
+	render(width: number): readonly string[];
+
+	/** Optional handler for keyboard input when component has focus. */
 	handleInput?(data: string): void;
-	/** 是否接收按键释放事件（Kitty 协议），默认 false */
+
+	/** Optional normalized mouse handler. */
+	handleMouse?(event: TuiMouseEvent): TuiMouseEventResult | undefined;
+
+	/** If true, component receives key release events (Kitty protocol). Default is false. */
 	wantsKeyRelease?: boolean;
-	/** 使缓存的渲染状态失效（主题变更等） */
+
+	/** If true while focused, fullscreen viewport keys go to this component
+	 *  instead of scrolling the transcript. Default is false. */
+	capturesViewportInput?: boolean;
+
+	/** Invalidate any cached rendering state. */
 	invalidate(): void;
 }</pre>
 
-<p>The core is <code>render(width): string[]</code> — given a width, return an array of strings, one per line (possibly containing ANSI escape sequences). This is <strong>pull-based</strong> rendering: the renderer actively calls the component's <code>render</code>, and the component decides how many lines to emit based on its own content. There is no retained scene graph for the renderer to walk and lay out — components produce their own lines.</p>
+<p>The core is still <code>render(width)</code> — given a width, return an array of strings, one per line (possibly containing ANSI escape sequences). Two signature changes in v1.x are worth noting: the return type tightened to <code>readonly string[]</code>, with a comment stating plainly that "components may return a cached array: callers must not modify it" — caching is on the critical path of render performance, and the contract protects it; the new <code>handleMouse</code> and <code>capturesViewportInput</code> serve fullscreen mode (detailed below).</p>
 
-<p>The benefit of this contract is a mental model that hugs the terminal: the terminal is "lines + ANSI," and a component's output is also "lines + ANSI." There is no virtual-DOM layer of translation in between. The cost is that each component must handle its own wrapping, truncation, and caching — but that logic is inherently component-specific anyway.</p>
+<p>This is <strong>pull-based</strong> rendering: the renderer actively calls the component's <code>render</code>, and the component decides how many lines to output. There is no scene graph for the renderer to traverse. The benefit is a mental model that hugs the terminal: the terminal is "lines + ANSI," and so is the component's output, with no virtual-DOM translation layer in between. The cost is that each component manages its own wrapping, truncation, and caching — but that logic is component-specific anyway.</p>
 
-<p>Focusable components implement <code>Focusable</code>:</p>
-
-<pre class="code" data-lang="ts" data-file="packages/tui/src/tui.ts">export interface Focusable {
-	focused: boolean; // TUI 在焦点变化时设置
-}</pre>
-
-<p>A focused component emits a zero-width <code>CURSOR_MARKER</code> at its logical cursor position within its <code>render</code> output:</p>
+<p>Focusable components implement <code>Focusable</code> and emit a zero-width marker at the logical cursor position:</p>
 
 <pre class="code" data-lang="ts" data-file="packages/tui/src/tui.ts">export const CURSOR_MARKER = "\x1b_pi:c\x07"; // 零宽 APC 序列</pre>
 
-<p>The renderer later finds this marker, computes the visual column, strips it, and moves the hardware cursor there — so the IME candidate window can position itself correctly. This zero-width marker is a neat design: the component doesn't need to know the hardware cursor exists; it just says "here is where my cursor is," and the renderer aligns the hardware cursor to it.</p>
+<p>The renderer finds the marker, computes the visual column, strips it, and moves the hardware cursor there — so IME candidate windows position correctly. The component does not need to know the hardware cursor exists; it just "marks where my cursor is."</p>
 
 <hr class="sep">
 
-<h2 id="container">Composition: <code>Container</code> and the Component Catalog</h2>
+<h2 id="container">Composition and the Component Catalog</h2>
 
-<p>Components compose through <code>Container</code> (<code>packages/tui/src/tui.ts</code>):</p>
-
-<pre class="code" data-lang="ts" data-file="packages/tui/src/tui.ts">export class Container implements Component {
-	children: Component[] = [];
-	addChild(component: Component): void;
-	removeChild(component: Component): void;
-	clear(): void;
-	invalidate(): void;
-	render(width: number): string[]; // 垂直拼接所有子组件的行
-}</pre>
-
-<p><code>Container.render</code> simply calls each child's <code>render(width)</code> in turn and concatenates the results vertically. It's the most primitive layout — stacking top to bottom.</p>
-
-<p>On top of that, <code>pi-tui</code> provides a component catalog (<code>packages/tui/src/components/</code>):</p>
+<p>Components compose through <code>Container</code>: <code>render(width)</code> calls each child in turn and concatenates the results vertically — the most naive stacking layout. On top of that sits the component catalog (<code>src/components/</code>, 18 files):</p>
 
 <div class="table-wrap">
 <table>
 <thead><tr><th>Component</th><th>Responsibility</th></tr></thead>
 <tbody>
-<tr><td><code>Text</code></td><td>Multi-line wrapping text, cached by <code>(text, width)</code></td></tr>
-<tr><td><code>TruncatedText</code></td><td>Single-line truncated text</td></tr>
-<tr><td><code>Spacer</code></td><td>N blank lines</td></tr>
-<tr><td><code>Box</code></td><td>Adds padding and background to children</td></tr>
-<tr><td><code>Image</code></td><td>Kitty/iTerm2 inline images with text fallback</td></tr>
-<tr><td><code>Loader</code> / <code>CancellableLoader</code></td><td>Spinner animation (the latter supports AbortSignal + Esc)</td></tr>
-<tr><td><code>Markdown</code></td><td>Renders Markdown with the bundled <code>marked</code></td></tr>
-<tr><td><code>Input</code></td><td>Single-line input</td></tr>
-<tr><td><code>Editor</code></td><td>Heavyweight multi-line editor (about 2,352 lines; detailed in Chapter 13)</td></tr>
-<tr><td><code>SelectList</code> / <code>SettingsList</code></td><td>Interactive lists</td></tr>
-<tr><td><code>VStack</code> / <code>HStack</code> / <code>ScrollView</code></td><td>Layout containers</td></tr>
+<tr><td><code>Text</code> / <code>TruncatedText</code></td><td>multi-line wrapping text (ANSI-aware, cached by <code>(text, width)</code>) / single-line truncated text</td></tr>
+<tr><td><code>Spacer</code> / <code>Box</code></td><td>N blank lines / padding and background around children</td></tr>
+<tr><td><code>Image</code></td><td>Kitty/iTerm2 inline images with text fallback (<code>terminal-image.ts</code>, 848 lines)</td></tr>
+<tr><td><code>Loader</code> / <code>CancellableLoader</code></td><td>spinner animation (the latter supports AbortSignal + Esc)</td></tr>
+<tr><td><code>Markdown</code></td><td>Markdown rendering (1,175 lines, with code highlighting and Mermaid hooks)</td></tr>
+<tr><td><code>Input</code> / <code>Editor</code></td><td>single-line input / heavyweight multi-line editor (2,501 lines, detailed in Chapter 13)</td></tr>
+<tr><td><code>SelectList</code> / <code>SettingsList</code></td><td>interactive lists</td></tr>
+<tr><td><code>VStack</code> / <code>HStack</code> / <code>ScrollView</code></td><td>layout containers (dual personality, see below)</td></tr>
+<tr><td><code>MouseRegion</code></td><td>a transparent layer mapping rectangular regions to mouse events</td></tr>
 </tbody>
 </table>
 </div>
 
-<p>Each component is a <code>Component</code> implementation that manages its own wrapping, truncation, and caching. <code>Text</code> uses <code>wrapTextWithAnsi</code> for ANSI-aware wrapping (it never miscounts width because of escape sequences) and caches by <code>(text, width)</code> — the same text at the same width is not recomputed.</p>
+<p>Two supporting modules live outside the catalog: <code>autocomplete.ts</code> (859 lines, the completion engine for file paths and slash commands) and <code>latex.ts</code> (mapping LaTeX symbols to terminal-displayable Unicode — α, β, ∑ drawn straight into the text stream).</p>
 
 <hr class="sep">
 
-<h2 id="renderers">Renderers: One Interface, Two Implementations</h2>
+<h2 id="renderers">The Renderers: One Interface, Two Implementations</h2>
 
-<p><code>TUI</code> is the interface consumers see (<code>packages/tui/src/tui.ts</code>): <code>addChild</code>, <code>setFocus</code>, <code>showOverlay</code>/<code>hideOverlay</code>, <code>start</code>/<code>stop</code>, <code>requestRender</code>, <code>addInputListener</code>. It has an abstract base class <code>TuiBase</code> that leaves one abstract method:</p>
-
-<pre class="code" data-lang="ts" data-file="packages/tui/src/tui.ts">export abstract class TuiBase extends Container implements TUI {
-	protected abstract doRender(): void;
-	// 焦点、overlay、输入监听、帧调度、终端查询
-}</pre>
-
-<p><code>doRender()</code> is the concrete "write the current frame to the terminal" implementation, provided by each of two subclasses:</p>
+<p>The <code>TUI</code> interface is the contract consumers face: <code>addChild</code>, <code>setFocus</code>, <code>showOverlay</code>/<code>hideOverlay</code>, <code>start</code>/<code>stop</code>, <code>requestRender</code>, <code>addInputListener</code>, terminal queries. The abstract base <code>TuiBase</code> carries the shared machinery and leaves one abstract method, <code>doRender()</code>, implemented by two subclasses:</p>
 
 <figure class="fig">
-  <div class="fig-box"><canvas data-fig="tui-hierarchy" data-w="760" data-h="430"></canvas></div>
-  <figcaption>Figure 1: The class hierarchy of the <code>TUI</code> interface. <code>TuiBase</code> carries the shared machinery — focus, overlays, frame scheduling; the two subclasses each implement <code>doRender</code> — the main screen writes the scrollback buffer, the alt screen writes a fixed viewport.</figcaption>
+  <div class="fig-box"><canvas data-fig="tui-hierarchy" data-w="760" data-h="450"></canvas></div>
+  <figcaption>Figure 1: The class hierarchy of the <code>TUI</code> interface. <code>TuiBase</code> carries focus, overlays, and frame scheduling; the two subclasses each implement <code>doRender</code> — the main screen writes the scrollback buffer, the alt screen writes a fixed viewport. As of v1.x, coding-agent defaults to the alt screen.</figcaption>
 </figure>
 
 <ul>
-<li><strong><code>TuiMainScreen</code></strong> (<code>packages/tui/src/TuiMainScreen.ts</code>): writes to the terminal's <strong>scrollback buffer</strong>; output can grow endlessly and scroll upward. This is what interactive mode uses by default — the agent's streaming output is an ever-growing document. It uses <strong>relative cursor movement</strong> to rewrite only the changed line range.</li>
-<li><strong><code>TuiAltScreen</code></strong> (<code>packages/tui/src/TuiAltScreen.ts</code>): enters the terminal's <strong>alternate screen</strong>, owning a fixed-height viewport with mouse support, selection, and true 2D layout. It rewrites line by line using <strong>absolute cursor addressing</strong>.</li>
+<li><strong><code>TuiMainScreen</code></strong> (<code>src/tui-main-screen.ts</code>, 665 lines): writes into the terminal's <strong>scrollback buffer</strong>; output grows endlessly and scrolls upward. Uses <strong>relative cursor movement</strong> to rewrite only the changed line range.</li>
+<li><strong><code>TuiAltScreen</code></strong> (<code>src/tui-alt-screen.ts</code>, 1,815 lines): enters the terminal's <strong>alternate screen</strong> — a fixed-height viewport with application-owned scrolling, mouse support, and real 2D layout. Uses <strong>absolute cursor addressing</strong> to rewrite row by row.</li>
 </ul>
 
-<p>The two renderers share <code>TuiBase</code>'s focus management, overlay system, frame scheduling, and input handling; they diverge only in "how the frame is written to the terminal." This is the strategy pattern: consumers face a single <code>TUI</code> interface while the underlying rendering strategy is swappable. The <code>ViewportTUI</code> interface plus the <code>isViewportTUI</code> guard identify "is this an alt-screen renderer," gating alt-screen-only features (such as <code>setLayoutRoot</code>).</p>
+<p>The most notable v1.x change is not in the renderers themselves but in the <strong>default</strong>: coding-agent's <code>--tui-mode</code> defaults to <code>fullscreen</code> (the settings default is <code>tuiMode: "fullscreen"</code>), meaning <strong>the alt-screen renderer is now the default shape of interactive mode</strong>, and the main screen (<code>regular</code>) became the option. The <code>--tui-mode</code> flag from Chapter 11 and the startup argument from Chapter 8 trace back to here. Why? The alt screen offers what the main screen cannot: a scrollbar, a search panel, mouse regions, a fixed layout — a terminal experience "that feels like an IDE." And its cost — the scrollback vanishing on exit — is caught by an elegant patch (detailed below).</p>
 
 <hr class="sep">
 
-<h2 id="diff">Diff Rendering: A Line-by-Line Equality Scan</h2>
+<h2 id="diff">Differential Rendering: A Line-by-Line Equality Scan</h2>
 
-<p>Now for the core. How does <code>TuiMainScreen.doRender()</code> (<code>packages/tui/src/TuiMainScreen.ts:146</code>) write only the changed lines? The answer is astonishingly plain — a <strong>line-by-line string equality scan</strong>:</p>
+<p>Start with the main screen. How does <code>TuiMainScreen.doRender()</code> write only the changed lines? The answer is astonishingly naive — <strong>a line-by-line string equality scan</strong>:</p>
 
-<pre class="code" data-lang="ts" data-file="packages/tui/src/TuiMainScreen.ts">let firstChanged = -1;
-let lastChanged = -1;
-const maxLines = Math.max(newLines.length, this.previousLines.length);
-for (let i = 0; i &lt; maxLines; i++) {
-	const oldLine = i &lt; this.previousLines.length ? this.previousLines[i] : "";
-	const newLine = i &lt; newLines.length ? newLines[i] : "";
-	if (oldLine !== newLine) {
-		if (firstChanged === -1) firstChanged = i;
-		lastChanged = i;
-	}
-}</pre>
+<pre class="code" data-lang="ts" data-file="packages/tui/src/tui-main-screen.ts">		let firstChanged = -1;
+		let lastChanged = -1;
+		const maxLines = Math.max(newLines.length, this.previousLines.length);
+		for (let i = 0; i &lt; maxLines; i++) {
+			const oldLine = i &lt; this.previousLines.length ? this.previousLines[i] : "";
+			const newLine = i &lt; newLines.length ? newLines[i] : "";
 
-<p>It compares the new frame (<code>newLines</code>, the result of <code>render(width)</code> across the whole component tree) with the previous frame (<code>previousLines</code>) line by line, finding the first and last changed lines. No LCS, no edit distance — just <code>oldLine !== newLine</code>.</p>
+			if (oldLine !== newLine) {
+				if (firstChanged === -1) {
+					firstChanged = i;
+				}
+				lastChanged = i;
+			}
+		}</pre>
 
-<p>Once the changed range is found, it <strong>rewrites only that range</strong>: it moves the hardware cursor to <code>firstChanged</code> (via relative moves <code>\x1b[...A</code>/<code>\x1b[...B</code>), then emits <code>\x1b[2K</code> (erase the whole line) plus the new content for each changed line. Stale old lines at the end are erased separately.</p>
+<p>The new frame (the whole component tree's <code>render(width)</code> result, after overlay compositing and cursor-marker resolution) is compared against the previous frame (<code>previousLines</code>) line by line to find the first and last changed lines. No LCS, no edit distance — just <code>oldLine !== newLine</code>. That is the whole meaning of "double buffering": the <code>previousLines</code> array survives between frames as the diff baseline. The "buffer" is a string array.</p>
 
-<p>That's all "double buffering" means here: the <code>previousLines</code> array is retained between frames as the diff baseline. No offscreen canvas, no pixel buffer — the "buffer" is just an array of strings.</p>
+<p>Once the range is found, only it is rewritten: relative cursor movement to <code>firstChanged</code>, then erase + rewrite per line; pure deletions get a dedicated path (erase only, no writes); trailing old lines are erased separately. Kitty inline images span multiple rows, so the changed range is first <strong>expanded</strong> to whole-image boundaries — erasing half an image is worse than a full redraw.</p>
 
-<h3>When a Full Redraw Happens</h3>
+<h3 id="full-render">When a Full Redraw Happens</h3>
 
-<p>Not every situation can be incremental. <code>doRender</code> falls back to <code>fullRender</code> (clear screen + full resend) in several cases:</p>
-
-<pre class="code" data-lang="ts" data-file="packages/tui/src/TuiMainScreen.ts">// 首次渲染
-if (this.previousLines.length === 0 && !widthChanged && !heightChanged) {
-	fullRender(false); // 全量，但不清屏
-	return;
-}
-// 宽度变化、或变化发生在可视视口之上、或需要清屏收缩
-if (widthChanged || firstChanged &lt; prevViewportTop || ...) {
-	fullRender(true); // 清屏 + 清滚动缓冲 + 全量
-	return;
-}</pre>
-
-<p>The <code>firstChanged &lt; prevViewportTop</code> condition is worth noting: if a change happens above the region the user has scrolled up to (and can't see), incremental rewriting would miscount the cursor position, so it just does a full redraw. This is a pragmatic compromise — incremental rendering is efficient in the common cases (appends at the bottom, localized updates) and falls back to full rendering in the rare ones (changes above, size changes).</p>
-
-<h3>Synchronized Output: The Key to No Flicker</h3>
-
-<p>Whether incremental or full, the whole frame is wrapped in a <strong>synchronized output</strong> sequence:</p>
-
-<pre class="code" data-lang="ts" data-file="packages/tui/src/TuiMainScreen.ts">let buffer = "\x1b[?2026h"; // Begin synchronized output
-// ... 拼接所有变化行的擦除 + 重写 ...
-buffer += "\x1b[?2026l"; // End synchronized output
-this.terminal.write(buffer); // 一次性写出</pre>
-
-<p><code>\x1b[?2026h</code>/<code>\x1b[?2026l</code> tell the terminal: "a batch of updates is coming — buffer them and display them all at once when the end sequence arrives." Terminals that support it (most modern ones) render the whole frame as one atomic operation — the user never sees the intermediate "erase first, then rewrite line by line" state, hence no flicker. The whole frame is assembled into a single string and written in one <code>write</code> call; combined with synchronized output, that guarantees atomicity.</p>
-
-<h3>Enforcing the Contract Defensively</h3>
-
-<p><code>doRender</code> also has a guard: if any component returns a line whose <code>visibleWidth</code> exceeds the terminal width, it throws and writes a <code>pi-crash.log</code>:</p>
-
-<pre class="code" data-lang="text" data-file="packages/tui/src/TuiMainScreen.ts">// 若某行宽度超过终端宽度 → 抛错 + 诊断日志，指向 truncateToWidth</pre>
-
-<p>This turns a silent rendering corruption (lines so long that the terminal wraps them and the layout breaks) into an actionable error that directly points out "which component should use <code>truncateToWidth</code>." It's a good example of "turning a contract violation into a loud error" — rather than letting the user stare at a broken UI with no way to investigate, crashing and leaving a diagnostic log is friendlier.</p>
-
-<hr class="sep">
-
-<h2 id="scheduling">Frame Scheduling: A 16ms Throttle</h2>
-
-<p>Components don't trigger a redraw on every state change. <code>TuiBase.requestRender</code> (<code>packages/tui/src/tui.ts:745</code>) coalesces and throttles:</p>
-
-<pre class="code" data-lang="ts" data-file="packages/tui/src/tui.ts">requestRender(force = false): void {
-	if (force) {
-		this.resetRenderState();
-		// ... 立即在 nextTick 渲染 ...
-		return;
-	}
-	if (this.renderRequested) return; // 合并：已有请求就不重复
-	this.renderRequested = true;
-	process.nextTick(() =&gt; this.scheduleRender());
-}
-
-private scheduleRender(): void {
-	if (this.stopped || this.renderTimer || !this.renderRequested) return;
-	const elapsed = performance.now() - this.lastRenderAt;
-	const delay = Math.max(0, TuiBase.MIN_RENDER_INTERVAL_MS - elapsed); // 16ms
-	this.renderTimer = setTimeout(() =&gt; {
-		this.renderTimer = undefined;
-		if (this.stopped || !this.renderRequested) return;
-		this.renderRequested = false;
-		this.lastRenderAt = performance.now();
-		this.doRender();
-		if (this.renderRequested) this.scheduleRender(); // 期间又有请求就再排一次
-	}, delay);
-}</pre>
-
-<p>Two mechanisms:</p>
+<p>Incremental rendering has its limits, and every fallback path in the code carries a logged reason:</p>
 
 <ul>
-<li><strong>Coalescing</strong>: the <code>renderRequested</code> flag ensures that multiple <code>requestRender</code> calls trigger only one render per frame. During streaming output every token delta calls <code>requestRender</code>, but the actual renders are coalesced.</li>
-<li><strong>Throttling</strong>: <code>MIN_RENDER_INTERVAL_MS = 16</code> (about 60fps) ensures at least 16ms between frames. Spinners and streaming output never flush the terminal hundreds of times per second.</li>
+<li><strong>Width/height changes</strong> — the line-wrapping structure has entirely changed; incrementals are meaningless.</li>
+<li><strong><code>firstChanged &lt; prevViewportTop</code></strong> — the change is above the region the user has scrolled away from and the renderer cannot see. "Differential rendering can only touch what was actually visible"; computing cursor positions blindly would be wrong, so it clears and redraws everything. The log reads <code>firstChanged &lt; viewportTop</code>.</li>
+<li><strong>Deletions that push the viewport too far</strong> — beyond incremental capability; full redraw.</li>
 </ul>
 
-<p><code>start()</code> wires up the terminal: <code>this.terminal.start((data) =&gt; this.handleTerminalInput(data), () =&gt; this.requestRender())</code> — input triggers a render, and window resizes do too. Components can also call <code>tui.requestRender()</code> themselves (e.g. <code>Loader</code> on its timer, <code>Editor</code> after edits).</p>
+<p>This is a pragmatic division of labor: incremental rendering is efficient in common cases (bottom appends, local updates) and falls back to full in rare ones. The full path is careful too — clear screen, home, clear scrollback (<code>\x1b[2J\x1b[H\x1b[3J</code>) all wrapped in synchronized output.</p>
+
+<h3 id="sync">Synchronized Output: the Key to Flicker-Free</h3>
+
+<p>Whether incremental or full, the entire frame is wrapped in <strong>synchronized output</strong> sequences:</p>
+
+<pre class="code" data-lang="ts" data-file="packages/tui/src/tui-main-screen.ts">		output.append("\x1b[?2026h"); // Begin synchronized output
+		// ... 拼接所有变化行的擦除 + 重写 ...
+		output.append("\x1b[?2026l"); // End synchronized output
+		output.flush();</pre>
+
+<p><code>\x1b[?2026h/l</code> tells the terminal: "here comes a batch of updates — buffer them and display all at once when you receive the end sequence." Supporting terminals render the whole frame as an atomic operation — the user never sees the intermediate state of "erase first, rewrite line by line." Writes go through <code>BoundedTerminalWriter</code>, which chunks output to avoid one giant write clogging the pipe.</p>
+
+<p>There is also a defensive detail: rendering <strong>strips OSC 133 markers</strong> — the terminal reads <code>133;A</code> as a new shell prompt, which ends program status reporting (OSC 7501, see below). What components produce matters less than <em>what the terminal interprets</em>.</p>
 
 <hr class="sep">
 
-<h2 id="dual-layout">The Dual Layout Model</h2>
+<h2 id="alt">Fullscreen Mode: Viewport, Scrolling, and Search</h2>
 
-<p><code>VStack</code>/<code>HStack</code>/<code>ScrollView</code> — these layout containers have an interesting split personality.</p>
+<p><code>TuiAltScreen</code> is the v1.x showpiece (1,815 lines). It maintains a fixed-height viewport (with the <code>previousScreen</code> array as the diff baseline) and grows a set of "desktop-grade" capabilities on top:</p>
 
-<p>On <code>TuiMainScreen</code> (and in non-layout contexts), they use plain <code>render(width)</code> — <code>VStack.render</code> just concatenates the children's lines vertically, producing an <strong>unbounded document</strong>. That's exactly what streaming agent output needs: the document can grow without limit.</p>
+<ul>
+<li><strong>Application-owned scrolling</strong>: the terminal no longer owns the scrollbar — scrolling is managed by <code>ScrollView</code> components and the layout engine; mouse wheels, trackpads, and keyboards all scroll. Wheel events target the scroll view under the pointer, and unused scroll amounts (delta chains) cascade to outer views — the same idea as browser scroll chaining.</li>
+<li><strong>OSC 133 semantic jumps</strong>: the primary scroll view can jump between "semantic prompt markers," matching common terminal prompt-navigation shortcuts — the <code>133;A</code> markers from shell integration become chapter anchors of the document.</li>
+<li><strong>Search panel</strong>: <kbd>Ctrl+Shift+F</kbd> opens a bordered search panel (<code>alt-screen-search.ts</code>) showing the previous/next shortcuts and clickable arrow controls; <kbd>Enter</kbd>/<kbd>Ctrl+G</kbd> and <kbd>Shift+Enter</kbd> move between matches.</li>
+<li><strong>Scroll-to-end indicator</strong>: when an end-following view is scrolled away, a clickable label appears on the last row; clicking it resumes following.</li>
+<li><strong>Layout engine</strong>: <code>VStack</code>/<code>HStack</code> join a real flexbox layout (in <code>layout.ts</code>) through the symbol protocol <code>LAYOUT_NODE</code>: allocating grow/shrink, computing clipping, compositing into the fixed screen. The same components are an unbounded document on the main screen and constrained regions on the alt screen — the "streaming document" and "application viewport" paradigms share components.</li>
+</ul>
 
-<p>But on <code>TuiAltScreen</code>, they participate in a real 2D flexbox layout through a symbol protocol, <code>LAYOUT_NODE</code> (<code>packages/tui/src/layout-node.ts</code>):</p>
-
-<pre class="code" data-lang="ts" data-file="packages/tui/src/layout-node.ts">export const LAYOUT_NODE = Symbol.for("@earendil-works/pi-tui/layout-node");
-export type LayoutNode = StackLayoutNode | ScrollLayoutNode;
-export function getLayoutNode(component: Component): LayoutNode | undefined</pre>
-
-<p>The alt screen's layout engine (<code>renderLayoutFrame</code> in <code>packages/tui/src/layout.ts</code>) recursively builds the layout tree, measures intrinsic sizes, distributes space by grow/shrink, computes clipping, and composites every box into the fixed-height screen. This lets the alt screen have "confined regions that scroll independently" — for example, a fixed-height list plus an independently scrolling details panel.</p>
-
-<p>So the same set of components behaves as an unbounded document on the main screen and as a flexbox viewport on the alt screen. Using a symbol rather than <code>instanceof</code> as the capability protocol lets this duck-typed extension work across packages. It's a clean separation of two UI paradigms — "streaming document" versus "application viewport" — while reusing the components.</p>
+<p>One experience patch deserves its own paragraph: when the alt screen exits, the terminal clears the scrollback — the history is gone. pi-tui's answer is to <strong>print the complete document back into the main buffer on exit</strong> (controlled by coding-agent's <code>fullscreenExitOutput: "transcript"</code> default). The fullscreen experience plus the complete exit history — it wants both.</p>
 
 <hr class="sep">
 
-<h2 id="practice">Practical Takeaways</h2>
+<h2 id="extras">Accessories: Colors, Images, and Native Helpers</h2>
 
-<p><code>pi-tui</code> offers four transferable patterns for "how to build a terminal UI." Some run counter to the mainstream virtual-DOM approach, yet they fit streaming agents perfectly.</p>
+<p>v1.x's <code>pi-tui</code> has grown a few new muscles, each covering a slice of the experience.</p>
 
-<p><strong>Rendering is strings; diffing is an equality scan.</strong> Components output <code>string[]</code>, the renderer compares line by line with <code>!==</code> and rewrites only the changed range. The problem it solves: a virtual-DOM reconciler is overkill for an ever-growing streaming document, and the fixed-viewport model loses scroll history. When the output is already the terminal's native representation (lines + ANSI), the renderer can be paper-thin, and scrolling and incremental updates both fall out naturally. The cost is that each component manages its own wrapping/truncation/caching — but for a library this close to the terminal, that cost buys simplicity and control.</p>
+<p><strong>The color system (<code>colors.ts</code> + <code>oklab.ts</code>).</strong> A <code>Color</code> can be an indexed ANSI color, an sRGB color, or an <strong>OKLCH</strong> color — a perceptually uniform color space. Every color converts to sRGB, so color math like <code>mixColors()</code> always works; <code>styleText()</code> downgrades output to the terminal's capability (truecolor / 256-color / 16-color). OKHSL is supported too — saturation is relative to the sRGB gamut's ceiling at that hue and lightness, so "equal saturation looks equally colorful." Themes are no longer piles of hex strings but values that participate in color math. The performance comment is refreshingly honest: conversions are not cached, so colors used on every render should be converted once and reused.</p>
 
-<p><strong>Synchronized output + a single write = no flicker.</strong> Assemble the whole frame into one string, wrap it in <code>\x1b[?2026h/l</code>, and <code>write</code> it once. The problem it solves: line-by-line writes expose the intermediate states of a redraw. When the terminal displays the whole frame as an atomic operation, the user sees one clean update no matter how many lines were erased internally.</p>
+<p><strong>Native helpers (<code>native/</code>, three platforms).</strong> darwin (AppKit), linux (X11/libxcb), and win32 each ship an N-API native module providing two things JS cannot reach: <strong>modifier-key state queries</strong> (whether a modifier is currently pressed — a fact outside keyboard protocols) and the <strong>asynchronous clipboard</strong> (text, images, file paths). The principle is "native is optional": when native reads are unavailable, it falls back to command-line tools (Wayland uses <code>wl-paste</code>); when a native operation stalls, the helper stays unavailable rather than dragging rendering down with it.</p>
 
-<p><strong>Coalescing + throttling govern render frequency.</strong> <code>renderRequested</code> coalesces multiple requests, and a 16ms throttle caps the frame rate. The problem it solves: every streaming delta and every animation tick triggers a redraw, flooding the terminal and wasting CPU. When render requests are coalesced and throttled, the actual frame rate stays within a sane range no matter how often state changes.</p>
+<p><strong>Program Status Protocol (<code>program-status.ts</code>, OSC 7501).</strong> A program tells the terminal whether it is idle, working, blocked on the user, done, or failed — the terminal's status bar then knows "is this program busy, or is it waiting for me." The companion is <code>program-resume.ts</code> (OSC 7577, the resume command from Chapters 8 and 11).</p>
 
-<p><strong>Replace silent corruption with contract enforcement.</strong> A component returning an over-wide line throws and leaves a diagnostic log instead of quietly breaking the UI. The problem it solves: rendering bugs manifest as UI corruption that's hard to track down. When a contract violation becomes a loud error that points toward the fix, debugging costs drop sharply.</p>
+<p>Together with Kitty/iTerm2 inline images, direct LaTeX symbol output, and autocomplete, these accessories complete the "workbench inside a terminal."</p>
+
+<hr class="sep">
+
+<h2 id="scheduling">Frame Scheduling: Coalescing and Throttling</h2>
+
+<p>Components do not trigger a redraw on every state change. <code>TuiBase.requestRender</code> coalesces and throttles (<code>MIN_RENDER_INTERVAL_MS = 16</code>, roughly 60fps): multiple requests within one frame collapse into one render; at least 16ms separates two frames; a request arriving during a render schedules another. During streaming output every token delta calls <code>requestRender</code>, but the actual frame rate is kept in a sane range. Input, window resizes, and terminal-query replies all feed the same scheduler.</p>
+
+<hr class="sep">
+
+<h2 id="practice">Practice</h2>
+
+<p><code>pi-tui</code> offers four transferable patterns for "building terminal UIs."</p>
+
+<p><strong>Rendering is strings; diffing is an equality scan.</strong> Components output <code>string[]</code>; the renderer compares line by line with <code>!==</code> and rewrites only the changed range. The problem it solves: a virtual-DOM reconciler is over-engineering for "an ever-growing streaming document," and a fixed-viewport model loses scroll history. When the output is the terminal's native representation, the renderer can be thin to the extreme. The cost is components managing their own wrapping/truncation/caching — for a terminal-hugging library, that cost buys simplicity and control.</p>
+
+<p><strong>Synchronized output + chunked writes = flicker-free.</strong> Compose the frame, wrap it in <code>\x1b[?2026h/l</code>, and commit it through a rate-limited writer. The problem it solves: line-by-line writes show users the intermediate state of a redraw. When the terminal displays the whole frame atomically, users always see one clean update.</p>
+
+<p><strong>Give incremental rendering an explicit way out.</strong> Width changes, changes above the viewport, deletions beyond capacity — every full-redraw fallback path logs its reason. The problem it solves: differential algorithms computing wrong cursor positions in edge cases and painting garbage, with nothing to debug from. Making "when to give up on incremental" an explicit decision with logs is what makes render bugs traceable.</p>
+
+<p><strong>Capabilities optional, degradation complete.</strong> No native clipboard → fall back to command-line tools; terminal color mode downgrades by capability; no inline-image support → draw a text placeholder. The problem it solves: writing implementations tuned for "the best terminal" and leaving users on "an ordinary terminal" with a degraded experience. Every enhancement paired with a fallback path is what guarantees the floor.</p>
 
 <hr class="sep">
 
 <h2 id="summary">Summary</h2>
 
-<p><code>pi-tui</code> is a fully homegrown terminal renderer whose core model is plain but powerful: components implement <code>render(width): string[]</code>, <code>Container</code> concatenates vertically, <code>TuiBase</code> provides focus/overlays/frame scheduling, and two concrete renderers (the main screen <code>TuiMainScreen</code> writing the scrollback buffer and the alt screen <code>TuiAltScreen</code> writing a fixed viewport) share one <code>TUI</code> interface. Diff rendering is a line-by-line string equality scan that rewrites only the changed range; synchronized output plus a single write guarantees no flicker; a 16ms throttle plus request coalescing governs the frame rate. Focusable components mark the cursor with a zero-width <code>CURSOR_MARKER</code> for IME support, and the layout containers have their "unbounded document" / "flexbox viewport" split personality.</p>
+<p><code>pi-tui</code> is a fully homegrown terminal renderer: components implement <code>render(width): readonly string[]</code>, <code>Container</code> stacks vertically, <code>TuiBase</code> provides focus/overlays/frame scheduling; two renderers share the <code>TUI</code> interface — the main-screen <code>TuiMainScreen</code> writes the scrollback with line-by-line diffs, the alt-screen <code>TuiAltScreen</code> writes a fixed viewport with scroll takeover and a search panel, and as of v1.x the alt screen is coding-agent's default shape. Differential rendering is a line-by-line string equality scan; full-redraw fallbacks are explicit and log-traceable; synchronized output plus single writes guarantee flicker-free updates. The accessory layer includes OKLCH colors, three-platform native clipboards and modifier keys, OSC 7501 program status, Kitty images, and direct LaTeX output.</p>
 
-<p>It isn't based on React/Ink — not for novelty's sake, but because a streaming agent's output is an ever-growing document that needs the "lines + diff + scrollback buffer" model rather than the "fixed viewport + virtual DOM" model. Understand that, and you understand why a decision that looks like "reinventing the wheel" is in fact a precise response to the requirement.</p>
+<p>It is not built on React/Ink out of contrarianism, but because a streaming agent's output is an ever-growing document. <strong>The renderer's complexity did not disappear; it sank into every line of string — and in exchange the renderer itself became thin as a sheet of paper.</strong> Understand this, and you understand why "reinventing the wheel" here is a precise response to the requirements.</p>
 
-<p>In the next chapter, we look at how user input enters this renderer — Kitty keyboard protocol negotiation, escape-sequence reassembly, key parsing, and that 2,352-line <code>Editor</code> component.</p>
+<p>In the next chapter we watch how user input flows into this renderer — Kitty keyboard protocol negotiation, escape-sequence reassembly, key parsing, and that 2,501-line <code>Editor</code> component.</p>
 
 <div id="pb-nav-holder"></div>
 </article>
@@ -277,9 +228,9 @@ export function getLayoutNode(component: Component): LayoutNode | undefined</pre
 <script>
 PB.fig("tui-hierarchy", function (d) {
   d.box({ id: "tui", x: 280, y: 40, w: 200, h: 58, title: "TUI interface", tone: "accent", titleSize: 13 });
-  d.box({ id: "base", x: 280, y: 150, w: 200, h: 72, title: "TuiBase (abstract)", lines: ["Focus / overlay / frame scheduling"], tone: "gold", titleSize: 13 });
-  d.box({ id: "main", x: 40, y: 300, w: 280, h: 80, title: "TuiMainScreen", lines: ["Main screen + scrollback", "Relative cursor moves"], tone: "teal", titleSize: 13 });
-  d.box({ id: "alt", x: 440, y: 300, w: 280, h: 80, title: "TuiAltScreen", lines: ["Alt-screen fixed viewport", "Absolute addressing + mouse"], tone: "violet", titleSize: 13 });
+  d.box({ id: "base", x: 280, y: 150, w: 200, h: 72, title: "TuiBase (abstract)", lines: ["focus / overlays / frame scheduling"], tone: "gold", titleSize: 13 });
+  d.box({ id: "main", x: 40, y: 300, w: 280, h: 92, title: "TuiMainScreen", lines: ["main screen + scrollback buffer", "relative cursor movement", "(regular mode)"], tone: "teal", titleSize: 13 });
+  d.box({ id: "alt", x: 440, y: 300, w: 280, h: 92, title: "TuiAltScreen", lines: ["alt-screen fixed viewport", "absolute addressing + mouse + search", "(fullscreen, the default)"], tone: "violet", titleSize: 13 });
 
   d.arrow("tui", "base", { from: "bottom", to: "top" });
   d.arrow("base", "main", { from: "left", to: "top" });

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>第 6 章 · AgentHarness：可持久化的编排器 | Pi Agent 源码解析</title>
+<title>第 6 章 · 从 AgentHarness 到 pi-durable：持久化编排的迁徙 | Pi Agent 源码解析</title>
 <link rel="stylesheet" href="style.css?v=__CACHE_BUST__">
 </head>
 <body data-chapter="ch06">
@@ -14,341 +14,229 @@
 
 <header class="chapter-head">
   <p class="chapter-kicker">第三部分 · 持久化编排</p>
-  <h1>第 6 章：AgentHarness——可持久化的编排器</h1>
-  <p class="chapter-sub">一个可持久化、由 hook 驱动的编排器：IO 依赖倒置、22 种类型化 hook、安全点落盘——以及产品层为什么最终绕开了它</p>
+  <h1>第 6 章：从 AgentHarness 到 pi-durable——持久化编排的迁徙</h1>
+  <p class="chapter-sub">自家实验性 harness 被请出核心、pi-agent-core 只剩六个文件，而"先落盘再展示"的持久化编排在一个新的实验性包里重生</p>
 </header>
 
-<h2 id="hook">核心故意留下的空白</h2>
+<h2 id="void">旧章的主角不存在了</h2>
 
-<p>第 3 章的核心循环是纯净的：它只认识一个 <code>emit</code> 回调和一组"永不抛出"的配置槽位，不碰文件系统，不做持久化，不管压缩。这是刻意的设计——但也是不完整的。一个真实可用的 Agent 需要：把转录存到磁盘、上下文太长时压缩、在工具调用前后插入逻辑、管理 skills 和提示词模板、提供内置的文件/Shell 工具。</p>
+<p>如果你手里拿的是旧版书，这一章会让你措手不及：旧版第 6 章的主角 <code>AgentHarness</code>——那个"可持久化、由 hook 驱动的编排器"——在 v1.8.0 的代码库里<strong>已经不存在了</strong>。不是重构，不是改名，是删除。</p>
 
-<p><code>pi-agent-core</code> 把这些"电池"装在一个独立的层里：Harness（<code>packages/agent/src/harness/**</code>）。它的核心是 <code>AgentHarness</code> 类（<code>packages/agent/src/harness/agent-harness.ts</code>，约 1,186 行），一个<strong>可持久化、由 hook 驱动的编排器</strong>，直接建立在 <code>runAgentLoop</code> 之上。</p>
+<p>这是自旧版书写成以来 <code>pi-agent-core</code> 发生的最重要的事。删除它的那个 commit（<code>7fd478a2e</code>，2026-10-01）的标题只有一行：</p>
 
-<p>本章拆解这个层。但更重要的是，我们要回答一个架构问题：<strong>为什么同一个包里既有最小核心、又有这个"电池齐全"的 Harness？</strong> 以及一个更尖锐的问题：<strong>为什么产品层 <code>pi-coding-agent</code> 最终没有用它，而是自建了编排器？</strong> 这两个问题的答案，恰恰是"最小化核心"哲学最精微的体现。</p>
+<blockquote>
+<p>feat(agent): remove the experimental harness from pi-agent-core</p>
+</blockquote>
+
+<p>正文列出了迁徙清单：</p>
+
+<blockquote>
+<p>pi-agent-core now contains only Agent, the agent loop, the proxy stream, and their types. Removed the harness, sessions and session storage, pico3, harness tools, compaction, skills, prompt templates, telemetry schemas, search types, and the uuidv7 and pi-telemetry re-exports, plus the ./node, ./harness/* and ./experimental/pico3 subpath exports. Durable sessions live in @earendil-works/pi-durable.</p>
+<p>Also removed packages/session-backends and the experimental mini and micro coding-agent frontends, with their scripts and build configuration.</p>
+</blockquote>
+
+<p>一次删除，341 个文件，净减 <strong>105,456 行</strong>。harness、会话与会话存储、harness 工具、压缩、skills、提示词模板、遥测 schema——全部离开核心；持久化会话的新家在 <code>@earendil-works/pi-durable</code>；独立的 <code>session-backends</code> 包和实验性的 mini / micro 前端一并陪葬。</p>
+
+<p>本章讲这场迁徙：为什么一个"电池齐全"的编排层会被自家请出核心，核心现在只剩什么，以及接住"持久化编排"这杆大旗的 pi-durable 到底是什么。</p>
 
 <hr class="sep">
 
-<h2 id="additions">Harness 在核心之上加了什么</h2>
+<h2 id="exodus">为什么被请出去</h2>
 
-<p>核心 <code>Agent</code> 类（第 5 章）是一个内存里的循环包装器。<code>AgentHarness</code> 在它之上增加了一整套持久化与编排能力：</p>
+<p>先还原时间线。harness 在核心里生活了大约半年（初始 commit <code>a5b27367d</code>，2026-05-03），期间经历了三次关键转向：</p>
+
+<ul>
+<li><strong>2026-08-11</strong>，<code>feat(agent): establish durable harness type contracts</code>——核心的 <code>AgentTool</code> 接口里多出了那个看起来很突兀的 <code>replay?: "never" | "safe"</code> 字段（第 4 章见过）。注释说它是"durable intent 已存在但结果未知的操作的恢复策略"。核心自己从不读这个字段——这是为即将分家出去的持久化生态预埋的<strong>类型契约</strong>。</li>
+<li><strong>2026-09-18</strong>，<code>feat(durable): move Pico into dedicated package</code>——内部代号 Pico 的持久化 harness 实验搬进独立包 <code>packages/durable</code>（设计文档里它迭代到了"Pico5"）。注意它<strong>不依赖 pi-agent-core</strong>：依赖清单里是 chord、pi-ai、pi-codemode、pi-schema、pi-telemetry——它没有复用旧的 Harness 代码，而是在共享的地基上重写。</li>
+<li><strong>2026-10-01</strong>，旧 harness 被删除。新包先站稳，旧实验才退场。</li>
+</ul>
+
+<p>为什么会走到这一步？源码不会直接回答"为什么"，但证据链很清楚。旧版书其实已经埋下了伏笔——旧版第 6 章花了一半篇幅解释"为什么产品层没有用 AgentHarness"：产品自建了 <code>AgentSession</code>，因为通用编排器与产品关注点错位。<strong>一个从未被任何真实产品使用的"电池齐全"层，就是一个维护成本大于价值的层。</strong>作者没有选择把它修到"能用"，而是做了两个更彻底的决定：</p>
+
+<ol>
+<li><strong>持久化编排换一种根本不同的做法。</strong>旧 harness 的持久化是"写缓冲 + 安全点落盘"——进程死了，内存里没 flush 的东西就没了。pi-durable 的持久化是"任务状态机 + 原子提交"——每一步都先落盘再推进，进程死了从检查点续跑（下文详述）。这不是修补，是换了范式。</li>
+<li><strong>实验就住在实验该住的地方。</strong>新包 README 的第一行就是警告："<strong>Experimental.</strong> The API changes without notice between releases."——实验性的东西住在明确的实验笼子里，核心不是那个笼子。</li>
+</ol>
 
 <figure class="fig">
-  <div class="fig-box"><canvas data-fig="harness-layers" data-w="860" data-h="520"></canvas></div>
-  <figcaption>图 1：AgentHarness 把一整套持久化与编排能力加在最小核心之上。核心循环保持纯净，Harness 是核心的消费者而非修改者。</figcaption>
+  <div class="fig-box"><canvas data-fig="exodus" data-w="880" data-h="470"></canvas></div>
+  <figcaption>图 1：大迁徙。左边是旧版书里的 pi-agent-core（最小核心 + 电池齐全的 Harness 实验层），右边是 v1.8.0：核心瘦成六个文件，持久化编排搬进独立的实验性包，产品编排本来就在产品里。</figcaption>
 </figure>
 
-<p>逐项说：</p>
+<p>这就是"最小化核心"的一次自我修订，而且是最激烈的一次：不是往核心里加东西时犹豫，而是<strong>连自家写的、跑了半年的实验层都敢整体删除</strong>。删除本身成了一份纯度证明——如果核心里有任何东西被 coding-agent 依赖着，这次删除就不会这么干净（coding-agent 的依赖列表里至今只有 <code>pi-agent-core</code>、<code>pi-ai</code> 等，没有 harness 的任何痕迹）。</p>
+
+<hr class="sep">
+
+<h2 id="what-remains">核心现在只剩什么</h2>
+
+<p>迁徙之后的 <code>packages/agent/src/</code>，目录列表短到可以直接背下来：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>文件</th><th>行数</th><th>职责</th></tr></thead>
+<tbody>
+<tr><td><code>agent-loop.ts</code></td><td>952</td><td>两层嵌套循环 + 工具执行管线（第 3、4 章）</td></tr>
+<tr><td><code>agent.ts</code></td><td>623</td><td>有状态的循环包装器：转录、事件、队列（第 5 章）</td></tr>
+<tr><td><code>proxy.ts</code></td><td>398</td><td>经服务器代理的流函数（第 3 章）</td></tr>
+<tr><td><code>types.ts</code></td><td>551</td><td>AgentTool、AgentEvent、AgentLoopConfig 等全部类型</td></tr>
+<tr><td><code>stream-fn.ts</code></td><td>20</td><td>StreamFn 类型与常量</td></tr>
+<tr><td><code>index.ts</code></td><td>5</td><td>导出面</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>合计 2,549 行。对比旧版：harness 目录当时带着 22 种 hook、会话树、压缩、skills、提示词模板、ExecutionEnv 和一整套内置工具——现在这些名字一个都不在核心的目录列表里。</p>
+
+<p>值得琢磨的是核心的"纯度"是如何被验证的。一个宣称"最小"的核心，最小的证明不是文档里的承诺，而是<strong>把它删掉一半、下游毫无反应</strong>。341 个文件、10 万行的删除没有引发任何核心 API 变更——因为从来没有人（包括官方产品）真正依赖过 harness。机制与策略分离（旧版第 6 章的核心论点）在这里走到了终点：<em>策略全部搬离之后，机制完好无损</em>。</p>
+
+<p>那旧 harness 承担的职责都去哪了？答案是"各回各家"：</p>
 
 <ul>
-<li><strong>持久会话树</strong>：Harness 持有一个 <code>Session</code>（第 5 章的树），把每一轮的消息持久化进去。</li>
-<li><strong>Hook 系统</strong>：22 种类型化的 hook 事件，让外部代码在循环的关键节点插入逻辑。</li>
-<li><strong>压缩与分支摘要</strong>：上下文太长时自动生成摘要，分支切换时生成分支摘要。</li>
-<li><strong>内置工具</strong>：<code>bash</code>、<code>read</code>、<code>edit</code>、<code>write</code>，建立在 <code>ExecutionEnv</code> 抽象之上。</li>
-<li><strong>Skills 与提示词模板</strong>：加载 <code>SKILL.md</code>、格式化提示词模板。</li>
-<li><strong>phase 状态机</strong>：跟踪 harness 当前在做什么（idle/turn/compaction/...）。</li>
+<li><strong>会话树与压缩</strong>：产品层本来就有自己的 <code>SessionManager</code> 和 <code>core/compaction/</code>（第 5、7 章），从来没用过 harness 的那套——现在它们是唯一的实现。</li>
+<li><strong>skills、提示词模板</strong>：产品在 <code>core/skills.ts</code>、<code>core/prompt-templates.ts</code> 里从来都有自己的一份。</li>
+<li><strong>遥测 schema</strong>：住进了独立的 <code>pi-telemetry</code> 包。</li>
+<li><strong>harness 工具与 ExecutionEnv</strong>：在 pi-durable 里重写了一份——<code>packages/durable/src/tools/</code>（bash / edit / read / write / image，比产品的八件套更精简）与 <code>packages/durable/src/env/</code>（自己的 <code>ExecutionEnv</code> 定义）。</li>
+<li><strong>持久化会话</strong>：<code>packages/durable/src/session/</code>。</li>
 </ul>
 
-<p>关键在于：这些能力<strong>都不在核心循环里</strong>。核心循环依然纯净——Harness 是通过往核心的配置槽位里塞回调、订阅核心的事件流来实现这一切的。Harness 是核心的<em>消费者</em>，不是核心的<em>修改者</em>。</p>
+<p>没有一个职责是"消失"的——它们只是回到了各自该在的层。这是复杂性守恒的又一次演示：搬走的复杂性一行没少，只是不再住在核心里。</p>
 
 <hr class="sep">
 
-<h2 id="exec-env"><code>ExecutionEnv</code>：把 IO 倒置出去</h2>
+<h2 id="durable">pi-durable：持久化编排，重生</h2>
 
-<p>Harness 的内置工具要读写文件、执行命令。但它不直接用 <code>node:fs</code> 和 <code>node:child_process</code>——那会让它绑死在 Node 环境。它定义了一个 IO 抽象 <code>ExecutionEnv</code>（<code>packages/agent/src/harness/types.ts</code>）：</p>
+<p><code>@earendil-works/pi-durable</code>（<code>packages/durable</code>，src 下 113 个 TypeScript 文件、约 36,500 行）的 README 开篇两段值得全文引用：</p>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/types.ts">export interface ExecutionEnv extends FileSystem, Shell {}</pre>
+<blockquote>
+<p><strong>Experimental.</strong> The API changes without notice between releases.</p>
+<p>A durable agent harness. Conversations, model turns, tool calls, and your own state are committed to storage before anything is shown. If the process dies mid-turn, reopening the storage picks the work up where it stopped; a model request it died during counts as a failed attempt and is retried, so a request that keeps killing the process ends.</p>
+</blockquote>
 
-<p><code>FileSystem</code> 是一组文件操作，每个都返回 <code>Result</code> 而非抛出：</p>
+<p>两句话，两个承诺。第一句是免责声明：API 随时会变——它还年轻，别把产品押在上面。第二句是它的核心命题：<strong>先提交、后展示</strong>（commit before showing）。任何进展在你能看见之前已经落了盘；进程死在半轮对话中间，重新打开存储就从停下的地方接着跑。</p>
 
-<pre class="code" data-lang="ts">export interface FileSystem {
-	cwd: string;
-	absolutePath(path, abortSignal?): Promise&lt;Result&lt;string, FileError&gt;&gt;;
-	readTextFile(path, abortSignal?): Promise&lt;Result&lt;string, FileError&gt;&gt;;
-	readTextLines(path, options?): Promise&lt;Result&lt;string[], FileError&gt;&gt;;
-	readBinaryFile(path, abortSignal?): Promise&lt;Result&lt;Uint8Array, FileError&gt;&gt;;
-	writeFile(path, content, abortSignal?): Promise&lt;Result&lt;void, FileError&gt;&gt;;
-	appendFile(path, content, abortSignal?): Promise&lt;Result&lt;void, FileError&gt;&gt;;
-	listDir(path, abortSignal?): Promise&lt;Result&lt;FileInfo[], FileError&gt;&gt;;
-	canonicalPath(path, abortSignal?): Promise&lt;Result&lt;string, FileError&gt;&gt;;
-	exists(path, abortSignal?): Promise&lt;Result&lt;boolean, FileError&gt;&gt;;
-	createDir(path, options?): Promise&lt;Result&lt;void, FileError&gt;&gt;;
-	remove(path, options?): Promise&lt;Result&lt;void, FileError&gt;&gt;;
-	createTempDir(prefix?, abortSignal?): Promise&lt;Result&lt;string, FileError&gt;&gt;;
-	cleanup(): Promise&lt;void&gt;; // 必须尽力而为，且不得抛出
-}
+<p>对照旧 harness 就明白这句话的分量。旧 harness 的持久化是"缓冲 + 安全点 flush"：两条消息之间死掉，缓冲里没写的那条就丢了。durable 的持久化把"进展"本身变成了一等公民——它甚至规定了什么<em>不</em>算进展（规范文档 <code>packages/durable/docs/spec.md</code> 里的核心规则）：</p>
 
-export interface Shell {
-	exec(command, options?): Promise&lt;Result&lt;{ stdout: string; stderr: string; exitCode: number }, ExecutionError&gt;&gt;;
-	cleanup(): Promise&lt;void&gt;;
-}</pre>
+<blockquote>
+<p>A Session atomically commits immutable entries, full task records, and Chord-tracked documents. Only committed state is observable.</p>
+</blockquote>
 
-<p>这里有两个设计决策值得注意。</p>
+<h3 id="concepts">一组新概念</h3>
 
-<p><strong>第一，<code>Result</code> 类型取代异常。</strong> <code>Result&lt;TValue, TError&gt;</code> 是一个简单的可辨识联合：</p>
-
-<pre class="code" data-lang="ts">export type Result&lt;TValue, TError&gt; = { ok: true; value: TValue } | { ok: false; error: TError };</pre>
-
-<p><code>FileSystem</code> 和 <code>Shell</code> 的文档明确要求：<strong>所有失败都编码进返回的 <code>Result</code>，实现必须保持这个不变量，绝不抛出。</strong> 这是第 3 章"失败是数据"契约在 IO 层的延续。工具的执行逻辑因此可以写成直白的 <code>if (result.ok) ... else ...</code>，而不需要 <code>try/catch</code> 包裹每个文件操作。<code>cleanup()</code> 甚至要求"必须尽力而为且不得抛出"——资源释放永远不能炸。</p>
-
-<p><strong>第二，依赖倒置让工具跨环境。</strong> 因为工具依赖的是 <code>ExecutionEnv</code> 接口而非具体实现，同一个 <code>createBashTool</code> 可以跑在不同的环境上。Node 环境用 <code>NodeExecutionEnv</code>（<code>packages/agent/src/harness/env/nodejs.ts</code>，基于 <code>node:fs</code>/<code>node:child_process</code>）；但理论上你可以提供一个把操作转发到远程 SSH、容器、或浏览器的实现。第 4 章提到的工具可插拔 <code>operations</code>（委托文件 IO 给远程系统）正是建立在这个抽象上。</p>
-
-<p><code>withFileMutationQueue</code>（第 4 章的文件互斥）也以 <code>ExecutionEnv</code> 为键——<code>WeakMap&lt;ExecutionEnv, ...&gt;</code>——所以不同执行环境有各自独立的互斥队列。IO 抽象与并发安全在这里自然地咬合。</p>
-
-<hr class="sep">
-
-<h2 id="phase">phase 状态机：harness 现在在做什么</h2>
-
-<p><code>AgentHarness</code> 用一个 phase 字段跟踪自己的宏观状态：</p>
-
-<pre class="code" data-lang="ts">export type AgentHarnessPhase = "idle" | "turn" | "compaction" | "branch_summary" | "retry";</pre>
+<p>durable 的术语表和旧 harness 几乎不重叠。挑五个最重要的（README「Concepts」一节）：</p>
 
 <ul>
-<li><code>idle</code>：空闲，可以接受新操作</li>
-<li><code>turn</code>：正在跑一轮对话</li>
-<li><code>compaction</code>：正在压缩上下文</li>
-<li><code>branch_summary</code>：正在生成分支摘要</li>
-<li><code>retry</code>：正在重试</li>
+<li><strong>Harness</strong>：一份打开的存储 + 在它上面跑 agent 的全部机器。所有变更走同一条原子提交线，提交落盘之前任何东西都不会被展示。</li>
+<li><strong>Conversation / Entry</strong>：一段转录，及其中一条不可变记录（<code>pi.user</code> 用户消息、<code>pi.assistant</code> 模型响应、<code>pi.tool-result</code> 工具结果……或者你自己的类型）。模型看到的是从最新一次 reset 之后的条目。</li>
+<li><strong>Task</strong>：durable 状态机，每一步保存检查点，重启的进程从上一个检查点继续。每个任务都有主人——它的会话，或另一个任务。内置的任务里，<code>pi.generation</code>（调模型）拥有自己工具调用的 <code>pi.tool</code> 任务，等它们做完，把控制权交给下一次生成。</li>
+<li><strong>Submission</strong>：你交给会话的东西——用户输入或要写入的条目——可以等待它完成。</li>
+<li><strong>Document</strong>：住在转录旁边的类型化 JSON 状态，在提交中变更。内置的有每会话的 agent 选择（<code>pi.agent</code>）、提供商侧会话身份（<code>pi.provider</code>）、运行中的生成与工具（<code>pi.live</code>）、排队提交（<code>pi.inbox</code>）、花费（<code>pi.usage</code>）。</li>
 </ul>
 
-<p>这个状态机的一个实际用途是<strong>互斥保护</strong>。比如 <code>navigateTree</code>（分支导航）开头就检查：</p>
+<p>一次"输入被回答"的过程，用条目和任务串起来是这样：</p>
 
-<pre class="code" data-lang="ts">async navigateTree(...): Promise&lt;NavigateTreeResult&gt; {
-	if (this.phase !== "idle") throw new AgentHarnessError("busy", "navigateTree() requires idle harness");
-	// ...
-}</pre>
+<pre class="code" data-lang="text">submit(input) → pi.user
+  pi.generation → pi.system (only if the prompt or tools changed), pi.assistant (tool calls)
+    pi.tool × n → pi.tool-result × n   (owned by the generation, which waits for them)
+  pi.generation → pi.assistant (answer) → submission done</pre>
 
-<p><code>compact()</code> 同样要求空闲。这避免了"一边在跑对话、一边在改会话树"这种危险的并发。phase 不是 UI 状态（那个由事件流驱动），而是 harness 自身的"我在忙什么"的内部账本。</p>
+<p>注意这个形状：旧的"两层循环"被拆成了一张<strong>任务所有权树</strong>。模型调用不再是循环里的一个函数调用，而是一个持久化的任务；它的工具调用是这个任务拥有的子任务。循环的简洁换来了状态的持久——这是两种截然不同的编排哲学，而 durable 选了后者。</p>
 
-<p>Harness 还用一个 <code>activeTasks: Map&lt;Promise, "operation" | "mutation"&gt;</code> 跟踪所有进行中的异步工作，区分"操作"和"变更"，以便在关闭时能等待它们完成。</p>
+<h3 id="chord">地基：chord</h3>
 
-<hr class="sep">
+<p>durable 的依赖清单里没有 pi-agent-core，却有 <code>@earendil-works/chord</code>。chord 是一个<strong>跨进程对象运行时</strong>：契约（对象类型）、文档（事务中写入的命名 JSON 值）、derive（从 watchable 计算值）、job（比发起调用活得更久的工作）、链接（本地 / IPC / WebSocket）、插件热重载、HTTP、worker、web 与终端客户端——src 下约 85,000 行，是一个完整的基础设施。</p>
 
-<h2 id="turn-state"><code>createTurnState</code>：每轮一个快照</h2>
+<p>durable 用到的是它的一小块：<code>Context</code>（贯穿调用的上下文）、<code>delta</code>（不可变增量追踪）、<code>watch</code>（观察提交）、<code>json</code> 与存储。换个说法：durable 没有自己发明"怎么把状态变化可靠地持久化并广播出去"，它站在这套通用机制上，只专注"agent 编排"这一件事。</p>
 
-<p>每一轮对话开始时，Harness 会拍一个快照 <code>createTurnState()</code>（<code>packages/agent/src/harness/agent-harness.ts</code>）：</p>
+<p>再往下一层还有名字值得记住：<code>pi-env</code>——durable 的远程执行环境。一个 SSH 部署到远端的 Rust 小守护进程，加一个 <code>RemoteExecutionEnv</code> 客户端，让 agent 的工具跑在另一台机器上（比如 GPU 服务器），而 worker、存储和凭据留在本地。旧 harness 的 <code>ExecutionEnv</code> 依赖倒置（旧版书第 6 章的主角之一）在这里有了真正的兑现：<strong>接口早就留好了，实现终于来了</strong>。</p>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/agent-harness.ts">private async createTurnState() {
-	// 从会话树构建上下文，快照：
-	// messages, resources, toolContext, streamOptions, sessionId,
-	// systemPrompt, model, thinkingLevel, tools, activeTools
-}</pre>
-
-<p>它从 <code>Session</code> 重新构建上下文（<code>buildSessionContext</code>），把当前的模型、thinking 级别、激活工具、系统提示词、资源等全部冻结成一个不可变的轮次状态。这一轮就用这个快照。</p>
-
-<p>为什么要每轮重新快照？因为运行期间状态可能被修改——用户可能在 agent 工作时切换了模型、改了激活工具。如果循环一直用启动时的旧状态，这些修改就不会生效。快照机制让"轮间变更"有了明确的生效时机。</p>
-
-<p>这与第 3 章的 <code>prepareNextTurn</code> 钩子咬合。Harness 的 <code>createLoopConfig</code> 这样实现它：</p>
-
-<pre class="code" data-lang="ts">prepareNextTurn: async () => {
-	await this.flushPendingSessionWrites();      // 先把待写的落盘
-	const nextTurnState = await this.createTurnState(); // 重新从会话树快照
-	setTurnState(nextTurnState);
-	return {
-		context: this.createContext(nextTurnState),
-		model: nextTurnState.model,
-		thinkingLevel: nextTurnState.thinkingLevel,
-	};
-},</pre>
-
-<p>每轮结束、下一轮开始前：先把缓冲的写操作落盘，再重新从会话树构建快照，把新的 context/model/thinkingLevel 返回给循环。于是运行中途的 <code>setModel()</code> 等修改，会在下一个轮次边界生效。这是一个干净的"变更在安全点生效"的模型。</p>
+<p>这三个包（durable / chord / env）都标着实验性。本书对它们的立场和 durable 自己一致：讲清楚它是什么、为什么存在、和主线的关系，细节点到为止——API 会变，深读无益。</p>
 
 <hr class="sep">
 
-<h2 id="loop-config"><code>createLoopConfig</code>：从核心槽位到 Harness hook</h2>
+<h2 id="persist-resume">Persist and Resume：机制拆解</h2>
 
-<p>这是 Harness 最核心的适配工作。核心循环只有少数几个配置槽位（<code>transformContext</code>、<code>beforeToolCall</code>、<code>afterToolCall</code>、<code>prepareNextTurn</code>、<code>getSteeringMessages</code>、<code>getFollowUpMessages</code>），而 Harness 有一个丰富得多的 hook 系统。<code>createLoopConfig</code> 就是把前者映射到后者的适配器：</p>
+<p>"进程死了能续跑"听起来像魔法，拆开看其实是三个朴素机制的叠加。</p>
 
-<pre class="code" data-lang="ts">private createLoopConfig(getTurnState, setTurnState): AgentLoopConfig {
-	const turnState = getTurnState();
-	return {
-		model: turnState.model,
-		reasoning: turnState.thinkingLevel === "off" ? undefined : turnState.thinkingLevel,
-		convertToLlm,
-		// 核心的 transformContext 槽位 → harness 的 "context" hook
-		transformContext: async (messages) => {
-			const result = await this.emitHook({ type: "context", messages: [...messages] });
-			return result?.messages ?? messages;
-		},
-		// 核心的 beforeToolCall 槽位 → harness 的 "tool_call" hook
-		beforeToolCall: async ({ toolCall, args }) => {
-			const result = await this.emitHook({
-				type: "tool_call",
-				toolCallId: toolCall.id,
-				toolName: toolCall.name,
-				input: args,
-			});
-			return result ? { block: result.block, reason: result.reason } : undefined;
-		},
-		// 核心的 afterToolCall 槽位 → harness 的 "tool_result" hook
-		afterToolCall: async ({ toolCall, args, result, isError }) => {
-			const patch = await this.emitHook({
-				type: "tool_result",
-				toolCallId: toolCall.id,
-				toolName: toolCall.name,
-				input: args,
-				content: result.content,
-				details: result.details,
-				isError,
-				usage: result.usage,
-			});
-			return patch ? { content: patch.content, details: patch.details, isError: patch.isError, usage: patch.usage, terminate: patch.terminate } : undefined;
-		},
-		prepareNextTurn: async () => { /* 如上 */ },
-		getSteeringMessages: async () => this.drainQueuedMessages(this.steerQueue, this.steeringQueueMode),
-		getFollowUpMessages: async () => this.drainQueuedMessages(this.followUpQueue, this.followUpQueueMode),
-	};
-}</pre>
+<h3 id="commit-line">机制一：一切进展都是一次原子提交</h3>
 
-<p>看这个映射：核心的 <code>transformContext</code> 槽位被接到 harness 的 <code>context</code> hook，核心的 <code>beforeToolCall</code> 接到 <code>tool_call</code> hook，核心的 <code>afterToolCall</code> 接到 <code>tool_result</code> hook。核心提供<strong>机制</strong>（"这里有一个可以拦截的槽位"），Harness 提供<strong>策略</strong>（"拦截时具体触发哪些 hook、怎么聚合结果"）。</p>
+<p>会话（Session）拥有一条变更线：条目追加、任务记录、文档修改，打包成一次原子提交——要么全存，要么全无。规范里的不变量写得很硬：</p>
 
-<p>这个适配方向很重要：是 Harness 适配核心，而不是核心迁就 Harness。核心循环对 hook 系统一无所知——它只是调用 <code>transformContext</code>，至于那个回调内部是不是触发了一个 22 种事件的 hook 系统，它不关心。这就是分层的意义：下层稳定，上层自由演进。</p>
+<blockquote>
+<p>One Session commit is atomic across all record and document writes. [...] External effects do not run inside the Session mutation transaction.</p>
+</blockquote>
 
-<hr class="sep">
+<p>注意第二条：<strong>外部副作用（调模型、跑工具）永远不在提交事务里执行</strong>。事务只写状态；副作用由任务在事务之外发起，其"意图"先作为任务记录落盘，结果再作为新的提交落盘。这就是"先落盘再展示"的实现方式——也是崩溃后能区分"没做"和"做了但没记"的基础。</p>
 
-<h2 id="hooks">Hook 系统：22 种类型化事件</h2>
+<h3 id="task-sm">机制二：任务是带检查点的状态机</h3>
 
-<p>Harness 的 hook 系统由 <code>AgentHarnessEventResultMap</code>（<code>packages/agent/src/harness/types.ts</code>）定义，列出所有 hook 事件及其返回值类型：</p>
+<p>每个任务是一个持久化状态机：阶段（phase）推进的每一步都提交检查点，进程重启后从最后一个检查点恢复，阶段从头重跑（所以等待时间的操作要作为独立阶段存在——"睡眠"本身也是被存储的状态，不是内存里的定时器）。工具调用的恢复策略由声明决定：</p>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/types.ts">export type AgentHarnessEventResultMap = {
-	before_agent_start: BeforeAgentStartResult | undefined;
-	context: ContextResult | undefined;
-	before_provider_request: BeforeProviderRequestResult | undefined;
-	before_provider_payload: BeforeProviderPayloadResult | undefined;
-	after_provider_response: undefined;
-	tool_call: ToolCallResult | undefined;
-	tool_result: ToolResultPatch | undefined;
-	session_before_compact: SessionBeforeCompactResult | undefined;
-	session_compact: undefined;
-	session_before_tree: SessionBeforeTreeResult | undefined;
-	session_tree: undefined;
-	retry_scheduled: undefined;
-	retry_attempt_start: undefined;
-	retry_finished: undefined;
-	model_update: undefined;
-	thinking_level_update: undefined;
-	resources_update: undefined;
-	tools_update: undefined;
-	queue_update: undefined;
-	save_point: undefined;
-	abort: undefined;
-	settled: undefined;
-};</pre>
+<blockquote>
+<p>Each call runs as its own durable task. Its intent is committed before <code>execute()</code> runs. If the process dies mid-call, the tool reruns on reopen only when it is declared <code>replay: "safe"</code>; otherwise the model gets an <code>interrupted</code> error result with the output committed so far.</p>
+</blockquote>
 
-<p>22 种事件，分两类：</p>
+<p>看到熟悉的词了吗——<code>replay: "safe"</code>。第 4 章那个"核心从不读、为持久化预埋"的字段，就是在这里兑现的。不声明 safe 的工具（比如 edit），崩溃后<strong>不重放</strong>：模型收到一个带"到当前为止的输出"的 interrupted 错误结果，自己决定怎么办。宁可失败也不重复执行副作用——和第 3 章"截断的工具调用宁可失败"是同一种偏执。</p>
+
+<h3 id="crash-loop">机制三：崩溃循环有断路器</h3>
+
+<p>一个会确定性地弄死进程的工作（比如在下一个检查点前耗尽内存），如果无脑续跑就会永远崩下去。durable 的答案是计数：</p>
 
 <ul>
-<li><strong>可影响行为的</strong>（返回值非 <code>undefined</code>）：<code>before_agent_start</code>、<code>context</code>、<code>before_provider_request</code>、<code>before_provider_payload</code>、<code>tool_call</code>、<code>tool_result</code>、<code>session_before_compact</code>、<code>session_before_tree</code>。这些 hook 的处理器可以返回一个结果来改变行为——比如 <code>tool_call</code> 返回 <code>{ block: true }</code> 阻止工具，<code>context</code> 返回修改后的消息列表。</li>
-<li><strong>通知性的</strong>（返回值 <code>undefined</code>）：<code>after_provider_response</code>、<code>session_compact</code>、<code>retry_scheduled</code>、<code>model_update</code>、<code>tools_update</code>、<code>abort</code>、<code>settled</code> 等。这些只是告知"某事发生了"，供外部记录或同步状态。</li>
+<li>进程死在模型请求中间：这次请求算一次失败尝试（<code>settings.retry</code> 管辖），部分回答保留为 aborted 条目，退避后重试。</li>
+<li>每个任务被崩溃、驱逐或 reset 掐断的次数单独计数；达到 <code>settings.restartLimit</code>（默认 5）就终止而不是再跑——工具调用收到 <code>restart_limit</code> 错误结果，任务标记 <code>faulted</code>，全部上报给观察者。</li>
+<li>"关闭"不算崩溃：它停下的请求会被重发。</li>
 </ul>
 
-<p><code>emitHook</code> 是触发器：</p>
-
-<pre class="code" data-lang="ts">private async emitHook&lt;TType extends keyof AgentHarnessEventResultMap&gt;(
-	event: { type: TType } &amp; ...,
-): Promise&lt;AgentHarnessEventResultMap[TType]&gt; {
-	// 依次调用注册的处理器，返回最后一个非 undefined 的结果
-}</pre>
-
-<p>它按注册顺序调用处理器，返回<strong>最后一个非 <code>undefined</code> 的结果</strong>。这个"last-wins"语义让多个处理器可以叠加，后面的覆盖前面的。</p>
-
-<p>注意这套 hook 系统是<strong>强类型</strong>的：每个事件的 payload 和返回值类型都由 <code>AgentHarnessEventResultMap</code> 精确约束。注册一个 <code>tool_call</code> 处理器时，你能在编译期得到完整的类型检查。这与"运行时钩子字符串"（<code>hooks.on("PreToolUse", ...)</code>）形成鲜明对比——后者要到运行时才知道事件名拼对了没、payload 长什么样。第 14 章会看到，产品层的扩展系统继承了这个"类型化扩展"的品味。</p>
-
-<hr class="sep">
-
-<h2 id="persistence">持久化：在安全点落盘</h2>
-
-<p>Harness 把消息持久化进会话树，但不是每条消息都立即写盘——它用一个写缓冲 <code>pendingSessionWrites</code>，在安全点统一刷新。</p>
-
-<p><code>handleAgentEvent</code> 是 harness 的事件处理器（对应核心 <code>Agent</code> 的 <code>processEvents</code>）。它在 <code>message_end</code> 时把消息记入缓冲，在 <code>turn_end</code>/<code>agent_end</code> 时刷新：</p>
-
-<pre class="code" data-lang="ts">private async handleAgentEvent(event: AgentEvent, signal?: AbortSignal): Promise&lt;void&gt; {
-	// message_end → 记入 pendingSessionWrites
-	// turn_end / agent_end → flushPendingSessionWrites()
-}
-
-private async flushPendingSessionWrites(): Promise&lt;void&gt; {
-	while (this.pendingSessionWrites.length &gt; 0) {
-		const write = this.pendingSessionWrites[0]!;
-		if (write.type === "message") {
-			await this.session.appendMessage(write.message);
-		} else if (write.type === "model_change") {
-			// ...
-		}
-		// 出队，继续
-	}
-}</pre>
-
-<p>为什么缓冲而非立即写？因为运行中途可能发生变更（<code>setModel()</code>、<code>setThinkingLevel()</code>），这些变更如果立即写进会话树，可能与正在进行的消息流交错，产生不一致的中间状态。把它们缓冲到 <code>turn_end</code>/<code>agent_end</code>/<code>prepareNextTurn</code> 这些安全点统一落盘，保证了会话树的写入是有序的、原子的。</p>
-
-<p><code>handleAgentEvent</code> 也处理失败兜底——和核心 <code>Agent</code> 一样，意外错误会被转换成一个正常的失败事件序列（<code>message_start</code> → <code>message_end</code> → <code>turn_end</code> → <code>agent_end</code>），再交给 <code>handleRunFailure</code> 持久化。"失败也是正常事件序列"的契约，从核心一路贯彻到了 Harness。</p>
-
-<hr class="sep">
-
-<h2 id="compaction">压缩与分支导航</h2>
-
-<p>Harness 把第 5 章提到的两个会话树操作暴露为方法：<code>compact()</code> 和 <code>navigateTree()</code>。</p>
-
-<p><code>compact(customInstructions?)</code>（第 7 章详述）触发上下文压缩：生成摘要、追加一个 <code>CompactionEntry</code>、之后上下文构建用"摘要 + 尾部"。它在前后触发 <code>session_before_compact</code> 和 <code>session_compact</code> hook，并把 phase 切到 <code>compaction</code>。</p>
-
-<p><code>navigateTree(...)</code> 在会话树上导航（分支、回溯）：它可能生成一个分支摘要（<code>BranchSummaryEntry</code>），然后 <code>moveTo</code> 到目标节点。它在前后触发 <code>session_before_tree</code> 和 <code>session_tree</code> hook，phase 切到 <code>branch_summary</code>。两者都要求 harness 处于 <code>idle</code>——不能在对话进行中改树。</p>
-
-<p>这两个方法是"会话树"设计的能力出口。因为转录是树而非数组，压缩可逆、分支免费——Harness 只是把这些底层能力包装成两个带 hook、带 phase 保护的高层操作。</p>
-
-<hr class="sep">
-
-<h2 id="why-not">为什么产品层没有用它</h2>
-
-<p>现在回答那个尖锐的问题：既然 <code>AgentHarness</code> 提供了这么完整的持久化编排，为什么 <code>pi-coding-agent</code> 不用它，反而自建了一个 3,333 行的 <code>AgentSession</code>？</p>
-
-<p>答案在于<strong>关注点的错位</strong>。<code>AgentHarness</code> 是一个<em>通用的</em>持久化编排器——它关心会话树、压缩、hook、内置工具、skills。但产品层需要的远不止这些：</p>
-
-<ul>
-<li>三种运行模式（交互 TUI / print / RPC）</li>
-<li>扩展系统（约 40 种事件、注册工具/命令/快捷键/flag）</li>
-<li>项目信任决策</li>
-<li>斜杠命令、模型切换 UI、主题</li>
-<li>设置管理、认证、OAuth</li>
-<li>HTML 导出、会话分享</li>
-</ul>
-
-<p>这些产品级的关注点，与 <code>AgentHarness</code> 的通用编排关注点并不重合。如果产品层硬用 <code>AgentHarness</code>，要么把产品逻辑塞进 harness 的 hook（污染通用层），要么在 harness 外面再包一层（那 harness 就成了多余的中间层）。</p>
-
-<p>于是产品层做了一个清醒的选择：<strong>直接坐在核心 <code>Agent</code> 上，自建编排。</strong> 回忆第 1 章的 <code>sdk.ts:294</code>：<code>agent = new Agent({...})</code>——产品层实例化的是核心 <code>Agent</code>，不是 <code>AgentHarness</code>。它复用核心的循环和事件流，但用自己的 <code>AgentSession</code> 处理产品编排，用自己的 <code>SessionManager</code>（JSONL）处理持久化。</p>
-
-<p>这揭示了 <code>pi-agent-core</code> 内部两层设计的真正意图：</p>
+<p>再加一个容易忽略的细节：<strong>幂等的提交入口</strong>。submission 带 <code>requestId</code>，同一个 id 重试提交返回的是同一个 submission 而不是两次提交——重启后重放"提交输入"这个动作是安全的。README 给了五行代码的例子，这是分布式系统里老生常谈的 idempotency key，在 agent harness 里的第一次系统落地。</p>
 
 <figure class="fig">
-  <div class="fig-box"><canvas data-fig="core-strategies" data-w="780" data-h="320"></canvas></div>
-  <figcaption>图 2：核心提供机制，AgentHarness 与 AgentSession 是两种并行的编排策略，SDK 用户也可以自建自己的策略。</figcaption>
+  <div class="fig-box"><canvas data-fig="persist-resume" data-w="880" data-h="520"></canvas></div>
+  <figcaption>图 2：一次"死了还能活"的轮次。意图先落盘、执行、结果再落盘、然后才展示；进程死在执行中间，重开后按声明决定重放还是报错；反复弄死进程的工作会被断路器掐掉。</figcaption>
 </figure>
 
-<p>核心提供<strong>机制</strong>（循环、事件流、工具执行、消息桥）。<code>AgentHarness</code> 是官方提供的<strong>一种策略</strong>——"如果你想要一个开箱即用的持久化 Agent"。<code>AgentSession</code> 是产品层的<strong>另一种策略</strong>——"如果你要做一个完整的 CLI 产品"。SDK 用户完全可以写<strong>自己的策略</strong>。</p>
+<h3 id="hooks-durable">hook 系统的影子</h3>
 
-<p>核心不强迫任何人在 <code>AgentHarness</code> 和 <code>AgentSession</code> 之间二选一，因为它根本不知道这两者的存在——它只暴露机制。这才是"最小化核心"的完整含义：<strong>核心小到可以被任何一种编排策略复用，包括官方没想到的策略。</strong></p>
+<p>旧 harness 最引以为傲的 22 种类型化 hook，在 durable 里以另一种形态复活：扩展通过 <code>hook(ToolTask, { beforeTool, afterTool })</code>、<code>hook(GenerationTask, { beforeRequest, onYield, afterRun, ... })</code> 挂进内置任务。更有意思的是 <code>beforeTool</code> 可以返回 <code>{ sleep: { until, signals } }</code>——把一次工具调用<strong>停在半空等人批准</strong>，人醒来（信号到达或到期）时所有检查从头再跑一遍。审批不再是一个同步弹窗，而是一个可存储、可跨重启的状态。旧 harness 里"phase 状态机保护并发"的思路，在这里长成了"任务状态机承载一切"。</p>
+
+<hr class="sep">
+
+<h2 id="strategies">两种策略，一个机制</h2>
+
+<p>把镜头拉回全书主线。旧版书用一张图总结过：<code>pi-agent-core</code> 提供机制，<code>AgentHarness</code> 和 <code>AgentSession</code> 是两种并行的编排策略。v1.8.0 的图景变了，但结论没变——变得更强了：</p>
+
+<ul>
+<li><strong>核心不再提供任何官方策略。</strong>连官方自己的策略实验都搬走了。机制层（2,549 行）与策略层完全解耦。</li>
+<li><strong>策略有了两个宿主</strong>：<code>AgentSession</code>（产品策略，稳定，服务 CLI 产品）和 pi-durable（实验策略，API 会变，服务"持久一切"的应用）。两者互不依赖，各自直接坐在 pi-ai 的地基上。</li>
+<li><strong>判断标准从未改变</strong>：核心小到不偏袒任何策略。旧版书说"核心小到可以被任何一种编排策略复用，包括官方没想到的策略"；现在可以放心地补一句——<em>小到官方把自己写了半年的策略层删掉，核心连一声咳嗽都没有</em>。</li>
+</ul>
+
+<p>与 Claude Code 的对照也更新了。Claude Code 把编排、持久化、扩展、MCP 全部装进一个不断膨胀的综合体；Pi 的答案是把"编排"这件事本身拆成可替换的策略包，核心退到只剩循环。综合体路线赌的是"集成度带来体验"；最小化路线赌的是"可替换性带来寿命"。durable 的"Experimental"警告是这场赌博的注脚：连作者自己都承认，编排层的最优解还没找到——所以它实验，所以它不住在核心里。</p>
 
 <hr class="sep">
 
 <h2 id="practice">实践应用</h2>
 
-<p><code>AgentHarness</code> 与核心的关系，为"如何设计可扩展的框架"提供了四条可迁移的模式。</p>
+<p>这场迁徙为"如何对待自己写的实验代码"提供了四条可迁移的模式。</p>
 
-<p><strong>机制与策略分离，且机制不知道策略。</strong> 核心循环提供槽位（机制），Harness 和产品各自往槽位里塞自己的逻辑（策略），核心对策略一无所知。它解决的问题是：框架把某一种使用方式焊死在核心里，导致其他使用方式被迫迁就。当核心只暴露机制，策略就能百花齐放——通用 Harness、产品 Session、自定义 SDK 各得其所。</p>
+<p><strong>实验层要给实验留出口，而不是给核心留后门。</strong> 一个未被产品验证的编排实验，正确出路是搬进独立的实验性包（明示 API 会变），而不是悄悄融进核心或被悄悄遗忘。它解决的问题是：核心被"也许有用"的代码缓慢污染，直到没人敢删。当实验有明确的笼子，删掉它就是日常操作。</p>
 
-<p><strong>用依赖倒置把环境隔离出去。</strong> 工具的 IO 依赖 <code>ExecutionEnv</code> 接口而非 <code>node:fs</code>，且所有操作返回 <code>Result</code> 不抛异常。它解决的问题是：业务逻辑绑死在某个运行环境，且 <code>try/catch</code> 散落。当 IO 是接口、失败是 <code>Result</code>，同一套工具就能跑在 Node、远程、容器里，且执行逻辑保持直白。</p>
+<p><strong>删除是纯度的证明。</strong> 想知道你的"最小核心"是不是真的最小，试试整体删除一个可疑的层——如果下游毫无反应，核心就是真的最小。它解决的问题是：架构文档宣称的依赖关系和实际依赖关系脱节。10 万行删除零 API 变更，比任何架构图都有说服力。</p>
 
-<p><strong>用适配器连接不同抽象层次。</strong> <code>createLoopConfig</code> 把核心的少数槽位映射到 Harness 的丰富 hook 系统，方向是"上层适配下层"。它解决的问题是：为了上层的需求改动下层接口，破坏下层的稳定。当适配方向正确，下层（核心循环）可以长期稳定，上层（hook 系统）自由演进。</p>
+<p><strong>持久化的正确单位是"提交"，不是"写盘"。</strong> 把"原子提交 + 提交前不可见 + 副作用在事务外"立为不变量，崩溃恢复就从"尽力而为"变成"有定义的行为"。它解决的问题是：写到一半的状态、丢失的缓冲、说不清"做没做"的副作用。当一切进展都是提交，resume 只是重放。</p>
 
-<p><strong>变更在安全点生效。</strong> 运行中途的状态修改被缓冲，在轮次边界（<code>prepareNextTurn</code>）或运行结束（<code>turn_end</code>）统一落盘/生效。它解决的问题是：运行中途的修改与进行中的工作交错，产生不一致的中间状态。当变更有明确的生效时机，状态一致性就有了保障。</p>
+<p><strong>副作用的重放权交给声明，默认不重放。</strong> 工具声明 <code>replay: "safe"</code> 才允许崩溃后重跑，否则给模型一个带部分输出的错误结果；确定性崩溃的工作有断路器计数。它解决的问题是：要么盲目重放（副作用执行两次），要么全部丢弃（用户白等）。声明制把风险决策交给了最了解工具的人。</p>
 
 <hr class="sep">
 
 <h2 id="summary">总结</h2>
 
-<p><code>AgentHarness</code> 是 <code>pi-agent-core</code> 在最小核心之上提供的"电池齐全"层：它用 <code>ExecutionEnv</code> 倒置 IO、用 phase 状态机保护并发、用每轮快照承接运行中途的变更、用 <code>createLoopConfig</code> 把核心槽位适配到 22 种类型化 hook、用写缓冲在安全点持久化、用 <code>compact()</code>/<code>navigateTree()</code> 暴露会话树的能力。</p>
+<p>旧版书里的 <code>AgentHarness</code> 在 v1.8.0 已被整体删除：341 个文件、105,456 行，harness、会话存储、压缩、skills、提示词模板、遥测 schema 全部离开 <code>pi-agent-core</code>。核心只剩六个文件、2,549 行——Agent、循环、proxy 流、类型。持久化编排的新家是实验性的 <code>@earendil-works/pi-durable</code>：构建在 pi-ai 与 chord 之上（而非旧核心之上），用"原子提交 + 任务状态机 + 幂等提交 + 崩溃断路器"实现了旧 harness 从未做到的一件事——<strong>先落盘，再展示，进程死了从检查点续跑</strong>。</p>
 
-<p>但它最深刻的教训不在它自己，而在它<em>没被产品使用</em>这件事。核心提供机制，<code>AgentHarness</code> 是一种策略，产品的 <code>AgentSession</code> 是另一种策略——核心因为小到不偏袒任何策略，才能被所有策略复用。这是"最小化核心"哲学的完整闭环。</p>
+<p>这场迁徙是"最小化核心"最激烈的一次自我证明：不是拒绝加入，而是敢把自家的实验整体请出去。复杂性守恒也没有失效——harness 的职责一样没少，只是各回各家：会话树与压缩回到产品，遥测去独立的包，工具与执行环境在 durable 里重生。</p>
 
-<p>下一章，我们深入 Harness 的压缩与分支摘要——看 Pi Agent 如何在不删除历史的前提下，把膨胀的上下文压回模型的窗口之内。</p>
+<p><strong>删掉的是十万行代码，留下的是"复杂性不进核心"这条判断。</strong></p>
+
+<p>durable 里也有一个 <code>compaction.ts</code>——但"压缩"这台机器真正的主场在产品层：摘要如何生成、保留尾部如何选定、分支摘要何时出现。下一章，拆开压缩。</p>
 
 <div id="pb-nav-holder"></div>
 </article>
@@ -357,38 +245,42 @@ private async flushPendingSessionWrites(): Promise&lt;void&gt; {
 
 <script src="common.js?v=__CACHE_BUST__"></script>
 <script>
-PB.fig("harness-layers", function (d) {
-  d.group({ x: 40, y: 320, w: 310, h: 140, label: "核心 (agent.ts / agent-loop.ts)", tone: "teal", fill: d.theme.panel });
-  d.box({ id: "LOOP", x: 70, y: 370, w: 250, h: 56, title: "runAgentLoop", lines: ["纯净两层循环"], tone: "teal", titleSize: 13 });
+PB.fig("exodus", function (d) {
+  d.group({ x: 20, y: 30, w: 400, h: 400, label: "旧版书时代 · pi-agent-core", tone: "slate" });
+  d.box({ id: "old-core", x: 45, y: 300, w: 350, h: 56, title: "最小核心", lines: ["Agent · agent loop · 类型"], tone: "teal", titleSize: 12.5, size: 10.5 });
+  d.box({ id: "old-h", x: 45, y: 70, w: 350, h: 210, title: "Harness 实验层（~1,186 行编排器 + 一圈支撑）", lines: ["会话树 · SessionStorage · 压缩", "22 种 hook · skills · 提示词模板", "内置工具 · ExecutionEnv · 遥测 schema"], tone: "gold", titleSize: 12, size: 10.5 });
+  d.text("从未被产品使用——产品自建 AgentSession", 220, 448, { size: 11, color: d.theme.muted, halo: true });
 
-  d.group({ x: 390, y: 60, w: 430, h: 430, label: "Harness (harness/**)", tone: "accent", fill: d.theme.panel });
-  d.box({ id: "HARNESS", x: 405, y: 180, w: 150, h: 170, title: "AgentHarness", lines: ["持久编排器"], tone: "gold", titleSize: 13 });
-  d.box({ id: "SESSION", x: 590, y: 80, w: 200, h: 52, title: "Session 树", lines: ["持久转录"], tone: "violet", titleSize: 13 });
-  d.box({ id: "HOOKS", x: 590, y: 150, w: 200, h: 52, title: "Hook 系统", lines: ["22 种事件"], tone: "violet", titleSize: 13 });
-  d.box({ id: "COMPACT", x: 590, y: 220, w: 200, h: 52, title: "压缩 + 分支摘要", tone: "slate", titleSize: 13 });
-  d.box({ id: "TOOLS", x: 590, y: 290, w: 200, h: 52, title: "内置工具", lines: ["bash/read/edit/write"], tone: "slate", titleSize: 13 });
-  d.box({ id: "ENV", x: 590, y: 360, w: 200, h: 52, title: "ExecutionEnv", lines: ["IO 依赖反转"], tone: "teal", titleSize: 13 });
-  d.box({ id: "SKILLS", x: 590, y: 430, w: 200, h: 52, title: "Skills + 提示词模板", tone: "slate", titleSize: 13 });
+  d.group({ x: 500, y: 30, w: 360, h: 400, label: "v1.8.0", tone: "accent" });
+  d.box({ id: "core-new", x: 525, y: 70, w: 310, h: 90, title: "pi-agent-core · 2,549 行", lines: ["agent-loop / agent / proxy / types", "只剩机制，没有任何官方策略"], tone: "teal", titleSize: 12.5, size: 10.5 });
+  d.box({ id: "durable-new", x: 525, y: 190, w: 310, h: 90, title: "pi-durable（实验性）", lines: ["~36,500 行 · 建在 pi-ai + chord 上", "原子提交 · 任务状态机 · 崩溃续跑"], tone: "gold", titleSize: 12.5, size: 10.5 });
+  d.box({ id: "prod", x: 525, y: 310, w: 310, h: 90, title: "pi-coding-agent（产品）", lines: ["AgentSession · SessionManager · 压缩", "一直坐在核心 Agent 上，从未变过"], tone: "violet", titleSize: 12.5, size: 10.5 });
 
-  d.arrow("HARNESS", "LOOP", { from: "left", to: "right" });
-  d.arrow("HARNESS", "SESSION", { from: "right", to: "left" });
-  d.arrow("HARNESS", "HOOKS", { from: "right", to: "left" });
-  d.arrow("HARNESS", "COMPACT", { from: "right", to: "left" });
-  d.arrow("HARNESS", "TOOLS", { from: "right", to: "left" });
-  d.arrow("HARNESS", "ENV", { from: "right", to: "left" });
-  d.arrow("HARNESS", "SKILLS", { from: "right", to: "left" });
-  d.arrow("TOOLS", "ENV", { from: "bottom", to: "top" });
+  d.arrow("old-h", "durable-new", { from: "right", to: "left", label: "重写" });
+  d.arrow("old-core", "core-new", { from: "right", to: "left", label: "原样留下" });
+
+  d.text("commit 7fd478a2e · 2026-10-01 · 341 files · −105,456 lines", 440, 452, { size: 11.5, color: d.theme.muted, halo: true });
 });
 
-PB.fig("core-strategies", function (d) {
-  d.box({ id: "CORE", x: 250, y: 36, w: 280, h: 76, title: "核心 Agent + runAgentLoop", lines: ["机制：循环 + 事件流"], tone: "accent", titleSize: 13.5 });
-  d.box({ id: "HARNESS", x: 30, y: 190, w: 220, h: 86, title: "AgentHarness", lines: ["一种策略：通用持久化编排"], tone: "gold", titleSize: 13 });
-  d.box({ id: "SESSION", x: 280, y: 190, w: 220, h: 86, title: "AgentSession", lines: ["另一种策略：产品级编排"], tone: "teal", titleSize: 13 });
-  d.box({ id: "SDKUSER", x: 530, y: 190, w: 220, h: 86, title: "SDK 用户", lines: ["自己的策略"], tone: "slate", titleSize: 13 });
-
-  d.arrow("CORE", "HARNESS", { from: "bottom", to: "top" });
-  d.arrow("CORE", "SESSION", { from: "bottom", to: "top" });
-  d.arrow("CORE", "SDKUSER", { from: "bottom", to: "top" });
+PB.fig("persist-resume", function (d) {
+  d.sequence({
+    x: 10, y: 16, w: 860, rowH: 40, tailPad: 10,
+    participants: [
+      { id: "APP", label: "应用 / UI", tone: "accent" },
+      { id: "TASK", label: "任务（pi.generation / pi.tool）", tone: "gold" },
+      { id: "STORE", label: "存储（提交线）", tone: "teal" }
+    ],
+    steps: [
+      { from: "APP", to: "TASK", label: "submit(input, requestId) —— 幂等入口" },
+      { from: "TASK", to: "STORE", label: "① 提交意图：pi.user + 任务记录（落盘后才算数）" },
+      { from: "TASK", to: "STORE", label: "② 调模型 / 跑工具的副作用在事务之外" },
+      { from: "TASK", to: "STORE", label: "③ 提交结果：pi.assistant / pi.tool-result + 检查点" },
+      { from: "STORE", to: "APP", kind: "return", label: "④ 提交发布 → UI 此刻才看到进展" },
+      { kind: "note", label: "✝ 进程死在 ②③ 之间：重开存储 → resume()" },
+      { from: "STORE", to: "TASK", label: "按检查点恢复；replay: \"safe\" 才重放，否则给模型 interrupted 结果" },
+      { kind: "note", label: "反复弄死进程？计数到 restartLimit（默认 5）→ 断路器终止并上报" }
+    ]
+  });
 });
 </script>
 </body>

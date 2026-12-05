@@ -15,18 +15,21 @@
 <header class="chapter-head">
   <p class="chapter-kicker">Part II · Agent Core</p>
   <h1>Chapter 3: Agent Loop — Two Nested Loops</h1>
-  <p class="chapter-sub">Two nested loops, ten lifecycle events, and the "contract discipline" that pushes compaction, stopping, and resumption entirely outside the loop</p>
+  <p class="chapter-sub">Two nested loops, ten lifecycle events, and a "contract discipline" that pushes compaction, stopping, and continuation entirely outward</p>
 </header>
 
 <h2 id="heart">The Beating Heart</h2>
 
-<p>Chapter 2 showed how <code>pi-ai</code> hides roughly 38 providers behind one unified streaming API — <code>StreamFn</code> goes in, <code>AssistantMessageEventStream</code> comes out, and failures are encoded into the stream. But a single model call is not an agent. An agent is a loop: call the model, execute tools, feed the results back, call the model again — until the work is done.</p>
+<p>Chapter 2 showed how <code>pi-ai</code> hides 43 providers behind one unified streaming API — <code>StreamFn</code> in, <code>AssistantMessageEventStream</code> out, failures encoded in the stream. But a single model call is not an agent. An agent is a loop: call the model, execute tools, feed the results back, call the model again, until the work is done.</p>
 
-<p>Every system has a center of gravity. In a database it's the storage engine; in a compiler it's the intermediate representation. In Pi Agent, it's <code>packages/agent/src/agent-loop.ts</code> — the core loop that drives every interaction, from the first keystroke in the REPL to the last tool call of a headless <code>-p</code> invocation.</p>
+<p>If you have read the reference book's Claude Code <code>query.ts</code> — that "submarine" with multiple layers of compaction, several families of error recovery, and a dozen termination states — then Pi Agent's loop is a relief. In v1.8.0, the core <code>runLoop</code> function in <code>packages/agent/src/agent-loop.ts</code> (952 lines) is still a <strong>two-level nested <code>while</code> loop</strong>: no compaction maze, no recovery ladder. Its complexity is not inside the loop but in what it <em>extrapolates</em> outward: compaction goes to the <code>transformContext</code>/<code>prepareNextTurn</code> callbacks, error recovery goes to <code>pi-ai</code>'s two-layer retries, and the stop decision goes to the <code>finishTurn</code> hook.</p>
 
-<p>If you've read <code>query.ts</code> from Claude Code in the companion book — that 1,730-line "submarine" with four layers of compaction, five kinds of error recovery, and ten terminal states — Pi Agent's loop will come as a relief. The <code>runLoop</code> function at the heart of <code>agent-loop.ts</code> is a <strong>two-level nested <code>while</code> loop</strong>: no compaction maze, no recovery ladder. Its complexity lives not inside the loop but in what it pushes <em>outward</em>: compaction goes to the <code>transformContext</code> callback, error recovery to <code>pi-ai</code>'s two-layer retry, and stopping decisions to the <code>shouldStopAfterTurn</code> hook.</p>
+<p>And the package is leaner than when the earlier edition was written: after the Harness was asked out of the core (Chapter 6 tells the story), <code>pi-agent-core</code> is down to six files — <code>agent-loop.ts</code>, <code>agent.ts</code>, <code>proxy.ts</code>, <code>stream-fn.ts</code>, <code>types.ts</code>, <code>index.ts</code>, 2,549 lines in total. Our protagonist <code>agent-loop.ts</code> is the biggest of them, and the heartbeat of the whole system: every interaction passes through here, from the first keystroke in the REPL to the last tool call of a headless <code>-p</code> run.</p>
 
-<p>This chapter traces the loop from start to finish. By the end, you'll understand why it's so clean — and what that cleanliness costs.</p>
+<figure class="fig">
+  <div class="fig-box"><canvas data-fig="loop-shape" data-w="880" data-h="640"></canvas></div>
+  <figcaption>Figure 1: The shape of the loop. The inner loop handles tool calls and steering messages; the outer loop catches "it should have stopped but a follow-up arrived." Six hook slots decide what gets handed to the outside world at each point.</figcaption>
+</figure>
 
 <hr class="sep">
 
@@ -34,7 +37,7 @@
 
 <p>The first architectural question: how does the loop tell the outside world about its progress?</p>
 
-<p>Pi Agent's answer is to split the "pure loop logic" from the "observable wrapper" into two layers. At the bottom is an <code>emit</code> callback:</p>
+<p>Pi Agent's answer is to split "pure loop logic" from "observable wrapper" into two layers. At the bottom is an <code>emit</code> callback:</p>
 
 <pre class="code" data-lang="ts" data-file="packages/agent/src/agent-loop.ts">export type AgentEventSink = (event: AgentEvent) =&gt; Promise&lt;void&gt; | void;
 
@@ -47,9 +50,9 @@ export async function runAgentLoop(
 	streamFn: StreamFn,
 ): Promise&lt;AgentMessage[]&gt;</pre>
 
-<p><code>runAgentLoop</code> takes an <code>emit</code> function, invokes it every time the loop makes progress, and finally returns all the new messages from this run. It is a pure "run a round" function — it doesn't care who is listening.</p>
+<p><code>runAgentLoop</code> takes an <code>emit</code> function; the loop calls it on every bit of progress and finally returns all messages added in this run. It is a pure "run one round to completion" function — it does not care who is listening.</p>
 
-<p>On top of that, <code>agentLoop</code> provides an observable wrapper that returns the <code>EventStream</code> you saw in Chapter 2:</p>
+<p>Above it, <code>agentLoop</code> provides an observable wrapper returning the <code>EventStream</code> from Chapter 2:</p>
 
 <pre class="code" data-lang="ts" data-file="packages/agent/src/agent-loop.ts">export function agentLoop(
 	prompts: AgentMessage[],
@@ -67,17 +70,17 @@ export async function runAgentLoop(
 	return stream;
 }</pre>
 
-<p>Notice how thin the wrapper is: it just bridges <code>emit</code> to <code>stream.push</code> and the return value to <code>stream.end</code>. The <code>EventStream</code> created by <code>createAgentStream()</code> completes on the <code>agent_end</code> event, extracting <code>messages</code> from it as the final result.</p>
+<p>Note how thin the wrapper is: it just bridges <code>emit</code> to <code>stream.push</code> and the return value to <code>stream.end</code>. The <code>EventStream</code> created by <code>createAgentStream()</code> uses the <code>agent_end</code> event as its completion condition and extracts <code>messages</code> from it as the final result.</p>
 
-<p>This contrasts with the choice Claude Code made in the companion book. Claude Code uses an async generator (yielding messages, returning a <code>Terminal</code> union type) as the shape of its loop. Pi Agent uses <code>EventStream</code> + <code>emit</code> callbacks. Both provide backpressure and composability, but Pi's separation has an extra benefit: <strong>the core <code>runLoop</code> depends on no streaming abstraction at all</strong> — it only knows one <code>emit</code> function. That lets any orchestrator (the core <code>Agent</code>, the Harness, or the product-layer <code>AgentSession</code>) drive the loop however it likes. Chapter 6 will show the Harness driving <code>runAgentLoop</code> directly, and Chapter 9 will show the product layer driving it indirectly through the core <code>Agent</code>.</p>
+<p>This contrasts with the reference book's Claude Code, which uses an async generator (<code>yield</code>ing messages) as the shape of its loop. Pi Agent uses <code>EventStream</code> + an <code>emit</code> callback. Both provide backpressure and composability, but Pi's separation has one extra benefit: <strong>the core loop <code>runLoop</code> depends on no streaming abstraction at all</strong> — it knows only an <code>emit</code> function. That lets any orchestrator drive the loop in any way. The three entry points of the "minimal core" in Chapter 1's Figure 2 — the <code>Agent</code> class, the <code>agentLoop</code> wrapper, and calling <code>runAgentLoop</code> directly — are this freedom made concrete.</p>
 
-<p>There's also a pair of "continuation" variants, <code>runAgentLoopContinue</code> / <code>agentLoopContinue</code>, for retry scenarios — when the context already holds user messages or tool results, so no new messages need to be appended. They carry one precondition check: the last message must not be <code>assistant</code> (otherwise the provider rejects the request).</p>
+<p>There is also a "continue" pair, <code>runAgentLoopContinue</code> / <code>agentLoopContinue</code>, for retry scenarios — the context already has a user message or tool results, so no new messages are appended. It has one pre-check: the last message must not be an <code>assistant</code> message (otherwise the provider would reject the request).</p>
 
 <hr class="sep">
 
 <h2 id="contracts">The Contract That Keeps the Loop Simple: Never Throw</h2>
 
-<p>Before tracing the loop body, you have to understand why it can be so lean. The secret lives in each callback of <code>AgentLoopConfig</code>. Open <code>packages/agent/src/types.ts</code> and you'll find the same sentence repeated in the docs of every callback:</p>
+<p>Before tracing the loop body, we must understand why it can be this concise. The secret is in every callback of <code>AgentLoopConfig</code>. Open <code>packages/agent/src/types.ts</code> and the same sentence repeats in every callback's docs (excerpt):</p>
 
 <pre class="code" data-lang="ts" data-file="packages/agent/src/types.ts">export interface AgentLoopConfig extends SimpleStreamOptions {
 	model: Model&lt;any&gt;;
@@ -92,10 +95,12 @@ export async function runAgentLoop(
 	// Contract: must not throw or reject. Return undefined when no key is available.
 	getApiKey?: (provider: string) =&gt; Promise&lt;string | undefined&gt; | string | undefined;
 
-	// Contract: must not throw or reject.
-	shouldStopAfterTurn?: (context: ShouldStopAfterTurnContext) =&gt; boolean | Promise&lt;boolean&gt;;
+	finishTurn?: FinishTurn;          // 轮次收尾决策：continue / end
+	prepareRequest?: PrepareRequest;   // 每次提供商请求前的最后改写机会
 
-	prepareNextTurn?: (context: PrepareNextTurnContext) =&gt; AgentLoopTurnUpdate | undefined | Promise&lt;...&gt;;
+	prepareNextTurn?: (
+		context: PrepareNextTurnContext,
+	) =&gt; AgentLoopTurnUpdate | undefined | Promise&lt;AgentLoopTurnUpdate | undefined&gt;;
 
 	// Contract: must not throw or reject. Return [] when no steering messages are available.
 	getSteeringMessages?: () =&gt; Promise&lt;AgentMessage[]&gt;;
@@ -104,20 +109,31 @@ export async function runAgentLoop(
 	getFollowUpMessages?: () =&gt; Promise&lt;AgentMessage[]&gt;;
 
 	toolExecution?: ToolExecutionMode; // 默认 "parallel"
-	// ... beforeToolCall / afterToolCall / toolExecution 等
+
+	beforeToolCall?: (context: BeforeToolCallContext, signal?: AbortSignal) =&gt; Promise&lt;BeforeToolCallResult | undefined&gt;;
+	afterToolCall?: (context: AfterToolCallContext, signal?: AbortSignal) =&gt; Promise&lt;AfterToolCallResult | undefined&gt;;
 }</pre>
 
-<p><code>convertToLlm</code>, <code>transformContext</code>, <code>getApiKey</code>, <code>shouldStopAfterTurn</code>, <code>getSteeringMessages</code>, <code>getFollowUpMessages</code> — each one says <strong>"must not throw or reject"</strong>. Combined with <code>StreamFn</code>'s never-throw contract from Chapter 2, every collaborator of the loop promises: failure is a return value, not an exception.</p>
+<p><code>convertToLlm</code>, <code>transformContext</code>, <code>getApiKey</code>, <code>getSteeringMessages</code>, <code>getFollowUpMessages</code> — every one says <strong>"must not throw or reject."</strong> Add Chapter 2's <code>StreamFn</code> "never throw" contract, and every collaborator of the loop promises: failures are return values, not exceptions.</p>
 
-<p>That's why there is almost no <code>try/catch</code> inside the loop. It doesn't need to defensively wrap every callback, because the contract has ruled out the exception path. The complexity didn't vanish — it moved to the contract's <em>implementors</em> (<code>pi-ai</code> encodes failures into the stream; <code>convertToLlm</code> returns a safe fallback value). It's a trade of "contract discipline" for "loop simplicity," and Pi Agent considers it a good deal.</p>
+<p>That is why there is almost no <code>try/catch</code> inside the loop. It does not need to defensively wrap each callback, because the contract has already closed off the exception path. The complexity did not disappear — it moved to the contract's <em>implementers</em> (<code>pi-ai</code> encodes failures into the stream; <code>convertToLlm</code> returns safe fallbacks). This is a trade of "contract discipline" for "loop simplicity," and Pi Agent considers it worth it.</p>
 
-<p>The <code>AgentLoopConfig</code> callbacks are also the loop's entire seam with the outside world. Compaction? That's <code>transformContext</code>'s job. Stop policy? That's <code>shouldStopAfterTurn</code>'s job. Switching models between turns? That's <code>prepareNextTurn</code>'s job. The loop itself knows nothing about any of this — it just invokes these callbacks at fixed points. The compaction of Chapter 7 and the product orchestration of Chapter 9 are both implemented by plugging callbacks into these slots.</p>
+<p>Compared with the old edition, the roster of slots changed. The old <code>shouldStopAfterTurn</code> (a boolean "stop or not" hook) is gone, replaced by the more expressive <code>finishTurn</code> — it returns a <strong>decision</strong>, not just a truth value:</p>
+
+<pre class="code" data-lang="ts" data-file="packages/agent/src/types.ts">export type AgentTurnDecision = { action: "continue" } | { action: "end" };
+
+export type FinishTurn = (
+	turn: AgentTurnContext,
+	signal?: AbortSignal,
+) =&gt; AgentTurnDecision | void | Promise&lt;AgentTurnDecision | undefined&gt; | Promise&lt;void&gt;;</pre>
+
+<p>The source comment explains the precise semantics of <code>{ action: "continue" }</code>: it <strong>guarantees one more provider request</strong> — if tool results, steering, or follow-up scheduling happen to satisfy that request, no extra call is spent; otherwise the loop takes one more context-only turn with the current context. In other words, "continuation" was promoted from "a side effect of the loop" to "a first-class decision of the caller." Errors and aborts remain hard exits, unaffected by this hook.</p>
 
 <hr class="sep">
 
-<h2 id="nested-loop">The Loop Body: Two Levels of Nesting</h2>
+<h2 id="nested-loop">The Loop Body: Two Nested Levels</h2>
 
-<p>Now for the core. <code>runLoop</code> is the heartbeat of the whole system; here's its skeleton (some details omitted for clarity):</p>
+<p>Now the core. <code>runLoop</code> is the heartbeat of the whole system; its skeleton looks like this (some details elided for clarity):</p>
 
 <pre class="code" data-lang="ts" data-file="packages/agent/src/agent-loop.ts">async function runLoop(
 	initialContext: AgentContext,
@@ -129,41 +145,54 @@ export async function runAgentLoop(
 ): Promise&lt;void&gt; {
 	let currentContext = initialContext;
 	let config = initialConfig;
-	let firstTurn = true;
+	let lastCompletedTurn: PrepareNextTurnContext | undefined;
+	let explicitContinuation = false;
+	// Check for steering messages at start (user may have typed while waiting)
 	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
 
-	// 外层循环：当 agent 本应停止后又有 follow-up 消息到达时继续
+	// Outer loop: continues when queued follow-up messages arrive after agent would stop
 	while (true) {
 		let hasMoreToolCalls = true;
 
-		// 内层循环：处理工具调用与 steering 消息
+		// Inner loop: process tool calls and steering messages
 		while (hasMoreToolCalls || pendingMessages.length &gt; 0) {
-			if (!firstTurn) await emit({ type: "turn_start" });
-			else firstTurn = false;
-
-			// 1. 注入待处理消息（steering）
-			if (pendingMessages.length &gt; 0) {
-				for (const message of pendingMessages) {
-					await emit({ type: "message_start", message });
-					await emit({ type: "message_end", message });
-					currentContext.messages.push(message);
-					newMessages.push(message);
+			let preparedMessages: AgentMessage[] = [];
+			if (lastCompletedTurn) {
+				// 轮间准备：可替换 context / model / thinkingLevel，可追加入消息
+				const nextTurnSnapshot = await config.prepareNextTurn?.(lastCompletedTurn);
+				if (nextTurnSnapshot) { /* 更新 currentContext / preparedMessages / config */ }
+				// 准备可能很久（比如压缩），期间排队的 steering 要捡回来
+				if (pendingMessages.length === 0) {
+					pendingMessages = (await config.getSteeringMessages?.()) || [];
 				}
-				pendingMessages = [];
+				await emit({ type: "turn_start" });
 			}
 
-			// 2. 流式获取助手响应
+			// 注入 prepared + steering 消息（带工具装载声明）
+			for (const message of declareToolChanges(currentContext, [...preparedMessages, ...pendingMessages])) {
+				await emit({ type: "message_start", message });
+				await emit({ type: "message_end", message });
+				currentContext.messages.push(message);
+				newMessages.push(message);
+			}
+			pendingMessages = [];
+
+			// 提供商请求前的最后改写机会
+			const requestUpdate = await config.prepareRequest?.({ context: currentContext, model: config.model, thinkingLevel: ... }, signal);
+			if (requestUpdate) { /* 更新 currentContext / config */ }
+
+			// Stream assistant response
 			const message = await streamAssistantResponse(currentContext, config, signal, emit, streamFunction);
 			newMessages.push(message);
 
-			// 3. 错误/中止 → 立即终止
 			if (message.stopReason === "error" || message.stopReason === "aborted") {
+				await config.finishTurn?.(lastCompletedTurn, signal);
 				await emit({ type: "turn_end", message, toolResults: [] });
 				await emit({ type: "agent_end", messages: newMessages });
 				return;
 			}
 
-			// 4. 执行工具调用
+			// Check for tool calls
 			const toolCalls = message.content.filter((c) =&gt; c.type === "toolCall");
 			const toolResults: ToolResultMessage[] = [];
 			hasMoreToolCalls = false;
@@ -180,92 +209,104 @@ export async function runAgentLoop(
 				}
 			}
 
+			const decision = await config.finishTurn?.(lastCompletedTurn, signal);
 			await emit({ type: "turn_end", message, toolResults });
-
-			// 5. 轮间准备：可替换 context / model / thinking
-			const nextTurnSnapshot = await config.prepareNextTurn?.({ message, toolResults, context: currentContext, newMessages });
-			if (nextTurnSnapshot) {
-				currentContext = nextTurnSnapshot.context ?? currentContext;
-				config = { ...config, model: nextTurnSnapshot.model ?? config.model, /* thinking... */ };
-			}
-
-			// 6. 停止检查
-			if (await config.shouldStopAfterTurn?.({ message, toolResults, context: currentContext, newMessages })) {
+			if (decision?.action === "end") {
 				await emit({ type: "agent_end", messages: newMessages });
 				return;
 			}
 
-			// 7. 轮询 steering 消息
+			explicitContinuation = decision?.action === "continue";
 			pendingMessages = (await config.getSteeringMessages?.()) || [];
+			if (hasMoreToolCalls || pendingMessages.length &gt; 0) {
+				explicitContinuation = false;
+			}
 		}
 
-		// 内层结束：agent 本应停止。检查 follow-up 消息。
+		// Agent would stop here. Check for follow-up messages.
 		const followUpMessages = (await config.getFollowUpMessages?.()) || [];
 		if (followUpMessages.length &gt; 0) {
+			explicitContinuation = false;
 			pendingMessages = followUpMessages;
-			continue; // 外层循环继续
+			continue;
 		}
-		break; // 真的结束了
+
+		// No natural request was selected, so fulfill the continuation decision with one context-only turn.
+		if (explicitContinuation) {
+			explicitContinuation = false;
+			continue;
+		}
+
+		// No more messages, exit
+		break;
 	}
 
 	await emit({ type: "agent_end", messages: newMessages });
 }</pre>
 
-<p>That's the whole loop. Let's dissect its structure.</p>
+<p>That is the whole loop. Let's take it apart.</p>
 
-<h3>Inner loop: tool calls and steering</h3>
+<h3>The Inner Loop: Tool Calls and Steering</h3>
 
-<p>The inner <code>while (hasMoreToolCalls || pendingMessages.length &gt; 0)</code> is the classic agent-loop shape: keep going as long as there are tool calls to handle. Each iteration:</p>
+<p>The inner <code>while (hasMoreToolCalls || pendingMessages.length &gt; 0)</code> has the shape of the classic agent loop: keep going as long as there are tool calls to process or queued messages to inject. Each iteration:</p>
 
 <ol>
-<li>Emit <code>turn_start</code> (except on the first turn)</li>
-<li>Inject any pending steering messages</li>
+<li>Between-turn preparation: <code>prepareNextTurn</code> may replace context/model/thinkingLevel or append messages (the comment names "preparation can be long-running, for example, compaction" — compaction lives in this slot; Chapter 7 in detail)</li>
+<li>Emit <code>turn_start</code> and inject prepared + steering messages (wrapped by <code>declareToolChanges</code>, see below)</li>
+<li><code>prepareRequest</code>: the last rewrite opportunity before the provider request</li>
 <li>Stream the assistant response</li>
-<li>If the response errors or aborts, terminate the whole agent</li>
-<li>Extract and execute tool calls, appending the results to the context</li>
-<li>Emit <code>turn_end</code></li>
-<li>Call <code>prepareNextTurn</code> (may swap model/context)</li>
-<li>Call <code>shouldStopAfterTurn</code> (may stop gracefully)</li>
+<li>If the response errored/aborted, settle up and terminate the whole agent</li>
+<li>Extract and execute tool calls, appending results to the context</li>
+<li>Call <code>finishTurn</code>, emit <code>turn_end</code>; a decision of <code>end</code> wraps up immediately</li>
 <li>Poll for new steering messages</li>
 </ol>
 
-<p>The update of <code>hasMoreToolCalls</code> is the key: it equals <code>!executedToolBatch.terminate</code>. In other words, as long as no tool call in the batch carries a "terminate" signal, the loop continues. The model doesn't need to explicitly say "I want to keep going" — as long as it issues tool calls, the loop continues by default; the moment it stops issuing tool calls, <code>hasMoreToolCalls</code> becomes <code>false</code> and the inner loop ends.</p>
+<p>The update of <code>hasMoreToolCalls</code> is the key: it equals <code>!executedToolBatch.terminate</code>. As long as none of this batch of tool calls carries a "terminate signal," the loop continues. The model never has to say "I want to continue" — as long as it emits tool calls, the loop continues by default; the moment it stops emitting them, the inner loop ends and waits to be vetted by steering/follow-up.</p>
 
-<h3>Outer loop: follow-up</h3>
+<h3>The Outer Loop: Follow-ups and Explicit Continuation</h3>
 
-<p>The outer <code>while (true)</code> handles one special case: the agent has no more tool calls and no steering messages, so it <em>should have stopped</em> — yet follow-up messages may be waiting in the queue.</p>
+<p>The outer <code>while (true)</code> handles two "should have stopped but must continue" situations.</p>
 
-<p>The difference between steering and follow-up is timing: <strong>steering</strong> means "interjecting while the agent is still working" (polled at the end of every inner-loop turn), while <strong>follow-up</strong> means "saying the next thing once the agent has finished" (polled by the outer loop after the inner loop ends). This two-level structure lets the product layer implement both "the user typed a clarification while the agent was working" (steering) and "the user queued the next task" (follow-up). Chapter 9 will show how <code>AgentSession</code> drives these two callbacks with two queues.</p>
+<p><strong>Follow-up messages.</strong> The difference between steering and follow-up is timing: <strong>steering</strong> is "interrupting while the agent is still working" (polled at the end of each inner-loop turn); <strong>follow-up</strong> is "let the agent finish, then say the next thing" (polled by the outer loop after the inner loop ends). This two-level structure lets the product layer implement both "the user typed a clarification while the agent works" and "the user queued the next task." Chapter 9 shows how <code>AgentSession</code> drives these two callbacks with two queues.</p>
 
-<h3>Continuation and stopping: all the decision points</h3>
+<p><strong>Explicit continuation.</strong> This is new in v1.x: if <code>finishTurn</code> returned <code>{ action: "continue" }</code> and there are neither tool results nor queued messages at this moment, the outer loop <strong>takes one more context-only turn</strong> to fulfill the decision (the <code>explicitContinuation</code> flag). "Continue" no longer depends on a message happening to be injectable — it is a card in the caller's hand.</p>
 
-<p>Lay out the loop's exit paths in a table and you'll find there are surprisingly few:</p>
+<h3>Continuation and Stopping: All Decision Points</h3>
+
+<p>Line up the loop's exit paths in a table and you'll find it astonishingly short:</p>
 
 <div class="table-wrap">
 <table>
-<thead><tr><th>Decision point</th><th>Condition</th><th>Outcome</th></tr></thead>
+<thead><tr><th>Decision point</th><th>Condition</th><th>Result</th></tr></thead>
 <tbody>
-<tr><td>Model failure</td><td><code>stopReason === "error" | "aborted"</code></td><td>Emit <code>agent_end</code>, return</td></tr>
-<tr><td>Tool termination</td><td>The tool batch returns <code>terminate: true</code></td><td><code>hasMoreToolCalls = false</code>, inner loop ends</td></tr>
-<tr><td>No tool calls</td><td>Assistant message has no <code>toolCall</code> block</td><td><code>hasMoreToolCalls = false</code>, inner loop ends</td></tr>
-<tr><td>Graceful stop</td><td><code>shouldStopAfterTurn()</code> returns true</td><td>Emit <code>agent_end</code>, return</td></tr>
-<tr><td>Follow-up arrives</td><td><code>getFollowUpMessages()</code> is non-empty</td><td>Outer loop continues</td></tr>
-<tr><td>Natural completion</td><td>No tools, no steering, no follow-up</td><td><code>break</code>, emit <code>agent_end</code></td></tr>
+<tr><td>Model failure</td><td><code>stopReason === "error" | "aborted"</code></td><td>Emit <code>agent_end</code>, return (hard exit; <code>finishTurn</code> cannot stop it)</td></tr>
+<tr><td>Tool termination</td><td>Every tool call in the batch has <code>terminate: true</code></td><td><code>hasMoreToolCalls = false</code>; inner loop ends</td></tr>
+<tr><td>No tool calls</td><td>The assistant message has no <code>toolCall</code> blocks</td><td><code>hasMoreToolCalls = false</code>; inner loop ends</td></tr>
+<tr><td>Caller wraps up</td><td><code>finishTurn()</code> returns <code>{ action: "end" }</code></td><td>Emit <code>agent_end</code>, return</td></tr>
+<tr><td>Caller continues</td><td><code>finishTurn()</code> returns <code>{ action: "continue" }</code></td><td>Outer loop takes another turn (even with no new messages)</td></tr>
+<tr><td>Follow-up arrives</td><td><code>getFollowUpMessages()</code> non-empty</td><td>Outer loop continues</td></tr>
+<tr><td>Natural completion</td><td>No tools, no steering, no follow-up, no continuation decision</td><td><code>break</code>, emit <code>agent_end</code></td></tr>
 </tbody>
 </table>
 </div>
 
-<p>No "four layers of compaction," no "escalation ladder," no discriminated union of ten terminal states. The loop's termination reasons have been pushed outward: compaction failures and token limits are handled in <code>transformContext</code> or <code>pi-ai</code>, and ultimately arrive at decision point 3 as <code>stopReason: "error"</code>. This is the minimization philosophy made concrete inside the loop.</p>
+<p>No "multi-layer compaction," no "escalation ladder." Compaction failures and token overflows are handled in <code>transformContext</code>/<code>prepareNextTurn</code> or inside <code>pi-ai</code>, and finally enter the first decision point as <code>stopReason: "error"</code>. This is the minimal philosophy expressed directly inside the loop.</p>
 
 <hr class="sep">
 
-<h2 id="stream-assistant-response"><code>streamAssistantResponse</code>: the LLM boundary</h2>
+<h2 id="declare-tools">Tool Loadout Declarations: <code>declareToolChanges</code></h2>
 
-<p>The only place in the loop that talks to the model is <code>streamAssistantResponse</code>. Its comment hits the nail on the head:</p>
+<p>The skeleton contains a new character the old edition didn't have: <code>declareToolChanges</code>. It handles a core tension of v1.x — <strong>"what the runtime can execute" and "what the model is declared callable" are two different things</strong>.</p>
 
-<blockquote>
-<p>This is where AgentMessage[] gets transformed to Message[] for the LLM.</p>
-</blockquote>
+<p>The source comment says it plainly: <code>context.tools</code> is what the runtime can execute; the transcript's system messages declare what the model may call. Before every message injection, the difference between the two is computed as <code>toolsAdded</code>/<code>toolsRemoved</code> and announced to the model via a system message. An extension registered a new tool mid-session? The next system message tells the model "you now have these tools." A tool was removed? Announced the same way.</p>
+
+<p>This mechanism is the foundation of Chapter 4's "tool exposure model": codemode, tool_search, and MCP's on-demand exposure all ultimately land on "the delta between the transcript's declarations and the actually executable set." The loop itself doesn't care about exposure policy — it only faithfully broadcasts the delta.</p>
+
+<hr class="sep">
+
+<h2 id="stream-assistant-response"><code>streamAssistantResponse</code>: The LLM Boundary</h2>
+
+<p>The only place in the loop that touches the model is <code>streamAssistantResponse</code>. The v1.8.0 version is shorter than the old one, because "system prompt and tool declarations" no longer need to be assembled here — Chapter 2's <code>normalizeContext()</code> has taken over that job:</p>
 
 <pre class="code" data-lang="ts" data-file="packages/agent/src/agent-loop.ts">async function streamAssistantResponse(
 	context: AgentContext,
@@ -274,166 +315,131 @@ export async function runAgentLoop(
 	emit: AgentEventSink,
 	streamFunction: StreamFn,
 ): Promise&lt;AssistantMessage&gt; {
-	// 1. 可选的上下文变换（AgentMessage[] → AgentMessage[]）
+	// Apply context transform if configured (AgentMessage[] → AgentMessage[])
 	let messages = context.messages;
 	if (config.transformContext) {
 		messages = await config.transformContext(messages, signal);
 	}
 
-	// 2. 转换成 LLM 消息（AgentMessage[] → Message[]）
+	// Convert to LLM-compatible messages (AgentMessage[] → Message[])
 	const llmMessages = await config.convertToLlm(messages);
 
-	// 3. 构建 LLM 上下文
-	const llmContext: Context = {
-		systemPrompt: context.systemPrompt,
-		messages: llmMessages,
-		tools: context.tools,
-	};
+	const llmContext = normalizeContext({ messages: llmMessages });
 
-	// 4. 解析 API key（对会过期的 token 很重要）
+	// Resolve API key (important for expiring tokens)
 	const resolvedApiKey =
 		(config.getApiKey ? await config.getApiKey(config.model.provider) : undefined) || config.apiKey;
 
-	// 5. 调用 StreamFn，迭代事件流
-	const response = await streamFunction(config.model, llmContext, { ...config, apiKey: resolvedApiKey, signal });
-
-	let partialMessage: AssistantMessage | null = null;
-	let addedPartial = false;
-	for await (const event of response) {
-		switch (event.type) {
-			case "start":
-				partialMessage = event.partial;
-				context.messages.push(partialMessage);
-				addedPartial = true;
-				await emit({ type: "message_start", message: { ...partialMessage } });
-				break;
-			case "text_delta": /* ...各类 delta... */
-				if (partialMessage) {
-					partialMessage = event.partial;
-					context.messages[context.messages.length - 1] = partialMessage;
-					await emit({ type: "message_update", assistantMessageEvent: event, message: { ...partialMessage } });
-				}
-				break;
-			case "done":
-			case "error": {
-				const finalMessage = await response.result();
-				context.messages[context.messages.length - 1] = finalMessage;
-				await emit({ type: "message_end", message: finalMessage });
-				return finalMessage;
-			}
-		}
-	}
-	// ...
+	const response = await streamFunction(config.model, llmContext, {
+		...config,
+		apiKey: resolvedApiKey,
+		identity: mergeClientIdentity(DEFAULT_AGENT_IDENTITY, config.identity),
+		signal,
+	});
+	// ...（start / 各类 delta / done / error 的事件折叠，见下文）
 }</pre>
 
-<p>A few designs here are worth noting.</p>
+<p>A few designs worth noting.</p>
 
-<p><strong>Two message conversions, each with a clear responsibility.</strong> <code>transformContext</code> works at the <code>AgentMessage</code> level (trimming old messages, injecting external context), while <code>convertToLlm</code> translates <code>AgentMessage[]</code> into the provider's <code>Message[]</code> (filtering out UI-only custom messages). Chapter 7's compaction hangs off <code>transformContext</code>; Chapter 5's custom-message filtering hangs off <code>convertToLlm</code>. Two slots, two concerns.</p>
+<p><strong>Two message transformations, clearly divided.</strong> <code>transformContext</code> works at the <code>AgentMessage</code> level (pruning old messages, injecting external context); <code>convertToLlm</code> translates <code>AgentMessage[]</code> into providers' <code>Message[]</code> (filtering out UI-only custom messages). Chapter 7's compaction hangs on <code>transformContext</code>/<code>prepareNextTurn</code>; Chapter 5's custom-message filtering hangs on <code>convertToLlm</code>. Two slots, two concerns.</p>
 
-<p><strong>In-place updates of the partial message.</strong> When streaming starts, the <code>start</code> event brings a <code>partial</code> message that gets pushed into <code>context.messages</code>; each subsequent delta event <strong>replaces the last element of the array</strong> with the new <code>partial</code> (<code>context.messages[context.messages.length - 1] = partialMessage</code>). So the context always holds exactly one "in-progress" assistant message rather than one per delta. On <code>done</code>/<code>error</code>, it is replaced by the final message from <code>response.result()</code>.</p>
+<p><strong>In-place updates of the partial message.</strong> When streaming starts, the <code>start</code> event brings a <code>partial</code> message that gets pushed into <code>context.messages</code>; every subsequent delta event <strong>replaces the last element of the array</strong> with the new <code>partial</code>. The context thus always holds exactly one "being generated" assistant message, not one per delta. On <code>done</code>/<code>error</code>, the final message from <code>response.result()</code> replaces it — and the result gets stamped with the <code>thinkingLevel</code> recorded at request time.</p>
 
-<p><strong><code>getApiKey</code> is resolved on every call.</strong> The comment explains why: short-lived OAuth tokens, like GitHub Copilot's, can expire during a long tool-execution phase. Re-resolving the key before every model call avoids requesting with stale credentials.</p>
+<p><strong><code>getApiKey</code> resolves on every call.</strong> The comment explains why: short-lived OAuth tokens like GitHub Copilot's can expire during long tool-execution phases. Re-resolving the key before every model call avoids requesting with stale credentials.</p>
 
-<p><strong><code>done</code> and <code>error</code> take the same path.</strong> Because <code>EventStream</code>'s <code>result()</code> also resolves on error (resolving to the <code>stopReason: "error"</code> message), there's no need to distinguish success from failure here — just take the final message, emit <code>message_end</code>, and return. Failure handling is deferred to step 3 of the loop body (checking <code>stopReason</code>).</p>
+<p><strong><code>done</code> and <code>error</code> take the same path.</strong> Because <code>EventStream</code>'s <code>result()</code> resolves normally on failure (resolving to that <code>stopReason: "error"</code> message), there is no need to distinguish success from failure here — take the final message, emit <code>message_end</code>, return. Failure handling is deferred to the loop body's error check.</p>
 
 <hr class="sep">
 
-<h2 id="truncation">Truncation Protection: When Output Is Cut Off by the Token Limit</h2>
+<h2 id="truncation">Truncation Protection: When Output Is Cut by the Token Limit</h2>
 
-<p>One piece of defensive code in the loop sits behind a real trap. When an assistant response has <code>stopReason === "length"</code> (output cut off by the token limit), the tool calls it emitted may carry <strong>truncated arguments</strong>.</p>
+<p>There is one piece of defensive code in the loop, and behind it is a real trap. When an assistant response has <code>stopReason === "length"</code> (output truncated by the token cap), the tool calls it emitted may carry <strong>truncated arguments</strong>.</p>
 
-<p>The problem: streaming tool-call arguments are parsed incrementally by a "best-effort JSON salvager." A truncated tool call's arguments might happen to parse and validate, yet be silently incomplete — say, a file path cut off halfway. Executing such a tool call is dangerous.</p>
+<p>The problem: streamed tool-call arguments are incrementally parsed by a "best-effort JSON salvager." A truncated tool call's arguments might happen to parse and validate, yet be silently incomplete — say, a file path cut in half. Executing such a tool call is dangerous.</p>
 
-<p>The loop's response is to fail every tool call in the batch outright:</p>
+<p>The loop's response is to fail the entire batch outright:</p>
 
 <pre class="code" data-lang="ts" data-file="packages/agent/src/agent-loop.ts">const executedToolBatch =
 	message.stopReason === "length"
 		? await failToolCallsFromTruncatedMessage(toolCalls, emit)
 		: await executeToolCalls(currentContext, message, config, signal, emit);</pre>
 
-<p><code>failToolCallsFromTruncatedMessage</code> produces an error result for each tool call, telling the model:</p>
+<p><code>failToolCallsFromTruncatedMessage</code> generates an error result for every tool call, telling the model:</p>
 
 <blockquote>
 <p>Tool call "X" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.</p>
 </blockquote>
 
-<p>The model will then re-issue complete tool calls. It's a safety choice of "rather fail than execute a suspect call" — and since the failure results are fed back into the context, the loop naturally continues, giving the model a chance to retry.</p>
+<p>So the model re-issues complete tool calls. This is the safe choice of "rather fail than execute a suspicious call" — and because the failure results are fed back into the context, the loop continues naturally, giving the model a chance to re-send.</p>
 
 <hr class="sep">
 
-<h2 id="prepare-next-turn"><code>prepareNextTurn</code>: the between-turns makeover</h2>
+<h2 id="agent-event"><code>AgentEvent</code>: The Language of the Loop</h2>
 
-<p><code>prepareNextTurn</code> is an easily overlooked but powerful hook. Called after each <code>turn_end</code>, it can return a new <code>context</code>, <code>model</code>, or <code>thinkingLevel</code>:</p>
+<p>The loop speaks nothing else but <code>AgentEvent</code>. This discriminated union (<code>packages/agent/src/types.ts</code>) is the loop's only communication language with the outside world — ten events covering the lifecycles of four levels: agent, turn, message, and tool (the full list is in Chapter 1). The small v1.8.0 change: <code>tool_execution_end</code> gained <code>durationMs</code> (the monotonic-clock duration of <code>execute()</code>).</p>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/agent-loop.ts">const nextTurnSnapshot = await config.prepareNextTurn?.({ message, toolResults, context: currentContext, newMessages });
-if (nextTurnSnapshot) {
-	currentContext = nextTurnSnapshot.context ?? currentContext;
-	config = {
-		...config,
-		model: nextTurnSnapshot.model ?? config.model,
-		reasoning: nextTurnSnapshot.thinkingLevel === undefined ? config.reasoning : /* ... */,
-	};
-}</pre>
+<p><code>message_update</code> is emitted only while an assistant message is streaming, carrying the raw <code>AssistantMessageEvent</code> (from <code>pi-ai</code>) so consumers can do incremental rendering.</p>
 
-<p>Note that what it replaces are the loop's <strong>local variables</strong>, <code>currentContext</code> and <code>config</code> — the next turn uses the new values. This lets the product layer switch models mid-conversation (e.g., "use a stronger model for this task"), re-read the session tree to pick up changes made while it runs, or adjust the thinking level. Chapter 9 will show how <code>AgentSession</code> uses this hook to rebuild the context from the session tree between turns.</p>
+<p>The core <code>Agent</code> class (<code>packages/agent/src/agent.ts</code>, 623 lines) plays the role of <strong>reducer</strong> for this event stream. Its <code>processEvents(event)</code> method updates its mutable state according to the event type — <code>message_end</code> pushes the message into <code>messages</code>, <code>tool_execution_start/end</code> add to and remove from the <code>pendingToolCalls</code> set — then dispatches events to all subscribers. It also holds two message queues that connect the loop's two polling slots to the product world:</p>
 
-<hr class="sep">
+<pre class="code" data-lang="ts" data-file="packages/agent/src/agent.ts">steer(message: AgentMessage): void {
+	this.steeringQueue.enqueue(message);
+}
 
-<h2 id="agent-event"><code>AgentEvent</code>: the language of the loop</h2>
+followUp(message: AgentMessage): void {
+	this.followUpQueue.enqueue(message);
+}
+// getSteeringMessages: () =&gt; this.steeringQueue.drain()
+// getFollowUpMessages: () =&gt; this.followUpQueue.drain()
+// 两个队列默认 "one-at-a-time"：每次只交付最旧的一条，其余留到下一个排空点</pre>
 
-<p>The loop says nothing but <code>AgentEvent</code>. This discriminated union (<code>packages/agent/src/types.ts</code>) is the loop's only language for talking to the outside world:</p>
+<p><code>prompt()</code> throws directly when the agent is busy, with a message suggesting "use <code>steer()</code> or <code>followUp()</code> to queue" — the API's shape itself educates users about the difference between the two timings. Chapter 5 details <code>Agent</code>'s state management.</p>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/types.ts">export type AgentEvent =
-	// Agent 生命周期
-	| { type: "agent_start" }
-	| { type: "agent_end"; messages: AgentMessage[] }
-	// 轮次生命周期 - 一个轮次 = 一次助手响应 + 其工具调用/结果
-	| { type: "turn_start" }
-	| { type: "turn_end"; message: AgentMessage; toolResults: ToolResultMessage[] }
-	// 消息生命周期 - user、assistant、toolResult 都会发
-	| { type: "message_start"; message: AgentMessage }
-	| { type: "message_update"; message: AgentMessage; assistantMessageEvent: AssistantMessageEvent }
-	| { type: "message_end"; message: AgentMessage }
-	// 工具执行生命周期
-	| { type: "tool_execution_start"; toolCallId: string; toolName: string; args: any }
-	| { type: "tool_execution_update"; toolCallId: string; toolName: string; args: any; partialResult: any }
-	| { type: "tool_execution_end"; toolCallId: string; toolName: string; result: any; isError: boolean };</pre>
-
-<p>Ten events cover the lifecycles of four layers: agent, turn, message, and tool. <code>message_update</code> fires only while an assistant message is streaming, carrying the raw <code>AssistantMessageEvent</code> (from <code>pi-ai</code>) so consumers can render incrementally.</p>
-
-<p>The core <code>Agent</code> class (<code>packages/agent/src/agent.ts</code>) plays the role of a <strong>reducer</strong> over this event stream. Its <code>processEvents(event)</code> method updates its mutable state according to event type — <code>message_end</code> appends a message to <code>messages</code>, <code>tool_execution_start/end</code> add or remove entries in the <code>pendingToolCalls</code> set — and then dispatches the events to all subscribers. Chapter 5 will detail <code>Agent</code>'s state management.</p>
-
-<p>This "the loop emits events, upper layers reduce" architecture lets a single loop serve completely different consumers: the TUI renders events into pixels, print mode writes them out as text or JSON, and RPC mode serializes them across a pipe. They all subscribe to the same <code>AgentEvent</code> stream, differing only in how they reduce it. Chapter 11 will show how the three operating modes consume this stream.</p>
+<p>This "loop emits events, upper layers reduce" architecture lets the same loop serve completely different consumers: the TUI renders events into a screen, print mode writes them as text, JSON mode serializes them to JSONL, RPC mode serializes them across a pipe. They subscribe to the same <code>AgentEvent</code> stream; only the reduction differs. Chapter 11 shows how the four operating modes consume this stream.</p>
 
 <hr class="sep">
 
-<h2 id="walkthrough">A Worked Example: "Fix the Bug in auth.ts"</h2>
+<h2 id="proxy">A New Resident: <code>proxy.ts</code> and Stream Proxying</h2>
 
-<p>Let's make the loop concrete. We'll trace three turns of a real interaction.</p>
+<p>v1.8.0's core package has one file the old edition didn't: <code>proxy.ts</code> (398 lines). Its header comment states the purpose in one sentence:</p>
+
+<blockquote>
+<p>Proxy stream function for apps that route LLM calls through a server. The server manages auth and proxies requests to LLM providers.</p>
+</blockquote>
+
+<p><code>streamProxy(model, context, options)</code> is a standard <code>StreamFn</code> implementation, but it doesn't connect to any provider directly — it sends requests to <strong>a server you manage</strong>, which holds the auth and proxies them to the LLM providers. The server returns <code>ProxyAssistantMessageEvent</code>s with "partial fields stripped" (saving bandwidth), and the client rebuilds the <code>AssistantMessage</code> from them.</p>
+
+<p>Putting it in the core is yet another self-revision of "minimalism": rather than making every application write its own "call models through a server" adapter, make this path a core-shipped stream function isomorphic to the direct <code>StreamFn</code> — the loop code doesn't change a line; swap one <code>streamFn</code> and you move from "direct API" to "through a server." This also explains the easily overlooked edge in Chapter 1's Figure 1: between the durable/chord ecosystem and the core, the connector is the stream function, not a package dependency.</p>
+
+<hr class="sep">
+
+<h2 id="walkthrough">A Walkthrough: "Fix the Bug in auth.ts"</h2>
+
+<p>Let's make the loop concrete. Trace three real turns of one interaction.</p>
 
 <p><strong>User input:</strong> <code>Fix the null pointer bug in src/auth/validate.ts</code></p>
 
-<p><strong>Turn 1: the model reads the file.</strong> <code>runAgentLoop</code> emits <code>agent_start</code> and <code>turn_start</code>, then emits <code>message_start</code>/<code>message_end</code> for the user message. First pass through the inner loop: <code>streamAssistantResponse</code> calls the model, which streams back "let me take a look at this file" plus one <code>toolCall</code>: <code>read({ path: "src/auth/validate.ts" })</code>. <code>stopReason</code> is <code>toolUse</code>, not error, so we continue. One tool call is extracted, and <code>executeToolCalls</code> runs it (read is concurrency-safe; Chapter 4 goes into detail), with the file content appended to the context as a <code>toolResult</code>. <code>hasMoreToolCalls = true</code> (no terminate). <code>turn_end</code>. <code>shouldStopAfterTurn</code> returns false. Poll steering — none. The inner loop continues.</p>
+<p><strong>Turn 1: the model reads a file.</strong> <code>runAgentLoop</code> emits <code>agent_start</code> and <code>turn_start</code>, and emits <code>message_start</code>/<code>message_end</code> for the user message. First inner-loop iteration: <code>streamAssistantResponse</code> calls the model, which streams "let me look at this file" plus one <code>toolCall</code>: <code>read({ path: "src/auth/validate.ts" })</code>. <code>stopReason</code> is <code>toolUse</code>, not error, so we continue. One tool call is extracted; <code>executeToolCalls</code> runs it (read is concurrency-safe; Chapter 4 in detail); the file content is appended to the context as a <code>toolResult</code>. <code>hasMoreToolCalls = true</code> (no terminate). <code>finishTurn</code> is unset (or returns undefined); <code>turn_end</code>. Poll steering — nothing. Inner loop continues.</p>
 
-<p><strong>Turn 2: the model edits the file.</strong> <code>turn_start</code>. The model streams back "there's a bug at line 42 — <code>userId</code> could be null" plus one <code>toolCall</code>: <code>edit({ path: ..., old_string: ..., new_string: ... })</code>. edit isn't concurrency-safe, but this batch has only one tool, so it runs serially. The edit applies cleanly; the <code>toolResult</code> is appended. <code>turn_end</code>. Continue.</p>
+<p><strong>Turn 2: the model edits the file.</strong> <code>prepareNextTurn</code> is called (the first turn's tool results are its input) and returns undefined — keep things as they are. <code>turn_start</code>. The model streams "line 42 has the bug — <code>userId</code> can be null" plus one <code>toolCall</code>: <code>edit({ path: ..., old_string: ..., new_string: ... })</code>. edit is not concurrency-safe, but this batch has only one tool, so it runs sequentially. The edit applies; the <code>toolResult</code> is appended. <code>turn_end</code>. Continue.</p>
 
-<p><strong>Turn 3: the model declares done.</strong> <code>turn_start</code>. The model streams back "I added a guard clause that fixes the null pointer bug." No <code>toolCall</code> block. <code>toolCalls.length === 0</code>, so <code>hasMoreToolCalls</code> stays <code>false</code>. <code>turn_end</code>. <code>shouldStopAfterTurn</code> returns false. Poll steering — none. The inner-loop condition <code>hasMoreToolCalls || pendingMessages.length &gt; 0</code> is false, so we exit the inner loop. The outer loop polls for follow-up — none. <code>break</code>. Emit <code>agent_end</code>.</p>
+<p><strong>Turn 3: the model declares completion.</strong> <code>turn_start</code>. The model streams "I added a guard clause that fixes the null pointer bug." No <code>toolCall</code> blocks. <code>toolCalls.length === 0</code>, so <code>hasMoreToolCalls</code> stays <code>false</code>. <code>turn_end</code>. Poll steering — nothing. The inner-loop condition <code>hasMoreToolCalls || pendingMessages.length &gt; 0</code> is false; exit the inner loop. The outer loop polls follow-up — nothing. No <code>explicitContinuation</code>. <code>break</code>. Emit <code>agent_end</code>.</p>
 
-<p>In total: three model calls, two tool executions, zero permission prompts (Pi Agent has no per-tool approval; see Chapter 1). The entire flow completes within the same two-level <code>while</code> structure, with not a single special-case branch.</p>
+<p>Total: three model calls, two tool executions, zero permission dialogs (Pi Agent has no per-tool approval; Chapter 1 in detail). The whole flow completes inside the same two-level <code>while</code> structure, with no special branch anywhere.</p>
 
 <hr class="sep">
 
 <h2 id="practice">Practical Takeaways</h2>
 
-<p>Pi Agent's loop offers four transferable patterns for "how to design an agent's main loop."</p>
+<p>Pi Agent's loop offers four transferable patterns for "how to design an agent main loop."</p>
 
-<p><strong>Trade contract discipline for loop simplicity.</strong> Make every collaborator of the loop — model calls, message conversion, stop decisions, message queues — promise "never throw; failure is a return value." The problem it solves: <code>try/catch</code> scattered throughout the loop, error handling entangled with the normal flow. Once the exception path is excluded by contract, the loop degenerates into a plain sequence of steps. The cost is that you must implement these contracts seriously — but the complexity is pushed to the boundaries instead of pervading the core.</p>
+<p><strong>Trade contract discipline for loop simplicity.</strong> Make every collaborator of the loop (model calls, message conversion, stop decisions, message queues) promise "never throw; failures are return values." The problem it solves: <code>try/catch</code> scattered through the loop, error handling entangled with normal logic. When the exception path is closed off by contract, the loop degrades into a straight sequence of steps. The cost is that you must implement these contracts seriously — but the complexity is pushed to the boundary instead of smearing through the core.</p>
 
-<p><strong>Separate loop logic from the observable wrapper.</strong> The core loop knows only one <code>emit</code> callback; the <code>EventStream</code> wrapper is a paper-thin bridge. The problem it solves: a loop locked into a single consumption style. When <code>runLoop</code> depends on no streaming abstraction, any orchestrator can drive it however it likes — an in-memory Agent, a persistent Harness, a product session — all reusing the same loop.</p>
+<p><strong>Separate loop logic from observable wrapping.</strong> The core loop knows only one <code>emit</code> callback; the <code>EventStream</code> wrapper is a thin bridge. The problem it solves: the loop being nailed to one consumption style. When <code>runLoop</code> depends on no streaming abstraction, any orchestrator can drive it in any way — in-memory agents, SDK apps, product sessions all reuse the same loop.</p>
 
-<p><strong>Use nested loops to express events with different timing.</strong> The inner loop handles "interjections during work" (steering); the outer loop handles "continuations after work" (follow-up). The problem it solves: conflating the two timings, so either interjections get ignored or continuations fire too early. With two loops, two queues, and two callback slots, the timing semantics become clear.</p>
+<p><strong>Use nested loops for events of different timing.</strong> The inner loop handles "interrupts during work" (steering); the outer loop handles "continuations after work" (follow-ups and explicit continue decisions). The problem it solves: conflating the two timings, so interrupts get ignored or continuations fire early. Two loops, two queues, two callback slots — the timing semantics become clear.</p>
 
-<p><strong>Be skeptical of results that look successful but are actually suspect.</strong> A truncated tool call's arguments may parse yet be incomplete — better to fail them and let the model re-issue than to execute a suspect call. The problem it solves: the "best-effort" nature of incremental streaming parsing quietly produces half-baked data. In agent systems, "it parses" does not equal "it's safe," and paranoia about edge cases is worth it.</p>
+<p><strong>Stay suspicious of results that "look fine but aren't."</strong> Truncated tool-call arguments may parse yet be silently incomplete — rather fail them and let the model re-issue than execute a suspicious call. The problem it solves: the "best-effort" nature of streaming incremental parsing quietly produces half-baked data. In agent systems, "parseable" does not mean "safe"; paranoia about edge cases pays.</p>
 
 <p>If you were starting from scratch, the minimal loop skeleton would be:</p>
 
@@ -446,7 +452,7 @@ if (nextTurnSnapshot) {
       if (msg.stopReason === "error" || msg.stopReason === "aborted") return end();
       const calls = toolCalls(msg);
       hasMore = calls.length ? !execute(calls).terminate : false;
-      if (await config.shouldStopAfterTurn?.()) return end();
+      if ((await config.finishTurn?.())?.action === "end") return end();
       pending = await config.getSteeringMessages?.() || [];
     }
     const followUp = await config.getFollowUpMessages?.() || [];
@@ -456,17 +462,19 @@ if (nextTurnSnapshot) {
   return end();
 }</pre>
 
-<p>Every detail in Pi Agent's loop is a refinement of this skeleton: <code>streamAssistantResponse</code> refines the model call, <code>failToolCallsFromTruncatedMessage</code> refines tool execution, and <code>prepareNextTurn</code> refines the between-turn transition. Start from the skeleton, and add a refinement only when you actually encounter the problem it solves.</p>
+<p>Every detail of Pi Agent's loop refines this skeleton: <code>streamAssistantResponse</code> refines the model call, <code>failToolCallsFromTruncatedMessage</code> refines tool execution, <code>prepareNextTurn</code>/<code>prepareRequest</code> refine between-turn transitions. Start from the skeleton and add each refinement only when you actually meet the problem it solves.</p>
 
 <hr class="sep">
 
 <h2 id="summary">Summary</h2>
 
-<p>Pi Agent's core loop is a two-level nested <code>while</code>: the inner level handles tool calls and steering, the outer level handles follow-up. It emits ten kinds of <code>AgentEvent</code> through the <code>emit</code> callback, meets the model world through <code>StreamFn</code>, and pushes compaction, stopping, resumption, and between-turn transitions entirely outward through a set of never-throw callback slots (<code>transformContext</code>, <code>convertToLlm</code>, <code>shouldStopAfterTurn</code>, <code>prepareNextTurn</code>, <code>getSteeringMessages</code>, <code>getFollowUpMessages</code>).</p>
+<p>Pi Agent's core loop is a two-level nested <code>while</code>: the inner loop handles tool calls and steering; the outer loop handles follow-ups and explicit continuation. It emits ten <code>AgentEvent</code>s through an <code>emit</code> callback, meets the world of models through <code>StreamFn</code>, and pushes compaction, stopping, continuation, and between-turn transitions entirely outward through a set of "never throw" callback slots (<code>transformContext</code>, <code>convertToLlm</code>, <code>finishTurn</code>, <code>prepareRequest</code>, <code>prepareNextTurn</code>, <code>getSteeringMessages</code>, <code>getFollowUpMessages</code>).</p>
 
-<p>It is clean not because agents are simple, but because the complexity has been deliberately pushed outside the loop. Understand that, and you grasp Pi Agent's most fundamental disagreement with the all-in-one route: it's not about who does more, but about where each one places its complexity.</p>
+<p>It is clean not because agent-hood is simple, but because complexity was consciously pushed outside the loop. Understanding this is understanding the most fundamental divergence between Pi Agent and the monolith route: it is not about who does more, but about who places the complexity where.</p>
 
-<p>In the next chapter, we zoom in on the <code>executeToolCalls</code> that the loop glossed over — how tools are defined, validated, and executed, and how concurrency happens safely.</p>
+<p><strong>The loop writes only what happens within one turn; everything around the turn — compaction, stopping, continuation, retries — is left to the callback slots.</strong></p>
+
+<p>Next chapter, we zoom into the <code>executeToolCalls</code> that the loop brushed past — how tools are defined, validated, and executed, and how concurrency happens safely.</p>
 
 <div id="pb-nav-holder"></div>
 </article>
@@ -474,5 +482,35 @@ if (nextTurnSnapshot) {
 </div>
 
 <script src="../common.js?v=__CACHE_BUST__"></script>
+<script>
+PB.fig("loop-shape", function (d) {
+  d.group({ x: 30, y: 40, w: 820, h: 560, label: "Outer loop · while (true) — catches follow-ups and explicit continuation", tone: "gold" });
+  d.group({ x: 70, y: 100, w: 560, h: 460, label: "Inner loop · while (hasMoreToolCalls || pendingMessages)", tone: "teal" });
+
+  var SW = 480, SX = 110;
+  d.box({ id: "s1", x: SX, y: 140, w: SW, h: 46, title: "prepareNextTurn · inject steering / prepared messages", tone: "slate", titleSize: 12, size: 10.5 });
+  d.box({ id: "s2", x: SX, y: 206, w: SW, h: 46, title: "prepareRequest · last rewrite before the request", tone: "slate", titleSize: 12, size: 10.5 });
+  d.box({ id: "s3", x: SX, y: 272, w: SW, h: 46, title: "streamAssistantResponse · StreamFn", tone: "accent", titleSize: 12 });
+  d.box({ id: "s4", x: SX, y: 338, w: SW, h: 46, title: "error / aborted → settle up and exit (hard exit)", tone: "violet", titleSize: 12, size: 11 });
+  d.box({ id: "s5", x: SX, y: 404, w: SW, h: 46, title: "executeToolCalls · parallel/sequential · length → fail all", tone: "slate", titleSize: 12, size: 10.5 });
+  d.box({ id: "s6", x: SX, y: 470, w: SW, h: 46, title: "finishTurn · decide continue / end · turn_end", tone: "gold", titleSize: 12, size: 10.5 });
+
+  d.arrow("s1", "s2", { from: "bottom", to: "top" });
+  d.arrow("s2", "s3", { from: "bottom", to: "top" });
+  d.arrow("s3", "s4", { from: "bottom", to: "top", dashed: true });
+  d.arrow("s3", "s5", { from: "bottom", to: "top" });
+  d.arrow("s5", "s6", { from: "bottom", to: "top" });
+  d.arrow("s6", "s1", { from: "left", to: "left", bend: -34 });
+
+  d.box({ id: "steer", x: 680, y: 140, w: 150, h: 56, title: "getSteering", lines: ["poll queued messages at turn end"], tone: "teal", titleSize: 11.5, size: 10 });
+  d.box({ id: "follow", x: 680, y: 470, w: 150, h: 56, title: "getFollowUp", lines: ["polled after inner loop ends"], tone: "gold", titleSize: 11.5, size: 10 });
+  d.arrow("s6", "steer", { from: "right", to: "bottom", dashed: true, bend: -20 });
+  d.arrow("steer", "s1", { from: "top", to: "right", dashed: true });
+  d.arrow("s6", "follow", { from: "right", to: "left", dashed: true });
+  d.path([[830, 498], [845, 498], [845, 70], [440, 70]], { dashed: true });
+
+  d.text("terminate / end / no messages → agent_end", 440, 622, { size: 11.5, color: d.theme.muted, halo: true });
+});
+</script>
 </body>
 </html>

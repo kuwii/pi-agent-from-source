@@ -14,57 +14,94 @@
 
 <header class="chapter-head">
   <p class="chapter-kicker">Part IV · Coding Agent Product</p>
-  <h1>Chapter 9: AgentSession – The Central Orchestrator</h1>
-  <p class="chapter-sub">The heart of the product layer: how a line of input passes through extension interception, skill expansion, queueing, and validation before it reaches the core loop</p>
+  <h1>Chapter 9: AgentSession — The Central Orchestrator</h1>
+  <p class="chapter-sub">The heart of the product layer: how one line of input passes through extension interception, skill expansion, queuing, and validation before reaching the core loop — and how a failed turn is rescued by retry, compaction, and continuation</p>
 </header>
 
 <h2 id="heart">The Heart of the Product Layer</h2>
 
-<p>In Chapter 8 we saw that the three operating modes share a single <code>runtime</code>. At the core of this runtime is one object: <code>AgentSession</code> (<code>packages/coding-agent/src/core/agent-session.ts</code>, 3,333 lines). It is the heart of the product layer – every mode drives the conversation through it, and every product-level concern converges here.</p>
+<p>In Chapter 8 we saw that all four operating modes share the same <code>runtime</code>. At the core of that runtime is one object: <code>AgentSession</code> (<code>packages/coding-agent/src/core/agent-session.ts</code>, <strong>4,616 lines</strong>). It is the heart of the product layer — the file header introduces itself: this class is shared by all run modes and encapsulates agent state access, event subscription with automatic session persistence, model and thinking-level management, compaction, bash execution, and session switching and branching. "Modes use this class and add their own I/O layer on top."</p>
 
-<p>Recall the key conclusion of Chapter 6: the product layer does not use <code>pi-agent-core</code>'s <code>AgentHarness</code>; it builds its own orchestration. <code>AgentSession</code> is that self-built orchestrator. Sitting on top of the core <code>Agent</code>, it translates the pristine <code>AgentEvent</code> stream of Chapter 3 into a much richer product-level event stream, and expands the act of "the user typed a line" into a chain of product logic – extension interception, skill expansion, template substitution, model validation, auth checks, compaction decisions.</p>
+<p>Recall the key conclusion of Chapter 6: the product layer does not use pi-agent-core's <code>AgentHarness</code> (it has been deleted); it built its own orchestration. <code>AgentSession</code> is that self-built orchestrator. It sits on top of the core <code>Agent</code>, translating the pure <code>AgentEvent</code> stream from Chapter 3 into a much richer product-level event stream, and unfolding "the user typed a line" into a chain of product logic — extension interception, skill expansion, template replacement, model validation, auth checks, compaction decisions.</p>
 
-<p>This chapter dissects this orchestrator. By the end you will understand why a "minimal core" does not mean a "simple product": the core can be small, but a complete CLI product still has just as much to handle – it is simply that all of it lives outside the core.</p>
+<p>And the v1.x <code>AgentSession</code> has one more identity than the old version: it is no longer just a "translator + funnel" — it is also <strong>the host of the outer loop</strong>. The core <code>Agent</code> finishes one run and hands back control; every "what happens after a turn" decision — retry, compaction recovery, queue continuation — lives in <code>AgentSession</code>. This chapter follows that thread.</p>
 
 <hr class="sep">
 
 <h2 id="wraps">What It Wraps</h2>
 
-<p><code>AgentSession</code> is built from an <code>AgentSessionConfig</code> (<code>packages/coding-agent/src/core/agent-session.ts</code>):</p>
+<p><code>AgentSession</code> is built from an <code>AgentSessionConfig</code>. The v1.x configuration list has grown noticeably, and almost every added field is a new story:</p>
 
 <pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/agent-session.ts">export interface AgentSessionConfig {
-	agent: Agent;                  // 核心 Agent（第 5 章）
-	sessionManager: SessionManager; // JSONL 会话持久化（第 5 章）
-	settingsManager: SettingsManager; // 设置
+	agent: Agent;                    // 核心 Agent（第 3 章）
+	sessionManager: SessionManager;  // 会话树持久化（第 5 章）
+	settingsManager: SettingsManager;
 	cwd: string;
-	scopedModels?: Array&lt;{ model: Model&lt;any&gt;; thinkingLevel?: ThinkingLevel }&gt;; // Ctrl+P 循环的模型
-	resourceLoader: ResourceLoader; // 扩展/skills/模板/主题/上下文文件
-	customTools?: ToolDefinition[]; // SDK 注册的自定义工具
-	modelRuntime: ModelRuntime;     // pi-ai 的模型运行时
-	// ...
+	scopedModels?: Array&lt;{ model: Model&lt;any&gt;; thinkingLevel?: ThinkingLevel }&gt;; // Ctrl+P 循环
+	resourceLoader: ResourceLoader;  // 扩展/skills/模板/主题/上下文文件
+	customTools?: ToolDefinition[];
+	modelRuntime: ModelRuntime;      // pi-ai 的模型运行时
+	cacheWarmer?: ...;               // 保持上一个请求的 prompt cache 温热（第 2 章）
+	initialActiveToolNames?: string[];
+	usesDefaultTools?: boolean;
+	defaultToolModifiers?: string[]; // --tools 的 +name/-name 修饰
+	allowedToolNames?: string[];     // 工具曝光白名单（含 MCP 曝光模型，第 15 章）
+	excludedToolNames?: string[];
+	baseToolsOverride?: Record&lt;string, AgentTool&gt;;
+	extensionRunnerRef?: { current?: ExtensionRunner };
+	sessionStartEvent?: SessionStartEvent;
 }</pre>
 
-<p>This configuration list reveals <code>AgentSession</code>'s "convergence" role: it holds the core <code>Agent</code>, session management, settings, the model runtime, the resource loader, and custom tools. Components from different packages and subsystems are assembled here into a usable product.</p>
+<p>Note the comment on <code>allowedToolNames</code>: a non-empty allowlist without <code>mcp__</code> entries still keeps MCP tools registered for codemode and tool_search — "only tool_search can declare them." The tool exposure model (Chapters 4 and 15) leaves its opening right here in the configuration.</p>
 
-<p>At construction time, <code>AgentSession</code> subscribes to the core <code>Agent</code>'s event stream:</p>
+<p>Where is the core <code>Agent</code> created? In <code>createAgentSession</code> in <code>src/core/sdk.ts</code>. Look at what gets stuffed into the <code>Agent</code>'s slots:</p>
 
-<pre class="code" data-lang="ts">this._unsubscribeAgent = this.agent.subscribe(this._handleAgentEvent);</pre>
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/sdk.ts">	const agent = new Agent({
+		initialState: {
+			systemPrompt: "",
+			model,
+			thinkingLevel,
+			tools: [],
+			messages: existingSession.messages,
+		},
+		convertToLlm: convertToLlmWithBlockImages,
+		streamFn: async (model, context, options) =&gt; {
+			const requestOptions = buildRequestOptions(options);
+			// 只有会话请求才替换缓存条目，压缩/摘要用自己的路由 id
+			if (options?.sessionId === sessionManager.getSessionId()) {
+				cacheWarmer.start({ model, context, options: requestOptions }, cacheContextIsCurrent(model));
+			}
+			return modelRuntime.streamSimple(model, context, requestOptions);
+		},
+		onPayload: transformProviderPayload,
+		onResponse: handleProviderResponse,
+		onProviderStreamEvent: handleProviderStreamEvent,
+		sessionId: sessionManager.getSessionId(),
+		transformContext: async (messages) =&gt; {
+			const runner = extensionRunnerRef.current;
+			if (!runner) return messages;
+			return runner.emitContext(messages);
+		},
+		steeringMode: settingsManager.getSteeringMode(),
+		followUpMode: settingsManager.getFollowUpMode(),
+		// ... transport、thinkingBudgets、maxRetryDelayMs ...
+	});</pre>
 
-<p>This is the junction of the two event systems. The core <code>Agent</code> emits <code>AgentEvent</code> (the ten kinds from Chapter 3); <code>AgentSession._handleAgentEvent</code> receives them, performs product-level processing (persistence, state updates), and translates them into <code>AgentSessionEvent</code> distributed to the modes' subscribers.</p>
+<p>This is the concrete shape of Chapter 6's "the product sits on top of the core": the core <code>Agent</code> only knows a few function slots, and the product layer stuffs its own world into each — into the <code>streamFn</code> slot goes pi-ai's <code>modelRuntime</code> plus cache warming; into the <code>transformContext</code> slot goes the extension system's <code>context</code> hook; the steering/followUp modes are read from settings. <strong>The core does not know cache warming exists, does not know extensions exist</strong> — it just calls the injected functions.</p>
 
 <hr class="sep">
 
 <h2 id="events"><code>AgentSessionEvent</code>: A Richer Vocabulary</h2>
 
-<p>The core <code>AgentEvent</code> has only ten event kinds, enough to describe "what the loop is doing". But the product needs more – compaction started, retry scheduled, session renamed, thinking level changed. <code>AgentSessionEvent</code> (<code>packages/coding-agent/src/core/agent-session.ts</code>) extends <code>AgentEvent</code> with these product-level events:</p>
+<p>The core <code>AgentEvent</code> has only 10 event types — enough to describe "what the loop is doing." The product needs more: compaction started, a retry was scheduled, the session was renamed, the thinking level changed. <code>AgentSessionEvent</code> extends <code>AgentEvent</code>:</p>
 
 <pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/agent-session.ts">export type AgentSessionEvent =
-	// 继承核心的大部分事件
-	| Exclude&lt;AgentEvent, { type: "agent_end" }&gt;
+	// 核心事件透传；工具执行事件额外携带 parentToolCallId（codemode 嵌套调用，第 16 章）
+	| WithParentToolCallId&lt;Exclude&lt;AgentEvent, { type: "agent_end" }&gt;&gt;
 	// agent_end 被增强：多了 willRetry
 	| { type: "agent_end"; messages: AgentMessage[]; willRetry: boolean }
 	// 产品级事件：
-	| { type: "agent_settled" }
+	| { type: "agent_settled"; aborted: boolean }
 	| { type: "queue_update"; steering: readonly string[]; followUp: readonly string[] }
 	| { type: "compaction_start"; reason: "manual" | "threshold" | "overflow" }
 	| { type: "compaction_end"; reason: ...; result: CompactionResult | undefined; aborted: boolean; willRetry: boolean; errorMessage?: string }
@@ -73,189 +110,164 @@
 	| { type: "thinking_level_changed"; level: ThinkingLevel }
 	| { type: "auto_retry_start"; attempt: number; maxAttempts: number; delayMs: number; errorMessage: string }
 	| { type: "auto_retry_end"; success: boolean; attempt: number; finalError?: string }
-	| { type: "summarization_retry_scheduled"; ... }
+	| { type: "summarization_retry_scheduled"; attempt: number; maxAttempts: number; delayMs: number; errorMessage: string }
+	| { type: "summarization_retry_attempt_start"; source: "branchSummary" | "compaction"; ... }
+	| { type: "summarization_retry_finished" }
 	| { type: "bash_execution_update"; id?: string; delta: string };</pre>
 
-<p>Notice a few design choices.</p>
+<p>Several designs are worth noting.</p>
 
-<p><strong><code>agent_end</code> is enhanced.</strong> The core's <code>agent_end</code> carries only <code>messages</code>. The product version adds <code>willRetry</code> – telling the UI "this turn is over, but an automatic retry is coming". The UI can then show "Error, retrying in 3 seconds" instead of "Done".</p>
+<p><strong><code>agent_end</code> is enhanced.</strong> The core <code>agent_end</code> only carries <code>messages</code>; the product version adds <code>willRetry</code> — decided on the spot by <code>_willRetryAfterAgentEnd</code>: "is this error worth retrying, and is there retry budget left?" The UI can then show "error, retrying in 3s" instead of "done."</p>
 
-<p><strong>Compaction has a complete event pair.</strong> <code>compaction_start</code>/<code>compaction_end</code> carry a <code>reason</code> (<code>manual</code>/<code>threshold</code>/<code>overflow</code> – manual, threshold reached, overflow recovery), letting the UI distinguish "user-initiated compaction" from "automatic system compaction" and show progress.</p>
+<p><strong>Retries are visible, and there are two families.</strong> <code>auto_retry_start</code>/<code>auto_retry_end</code> expose agent-turn retries; the <code>summarization_retry_*</code> trio exposes compaction and branch-summary retries (Chapter 7's <code>completeSummarization</code>) — both share the <code>settings.retry</code> budget and backoff, but the events are separate so the TUI can render indicators for each.</p>
 
-<p><strong>Retries are visible.</strong> <code>auto_retry_start</code>/<code>auto_retry_end</code> expose Chapter 2's <code>pi-ai</code> two-layer retry to the UI. Users can see "request failed, retrying 2/3".</p>
+<p><strong><code>WithParentToolCallId</code> is a precise type trick.</strong> A conditional type: the three <code>tool_execution_start/update/end</code> events additionally carry <code>parentToolCallId</code>. When a codemode script calls a tool through <code>ctx.executeTool()</code> (Chapter 16), the inner tool's execution events carry the id of the outer script call — the UI can draw nested calls as a tree instead of a flat pile of events.</p>
 
-<p><strong><code>queue_update</code> exposes queue state.</strong> Emitted when the contents of the steering/followUp queues change, letting the UI show "2 messages queued".</p>
-
-<p>This is a clear "event translation" pattern: the core provides fine-grained loop events, and the product aggregates them into high-level events meaningful to users. The modes (TUI/print/RPC) subscribe to <code>AgentSessionEvent</code> and never need to care about the details of the core <code>AgentEvent</code>.</p>
+<p><strong><code>agent_settled</code> means "everything has settled."</strong> With an <code>aborted</code> flag. It is the last step of the outer loop (detailed below), and the print/RPC modes rely on it to decide when to exit.</p>
 
 <hr class="sep">
 
-<h2 id="prompt"><code>prompt()</code>: The Lifecycle of One Turn</h2>
+<h2 id="handle">Events Coming Back: <code>_handleAgentEvent</code></h2>
 
-<p><code>AgentSession.prompt()</code> (<code>packages/coding-agent/src/core/agent-session.ts:1114</code>) is the most central method of the product layer. When the user types a line and presses Enter, it ultimately lands here. It expands "a line of text" into a chain of product logic:</p>
+<p>At construction, <code>AgentSession</code> subscribes to the core event stream: <code>this._unsubscribeAgent = this.agent.subscribe(this._handleAgentEvent)</code>. This handler is the translation hub from "core events" to "product behavior," and every branch has its story:</p>
+
+<ul>
+<li><strong>An extra abort stroke on <code>agent_start</code></strong>: if the user hit abort while the run was starting (e.g., during the <code>before_agent_start</code> hook), this immediately calls <code>agent.abort()</code>.</li>
+<li><strong>Nested-call bookkeeping</strong>: calls made by a codemode script through <code>ctx.executeTool()</code> are recorded in <code>_nestedToolCalls</code>; when the corresponding <code>toolResult</code> message gets its <code>message_start</code>, the call records and usage are merged into the message's <code>nestedCalls</code>/<code>usage</code> fields. Chapter 7's file-footprint extraction reads exactly this field.</li>
+<li><strong>A user message dequeues on sight</strong>: on <code>message_start</code> with role user, it is looked up in the steering queue first, then the followUp queue, and removed <em>before</em> the event is emitted — "this ensures the UI sees the updated queue state." Queued images are normalized here, against the current model's limits (issue #11738).</li>
+<li><strong>Extensions before listeners</strong>: <code>await this._emitExtensionEvent(event)</code> runs before all public listeners — extensions always see the raw event first.</li>
+<li><strong><code>message_end</code> triggers persistence</strong>: regular messages go to <code>sessionManager.appendMessage</code>, extension custom messages to <code>appendCustomMessageEntry</code>; a successful assistant message (not error, not length) resets the retry counter and emits <code>auto_retry_end</code>.</li>
+<li><strong><code>turn_end</code> flushes custom messages</strong>: the comment explains the timing — after a turn's assistant message and every tool result have been appended is the only safe point to insert a context-only custom message without landing between a tool call and its result.</li>
+</ul>
+
+<hr class="sep">
+
+<h2 id="prompt"><code>prompt()</code>: The Lifecycle of a Turn</h2>
+
+<p><code>AgentSession.prompt()</code> is the product layer's most central method. The user types a line and presses Enter; it all ends up here. The v1.x version adds several layers of "concurrency protection" over the old one, but is also clearer:</p>
 
 <figure class="fig">
-  <div class="fig-box"><canvas data-fig="prompt-flow" data-w="960" data-h="920"></canvas></div>
-  <figcaption>Figure 1: <code>prompt()</code>'s product-logic funnel. The user's input is routed through extension-command dispatch, extension interception, skill/template expansion, and streaming queueing; after model/auth validation and a compaction check, it finally drives the core loop.</figcaption>
+  <div class="fig-box"><canvas data-fig="prompt-flow" data-w="960" data-h="820"></canvas></div>
+  <figcaption>Figure 1: The <code>prompt()</code> product-logic funnel. Input passes extension-command diversion, extension interception, skill/template expansion, queueing decisions, and model/auth validation, before <code>_startRun</code> drives the core loop and its post-run recovery loop.</figcaption>
 </figure>
 
-<p>Step by step (key code excerpts):</p>
+<p><strong>1. Extension commands first.</strong> Text starting with <code>/</code> first tries an extension command (Chapter 14) — it manages its own LLM interaction (via <code>pi.sendMessage()</code>) and executes immediately even during streaming, never queued. Also, while compaction or branch summarization is in progress, a prompt throws outright: "wait for compaction to finish and retry."</p>
 
-<p><strong>1. Extension commands first.</strong> If the text starts with <code>/</code>, try executing it as an extension command first:</p>
+<p><strong>2. Reserved preflight.</strong> A v1.x flourish: <code>this._promptPreflightCount++</code>. The comment states the intent — "reserve the context through async input hooks and auth checks so tree navigation cannot start meanwhile (#9154)." Async hooks yield control; without this counter, a user triggering <code>/tree</code> navigation in that window would interleave with prompt preparation. The count is released in a <code>finally</code>.</p>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/agent-session.ts">if (expandPromptTemplates &amp;&amp; text.startsWith("/")) {
-	const handled = await this._tryExecuteExtensionCommand(text);
-	if (handled) {
-		preflightResult?.(true);
-		return; // 扩展命令已执行，没有提示词要发
-	}
-}</pre>
+<p><strong>3. The input funnel (<code>_preparePrompt</code>).</strong> First the extension <code>input</code> event fires — an extension can "handle" it (prompt terminates) or "transform" it (replace text/images); then <code>/skill:name</code> and prompt templates are expanded (Chapter 10):</p>
 
-<p>Extension commands (Chapter 14) manage their own LLM interaction and do not go through the normal prompt path. Note that they execute immediately even during streaming – extension commands are control instructions and should not be queued.</p>
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/agent-session.ts">		const processedInput = await this._runInputHandlers(
+			text, options?.images, options?.source ?? "interactive",
+			this.isStreaming ? options?.streamingBehavior : undefined,
+		);
+		if (!processedInput) { preflightResult?.("handled"); return undefined; }
+		const { text: currentText, images: currentImages } = processedInput;
 
-<p><strong>2. Extensions intercept input.</strong> An <code>input</code> event is emitted to extensions, which can "handle" (handled) or "transform" (transform) the input:</p>
+		let expandedText = currentText;
+		if (expandPromptTemplates) {
+			expandedText = this._expandSkillCommand(expandedText);
+			expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
+		}</pre>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/agent-session.ts">if (this._extensionRunner.hasHandlers("input")) {
-	const inputResult = await this._extensionRunner.emitInput(currentText, currentImages, options?.source ?? "interactive", ...);
-	if (inputResult.action === "handled") { preflightResult?.(true); return; }
-	if (inputResult.action === "transform") {
-		currentText = inputResult.text;
-		currentImages = inputResult.images ?? currentImages;
-	}
-}</pre>
+<p><strong>4. Streaming queueing.</strong> While busy, new messages are queued — <code>streamingBehavior</code> must be explicit (<code>steer</code> or <code>followUp</code>), otherwise it throws. After queueing, <code>preflightResult?.("queued")</code> and return.</p>
 
-<p>This is the main hook for extensions to intervene in user input – for example, an extension could intercept something like <code>!ls</code> and handle it itself, or apply some preprocessing to the input text.</p>
+<p><strong>5. Validation.</strong> <code>_validateModelAndAuth</code>: a model must be selected; the provider must have usable auth — an expired OAuth gets <code>/login</code> guidance, a missing API key gets configuration guidance.</p>
 
-<p><strong>3. Expand skills and templates.</strong> Expand <code>/skill:name args</code> and <code>/template args</code> into actual text:</p>
+<p><strong>6. The second check.</strong> The validation awaits yield, and another prompt in the same tick may have started a run first (#12186). So after validation, <code>isStreaming</code> is checked again — "no await separates this check from _startRun marking the run active, so only one prompt can start." The comment describes the race window down to the instruction level.</p>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/agent-session.ts">let expandedText = currentText;
-if (expandPromptTemplates) {
-	expandedText = this._expandSkillCommand(expandedText);
-	expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
-}</pre>
+<p><strong>7. Launch.</strong> <code>_startRun({ messageType: "user", prompt, images })</code>.</p>
 
-<p>Skills and prompt templates (Chapter 10) are "reusable prompt fragments". A user typing <code>/review</code> may have it expanded into a full code-review prompt.</p>
-
-<p><strong>4. Queue during streaming.</strong> If the agent is working (<code>isStreaming</code>), a new message cannot be sent directly – it must be queued:</p>
-
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/agent-session.ts">if (this.isStreaming) {
-	if (!options?.streamingBehavior) {
-		throw new Error("Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.");
-	}
-	if (options.streamingBehavior === "followUp") await this._queueFollowUp(expandedText, currentImages);
-	else await this._queueSteer(expandedText, currentImages);
-	preflightResult?.(true);
-	return;
-}</pre>
-
-<p>Recall from Chapters 3 and 5: steering is "interjecting while working", followUp is "say it when you're done". <code>streamingBehavior</code> makes the caller choose explicitly. If it is not specified, an error is thrown – a "force explicit intent" design that keeps user messages from being silently dropped or misqueued. <code>_queueSteer</code>/<code>_queueFollowUp</code> ultimately call the core <code>Agent</code>'s <code>steer()</code>/<code>followUp()</code> (the two queues of Chapter 5).</p>
-
-<p><strong>5–7. Flush, validate, compact.</strong> Flush pending bash messages, verify a model is selected and auth is valid (an expired OAuth token prompts <code>/login</code>), then <code>_checkCompaction</code> checks whether the previous turn's response triggered a compaction condition:</p>
-
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/agent-session.ts">const lastAssistant = this._findLastAssistantMessage();
-if (lastAssistant) {
-	await this._checkCompaction(lastAssistant, false);
-}</pre>
-
-<p><code>_checkCompaction</code> (<code>:1953</code>) uses Chapter 7's <code>shouldCompact</code> to decide, triggering compaction when needed. It checks before the prompt in order to catch "an aborted response from the previous turn" – if the previous response was aborted mid-way, the token count may be inaccurate, so this is a re-evaluation.</p>
-
-<p><strong>8. Build the message and drive the core.</strong> Finally, build the <code>messages</code> array (user message + optional images) and call <code>this.agent.prompt(messages)</code> – handing control back to the core <code>Agent</code> and entering Chapter 3's loop.</p>
-
-<p>The whole <code>prompt()</code> is a "product-logic funnel": the user's raw input passes through extension interception, skill expansion, template substitution, queue decisions, model validation, auth checks, and compaction decisions, finally becoming a clean user message fed to the core loop. The core loop knows nothing about this product logic – it only receives a message.</p>
+<p>One more detail at the method's entrance: if <code>agent_settled</code> is currently being dispatched, a new prompt is not executed but <strong>pushed onto a deferred queue</strong> (<code>_deferredSettledActions</code>) — settle listeners (print mode's exit logic, say) have not finished running, and a new run must not jump the gun.</p>
 
 <hr class="sep">
 
-<h2 id="models">Model and Thinking Management</h2>
+<h2 id="run">The Outer Loop: <code>_startRun</code> and Post-Run Recovery</h2>
 
-<p><code>AgentSession</code> also manages "which model, and how deep the thinking". This is a product-level concern – the core <code>Agent</code> has just one <code>model</code> field, but the product must support runtime switching, cycling, and a UI selector.</p>
+<p>This is the most worthwhile passage in the v1.x <code>AgentSession</code>. The core <code>Agent</code>'s <code>prompt()</code> returns after one loop run; "and then?" is taken over by <code>AgentSession</code>:</p>
 
-<pre class="code" data-lang="ts">get model();
-get thinkingLevel();
-async setModel(model: Model&lt;any&gt;): Promise&lt;void&gt;;       // :1578
-async cycleModel(direction): Promise&lt;void&gt;;
-setThinkingLevel(level): void;
-cycleThinkingLevel(): void;</pre>
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/agent-session.ts">		try {
+			await this.agent.prompt(messages);
+			while (!this._agentRunAbortRequested) {
+				if (await this._handlePostAgentRun()) {
+					if (this._agentRunAbortRequested) break;
+					await this.agent.continue();
+					continue;
+				}
+				if (this._agentRunAbortRequested || !(await this._runBeforeSettleBoundary())) break;
+				if (this._agentRunAbortRequested) break;
+				await this.agent.continue();
+			}
+		} finally {
+			// ... flush bash/custom messages ...
+			await this._emitAgentSettled();
+		}</pre>
 
-<p><code>scopedModels</code> (from the <code>--models</code> flag) defines the set of models that can be cycled through. In interactive mode, pressing Ctrl+P calls <code>cycleModel</code>, rotating among these models – each switch takes effect at a turn boundary via <code>prepareNextTurn</code> (Chapter 3) and fires a <code>thinking_level_changed</code>/model-change event, persisted as a <code>ModelChangeEntry</code> in the session tree (Chapter 5). So "I switched to a stronger model at turn 5" becomes part of the session history.</p>
+<p>How to read it: <code>agent.prompt()</code> is the first start. <code>_handlePostAgentRun()</code> decides "is another round worth it" — a retryable error (<code>_prepareRetry</code> has scheduled the backoff) or a needed compaction recovery (Chapter 7's <code>_checkCompaction</code> returning true) means <code>agent.continue()</code>. Otherwise it goes through <code>_runBeforeSettleBoundary()</code>: the <code>agent_before_settle</code> extension hook fires (extensions get one last word and can edit context), and then if the queue still has messages (queued by <code>agent_end</code> handlers), one more <code>continue()</code> round. When the queue is empty, the loop ends and <code>agent_settled</code> is emitted.</p>
 
-<p><code>setModel</code> is not merely changing a field – it must update the core <code>Agent</code>'s state, persist the model change, notify subscribers, and possibly re-resolve auth. All this orchestration lives in <code>AgentSession</code>; the core <code>Agent</code> still only knows "my model changed".</p>
+<p>So the full layering is: <strong>the core agent loop governs "within a turn," and AgentSession governs "outside turns."</strong> The two nested loops of Chapter 3 live in the core; the product layer adds a third — the recovery loop. It handles exactly the things the core should not: whether to retry an error, what to do when the context is full, whether the queue still has words.</p>
 
-<hr class="sep">
+<h3 id="prepare-run">Before the Start: <code>_prepareRun</code></h3>
 
-<h2 id="compaction">Compaction and Session Tree Operations</h2>
+<p>Before a run starts there is one more chain of orchestration: first <code>_checkCompaction</code> (catching the stale ledger of an aborted response); then the <code>before_agent_start</code> hook fires — this is where extensions influence the system prompt and the <strong>tool loadout</strong>; a hook may edit <code>selectedTools</code> or call <code>setActiveTools()</code> directly; images are normalized after the hook ("extension-driven model selection determines the resize profile"); pending nextTurn messages and hook-returned custom messages are injected; and if the prompt changed, a system patch message is unshifted to the front.</p>
 
-<p><code>AgentSession</code> exposes Chapter 7's compaction and Chapter 5's session-tree operations as product methods:</p>
+<h3 id="retry">Auto-Retry</h3>
 
-<pre class="code" data-lang="ts">async compact(customInstructions?: string): Promise&lt;CompactionResult&gt;; // :1783 手动压缩
-get isCompacting(): boolean;
-setAutoCompactionEnabled(enabled: boolean): void;
-async navigateTree(...): Promise&lt;...&gt;;   // 分支导航
-getUserMessagesForForking(): ...;
-createReplacedSessionContext(): ...;</pre>
-
-<p><code>compact()</code> is manual compaction (the <code>/compact</code> command); <code>_checkCompaction</code> is automatic compaction (threshold reached or overflow recovery). Both fire <code>compaction_start</code>/<code>compaction_end</code> events so the UI can show progress.</p>
-
-<p><code>navigateTree</code> navigates the session tree – the machinery behind the <code>/tree</code>, <code>/fork</code>, and <code>/clone</code> commands. It may generate a branch summary (Chapter 7), then move the leaf. When forking a session, <code>getUserMessagesForForking</code> extracts the user messages and <code>createReplacedSessionContext</code> builds the new session's context.</p>
-
-<p>These operations all build on Chapter 5's tree structure. <code>AgentSession</code> simply wraps them into product methods with events and UI feedback.</p>
-
-<hr class="sep">
-
-<h2 id="bash">Bash Execution and Export</h2>
-
-<p><code>AgentSession</code> also handles some product-specific features:</p>
-
-<pre class="code" data-lang="ts">async executeBash(...): Promise&lt;...&gt;;   // 直接执行 bash（! 命令）
-recordBashResult(...): void;
-abortBash(): void;
-getSessionStats(): SessionStats;
-getContextUsage(): ...;
-async exportToHtml(): Promise&lt;...&gt;;     // HTML 导出
-exportToJsonl(): ...;
-getLastAssistantText(): string;</pre>
-
-<p><code>executeBash</code> supports the <code>!command</code> syntax – users can run shell commands right in the input box without going through the model. The <code>bash_execution_update</code> event streams the command's stdout.</p>
-
-<p><code>exportToHtml</code>/<code>exportToJsonl</code> export the session – the <code>/export</code> command. <code>getSessionStats</code>/<code>getContextUsage</code> give the UI token usage and cost statistics (from Chapter 2's <code>Usage</code>). <code>getLastAssistantText</code> extracts the last assistant text – print mode uses it to output the final result.</p>
+<p>The comment on <code>_isRetryableError</code> draws the boundary clearly: <strong>context overflow is NOT a retryable error — it belongs to compaction</strong> (Chapter 7); everything else (overloaded, rate limits, server errors) is judged by <code>isRetryableAssistantError</code>. <code>_prepareRetry</code> does exponential backoff (<code>retryDelayMs</code>) within the <code>settings.retry</code> budget, emits <code>auto_retry_start</code>; beyond <code>maxRetries</code> it wraps up with <code>auto_retry_end</code> (success: false). This retry stack and pi-ai's transport-level retries (Chapter 2) are different animals: that one is "network jitter on a single request," this one is "a whole-turn redo after an assistant-level error."</p>
 
 <hr class="sep">
 
-<h2 id="walkthrough">Walkthrough: A <code>/model</code> Switch + a Question</h2>
+<h2 id="surface">The Outer Surface: Models, Trees, Bash, Export</h2>
 
-<p>Let's tie <code>AgentSession</code> together. In interactive mode you press Ctrl+P to switch models, then ask a question.</p>
+<p>A few remaining pieces of the <code>AgentSession</code> product surface are all "things the core does not know and the modes cannot live without":</p>
+
+<ul>
+<li><strong>Models and thinking</strong>: <code>setModel</code> / <code>cycleModel</code> (Ctrl+P rotates through <code>scopedModels</code>) / <code>setThinkingLevel</code> / <code>cycleThinkingLevel</code>. Every change is persisted as a <code>ModelChangeEntry</code> / <code>ThinkingLevelChangeEntry</code> in the session tree (Chapter 5) — "I switched to a stronger model at turn 5" is part of the session history.</li>
+<li><strong>Tool loadout</strong>: <code>getActiveToolNames()</code> / <code>setActiveToolsByName()</code>. The active set can be changed by extensions during a run (<code>before_agent_start</code>); changes take effect through <code>_setActiveTools</code> and are persisted.</li>
+<li><strong>Compaction and tree navigation</strong>: <code>compact()</code> (<code>/compact</code>), <code>abortCompaction()</code>, tree navigation (<code>/tree</code>, fork — which may trigger Chapter 7's branch summaries). Compaction and navigation are mutually exclusive: one in progress rejects the other.</li>
+<li><strong>Bash execution</strong>: <code>executeBash()</code> supports <code>!command</code> — run a shell command without the model; <code>bash_execution_update</code> events stream the output.</li>
+<li><strong>Export and stats</strong>: <code>exportToHtml</code> / <code>exportToJsonl</code>, <code>getSessionStats</code> / <code>getContextUsage</code> (token usage and cost), <code>getLastAssistantText</code> (print mode's final output).</li>
+</ul>
+
+<hr class="sep">
+
+<h2 id="walkthrough">A Walkthrough: A Model Switch + a Question</h2>
+
+<p>Let's string the chain together. In interactive mode you press Ctrl+P to switch models, then type "continue fixing."</p>
 
 <ol>
-<li><strong>Ctrl+P</strong>: <code>InteractiveMode</code> captures the keybinding and calls <code>session.cycleModel("next")</code>. <code>AgentSession</code> takes the next model from <code>scopedModels</code> and calls <code>setModel</code>. <code>setModel</code> updates the core <code>Agent</code>'s state, persists a <code>ModelChangeEntry</code> via <code>sessionManager.appendModelChange(provider, modelId)</code>, and fires a model-change event. The TUI receives the event and updates the model display in the footer.</li>
-<li><strong>Type "keep fixing"</strong>: <code>prompt("keep fixing")</code>. It does not start with <code>/</code>, so extension commands are skipped. <code>emitInput</code> – no extension interception. Skill/template expansion – no change. Not streaming. Flush bash. Validate the model (the one just switched) and auth. <code>_checkCompaction</code> – threshold not reached. Build the user message and call <code>agent.prompt(messages)</code>.</li>
-<li><strong>Core loop</strong>: enter Chapter 3's loop. <code>prepareNextTurn</code> rebuilds context from the session tree between turns, picking up the model change just made – the next turn uses the new model.</li>
-<li><strong>Event backflow</strong>: the core emits <code>AgentEvent</code>; <code>_handleAgentEvent</code> translates it into <code>AgentSessionEvent</code>; the TUI renders incrementally.</li>
+<li><strong>Ctrl+P</strong>: <code>InteractiveMode</code> captures the keybinding and calls <code>session.cycleModel("next")</code>. <code>AgentSession</code> takes the next entry in <code>scopedModels</code>; <code>setModel</code> updates core state, persists a <code>ModelChangeEntry</code>, and emits an event; the TUI updates its footer.</li>
+<li><strong>Typing</strong>: <code>prompt("continue fixing")</code>. Does not start with <code>/</code>; extension commands skipped. Preflight count +1. <code>emitInput</code> — no extension interception. Skill/template expansion — no change. Not streaming. <code>_validateModelAndAuth</code> passes (the model just switched has valid auth). Second streaming check — no. Count -1.</li>
+<li><strong>Launch</strong>: <code>_startRun</code> → <code>_prepareRun</code>: <code>_checkCompaction</code> below threshold; the <code>before_agent_start</code> hook runs (tool loadout unchanged); images normalized; the user message is built. <code>agent.prompt(messages)</code> enters the core loop of Chapter 3.</li>
+<li><strong>Events flow back</strong>: the core emits <code>AgentEvent</code>; <code>_handleAgentEvent</code> dispatches to extensions first, then translates and persists, then emits <code>AgentSessionEvent</code>; the TUI renders incrementally. Tool execution events from a codemode script carry <code>parentToolCallId</code>.</li>
+<li><strong>Settling</strong>: the assistant response completes → <code>_handlePostAgentRun</code>: no error, no compaction needed, queue empty → <code>agent_before_settle</code> → <code>agent_settled</code>.</li>
 </ol>
 
-<p>Throughout, <code>AgentSession</code> is the hub: it receives user actions, orchestrates product logic, drives the core loop, translates the event backflow, and persists state. The core <code>Agent</code> always sees only clean messages and configuration.</p>
+<p>Throughout, the core <code>Agent</code> only sees clean messages and injected functions. All the product intelligence is around it.</p>
 
 <hr class="sep">
 
-<h2 id="practice">Practical Takeaways</h2>
+<h2 id="practice">Practice</h2>
 
-<p><code>AgentSession</code> offers four transferable patterns for "how to build a product on top of a minimal core".</p>
+<p><code>AgentSession</code> offers four transferable patterns for "building a product on a minimal core."</p>
 
-<p><strong>Isolate core from product with event translation.</strong> The core emits fine-grained events; the product aggregates them into high-level events meaningful to users; the modes subscribe to product events and never touch core events. The problem it solves: the UI being forced to understand the core's internal events, or the core being forced to accommodate the UI's needs. When <code>AgentSession</code> does the translation, the core stays pristine and the UI gets "compaction started" instead of a combination of low-level events.</p>
+<p><strong>Isolate core from product with event translation.</strong> The core emits fine-grained events; the product aggregates them into user-meaningful high-level events (<code>willRetry</code>, retry pairs, queue updates); modes subscribe to product events and never touch core events. The problem it solves: UIs forced to understand core internals, or the core forced to accommodate UIs. A translation layer keeps both sides pure.</p>
 
-<p><strong>Turn user input into a processing funnel.</strong> Extension interception → skill expansion → template substitution → queue decisions → validation → compaction → drive the core; every step can short-circuit or transform. The problem it solves: product logic scattered everywhere, or crammed into the core loop. When <code>prompt()</code> is a clear funnel, every product concern has a definite place, and the core loop only receives clean input at the end of the funnel.</p>
+<p><strong>Collect "outside-the-turn" decisions in one host.</strong> Retry, compaction recovery, queue continuation, and the settle boundary all live in the <code>_startRun</code> outer loop; the core loop only handles one turn. The problem it solves: recovery logic scattered across modes, with print and TUI each writing their own retry. Collected in a host, all modes share one recovery semantics.</p>
 
-<p><strong>Force explicit intent instead of silent guessing.</strong> Sending a message during streaming requires specifying <code>streamingBehavior</code>, otherwise an error is thrown. The problem it solves: user messages silently dropped or misqueued, causing the confusion of "I said something but the agent didn't react". Demanding explicitness at ambiguity is safer than guessing user intent.</p>
+<p><strong>Reserve resources at asynchronous seams.</strong> The preflight count (#9154), the deferred queue during settle dispatch, the second streaming check after validation (#12186) — every issue number is a real race-condition incident. The problem it solves: in the yield windows created by <code>await</code>, two user actions interleave. The answer: describe the race window down to the instruction level in a comment, then seal it with a counter and a double check.</p>
 
-<p><strong>Configuration changes take effect at turn boundaries and are persisted.</strong> <code>setModel</code> updates state, persists a change entry, and takes effect between turns via <code>prepareNextTurn</code>. The problem it solves: configuration changes mid-run either don't take effect or conflict with in-flight work. When changes have a definite effective moment and are persisted, both consistency and traceability are guaranteed.</p>
+<p><strong>Make configuration changes take effect at turn boundaries and persist them.</strong> <code>setModel</code> updates state, persists a change entry, and takes effect between turns via <code>prepareNextTurn</code>. The problem it solves: mid-run configuration changes either not taking effect or conflicting with in-flight work. With an explicit effective moment and persistence, both consistency and traceability are guaranteed.</p>
 
 <hr class="sep">
 
 <h2 id="summary">Summary</h2>
 
-<p><code>AgentSession</code> is the heart of the product layer: a 3,333-line central orchestrator. It wraps the core <code>Agent</code>, subscribes to its <code>AgentEvent</code> and translates it into the richer <code>AgentSessionEvent</code> (<code>agent_end</code> with <code>willRetry</code>, a compaction event pair, retry events, queue updates); its <code>prompt()</code> is a product-logic funnel (extension interception, skill/template expansion, streaming queueing, model/auth validation, compaction checks) that hands a clean message to the core loop only at the end; it also manages model switching, thinking levels, compaction, session-tree navigation, bash execution, and export.</p>
+<p><code>AgentSession</code> is the heart of the product layer, a 4,616-line central orchestrator. It wraps the core <code>Agent</code>: subscribing to its event stream at construction, with <code>_handleAgentEvent</code> doing queue dequeue, nested-call bookkeeping, extension-first dispatch, and persistence; its <code>prompt()</code> is a concurrency-protected product funnel (extension commands, input hooks, skill/template expansion, queueing, validation, double checks); <code>_startRun</code> upgrades it to the third layer of a three-layer structure — the core loop runs within a turn, it runs "outside turns": auto-retry, compaction recovery, queue continuation, settle boundary; and outwardly it supplies model switching, tool loadout, tree navigation, bash execution, and export.</p>
 
-<p>It embodies Chapter 6's conclusion perfectly: the core provides the mechanism (loop + event stream), and the product builds its own policy (<code>AgentSession</code>). Because the core is small, it can be cleanly wrapped by such a large product orchestrator – all product complexity lives in <code>AgentSession</code>, and the core loop remains pristine.</p>
+<p><strong>The core only knows how to run one turn; it is AgentSession that stitches countless turns into a product.</strong> It perfectly embodies Chapter 6's conclusion: the core provides mechanism, the product builds policy. Only because the core is small can it be so cleanly wrapped by such an orchestrator — all product complexity lives in <code>AgentSession</code>, while the core loop stays pure.</p>
 
-<p>In the next chapter, we look at the key step glossed over in <code>prompt()</code>'s funnel: how the system prompt is assembled from tools, skills, templates, and project context files.</p>
+<p>In the next chapter we look at the opening remarks this orchestrator hands to the loop: the system prompt, and how skills, templates, themes, and context files are assembled into an agent with an identity.</p>
 
 <div id="pb-nav-holder"></div>
 </article>
@@ -265,38 +277,34 @@ getLastAssistantText(): string;</pre>
 <script src="../common.js?v=__CACHE_BUST__"></script>
 <script>
 PB.fig("prompt-flow", function (d) {
-  d.box({ id: "A", x: 200, y: 40, w: 200, h: 50, title: "prompt(text)", tone: "accent", titleSize: 13 });
-  d.box({ id: "B", x: 200, y: 130, w: 200, h: 60, title: "Starts with /?", tone: "gold", titleSize: 13 });
-  d.box({ id: "C", x: 620, y: 120, w: 300, h: 64, title: "_tryExecuteExtensionCommand", lines: ["Extension command runs immediately"], tone: "teal", titleSize: 13 });
-  d.box({ id: "Z", x: 620, y: 240, w: 300, h: 50, title: "Return", tone: "slate", titleSize: 13 });
-  d.box({ id: "D", x: 200, y: 230, w: 200, h: 60, title: "emitInput", lines: ["Extensions intercept input"], tone: "teal", titleSize: 13 });
-  d.box({ id: "E", x: 200, y: 330, w: 200, h: 50, title: "Replace text/images", tone: "teal", titleSize: 13 });
-  d.box({ id: "F", x: 200, y: 420, w: 200, h: 60, title: "Expand skill commands", lines: ["+ prompt templates"], tone: "teal", titleSize: 13 });
-  d.box({ id: "G", x: 200, y: 520, w: 200, h: 60, title: "Streaming now?", tone: "gold", titleSize: 13 });
-  d.box({ id: "H", x: 620, y: 360, w: 300, h: 60, title: "By streamingBehavior", lines: ["Queue to steer / followUp"], tone: "teal", titleSize: 13 });
-  d.box({ id: "I", x: 200, y: 620, w: 200, h: 50, title: "Flush pending bash msgs", tone: "teal", titleSize: 13 });
-  d.box({ id: "J", x: 80, y: 720, w: 170, h: 56, title: "Validate model", tone: "teal", titleSize: 13 });
-  d.box({ id: "K", x: 320, y: 720, w: 170, h: 56, title: "Validate auth", tone: "teal", titleSize: 13 });
-  d.box({ id: "L", x: 560, y: 720, w: 210, h: 56, title: "_checkCompaction", lines: ["Check if compaction needed"], tone: "gold", titleSize: 13 });
-  d.box({ id: "M", x: 560, y: 816, w: 210, h: 56, title: "Build messages", lines: ["Drive agent.prompt()"], tone: "accent", titleSize: 13 });
+  d.box({ id: "A", x: 200, y: 40, w: 200, h: 50, title: "prompt(text, options)", tone: "accent", titleSize: 12.5 });
+  d.box({ id: "B", x: 200, y: 130, w: 200, h: 60, title: "starts with /?", tone: "gold", titleSize: 13 });
+  d.box({ id: "C", x: 620, y: 120, w: 300, h: 64, title: "_tryExecuteExtensionCommand", lines: ["extension commands run immediately"], tone: "teal", titleSize: 13 });
+  d.box({ id: "Z", x: 620, y: 240, w: 300, h: 50, title: "return", tone: "slate", titleSize: 13 });
+  d.box({ id: "D", x: 200, y: 230, w: 200, h: 60, title: "emitInput", lines: ["extensions intercept the input event"], tone: "teal", titleSize: 13 });
+  d.box({ id: "E", x: 200, y: 330, w: 200, h: 50, title: "expand skills / templates", tone: "teal", titleSize: 13 });
+  d.box({ id: "F", x: 200, y: 420, w: 200, h: 60, title: "streaming?", tone: "gold", titleSize: 13 });
+  d.box({ id: "H", x: 620, y: 410, w: 300, h: 64, title: "_queuePrompt", lines: ["queue into steer / followUp"], tone: "teal", titleSize: 13 });
+  d.box({ id: "I", x: 200, y: 520, w: 200, h: 56, title: "_validateModelAndAuth", lines: ["model + auth validation"], tone: "teal", titleSize: 12.5 });
+  d.box({ id: "J", x: 200, y: 616, w: 200, h: 64, title: "_prepareRun", lines: ["compaction check · before_agent_start"], tone: "teal", titleSize: 12.5 });
+  d.box({ id: "M", x: 200, y: 720, w: 560, h: 56, title: "_startRun → agent.prompt() + post-run recovery loop", lines: ["retry · compaction recovery · agent.continue()"], tone: "accent", titleSize: 13 });
 
   d.arrow("A", "B", { from: "bottom", to: "top" });
-  d.arrow("B", "C", { from: "right", to: "left", label: "Yes" });
-  d.arrow("C", "Z", { from: "bottom", to: "top", label: "Handled" });
-  d.arrow("B", "D", { from: "bottom", to: "top", label: "No" });
+  d.arrow("B", "C", { from: "right", to: "left", label: "yes" });
+  d.arrow("C", "Z", { from: "bottom", to: "top", label: "handled" });
+  d.arrow("B", "D", { from: "bottom", to: "top", label: "no" });
   d.path([[280, 292], [280, 330]]);
   d.path([[320, 292], [320, 330]]);
   d.text("transform", 258, 311, { size: 11.5, color: d.theme.muted, align: "right" });
   d.text("pass", 342, 311, { size: 11.5, color: d.theme.muted, align: "left" });
+  d.arrow("D", "Z", { bend: -60 });
+  d.text("handled", 560, 300, { size: 11.5, color: d.theme.muted });
   d.arrow("E", "F", { from: "bottom", to: "top" });
-  d.arrow("F", "G", { from: "bottom", to: "top" });
-  d.arrow("G", "H", { from: "right", to: "left", label: "Yes" });
-  d.arrow("G", "I", { from: "bottom", to: "top", label: "No" });
+  d.arrow("F", "H", { from: "right", to: "left", label: "yes" });
   d.arrow("H", "Z", { from: "right", to: "right" });
+  d.arrow("F", "I", { from: "bottom", to: "top", label: "no" });
   d.arrow("I", "J", { from: "bottom", to: "top" });
-  d.arrow("J", "K", { from: "right", to: "left" });
-  d.arrow("K", "L", { from: "right", to: "left" });
-  d.arrow("L", "M", { from: "bottom", to: "top" });
+  d.arrow("J", "M", { from: "bottom", to: "top" });
 });
 </script>
 </body>

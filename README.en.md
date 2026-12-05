@@ -13,27 +13,27 @@ The book is written in English, in **zero-dependency HTML** (only two shared fil
 
 ## About this book
 
-Pi Agent is an extreme example of the "minimalist" approach: nine single-purpose npm packages, a clean two-level nested Agent loop, no built-in per-tool permission approval (isolation is delegated to containers), no MCP (extensibility is delegated to a strongly typed `ExtensionAPI`). Through "conservation of complexity", it pushes every piece of extra complexity outside the core — the core stays small and clean while the system's overall capability envelope never shrinks.
+Pi Agent is an extreme example of the "minimalist" approach: twelve single-purpose npm packages, a clean two-level nested Agent loop, no built-in per-tool permission approval (isolation is delegated to containers), and even MCP is just a standalone client package plus a replaceable built-in extension. Through "conservation of complexity", it pushes every piece of extra complexity outside the core — the core stays small and clean while the system's overall capability envelope never shrinks.
 
-Following this thread, the book starts at the `pi-ai` unified LLM layer and dissects, bottom-up, the core loop, the tool system, the session tree, persistent orchestration, product assembly, the terminal UI, extensions, and remote control, closing with behavioral evaluation and architectural bets. Seven parts, 17 chapters + a preface:
+Following this thread, the book starts at the `pi-ai` unified LLM layer and dissects, bottom-up, the core loop, the tool system, the session tree, the migration of persistent orchestration, product assembly, the terminal UI, extensions, MCP, and the codemode sandbox, closing with behavioral evaluation and architectural bets. Seven parts, 18 chapters + a preface:
 
 | Part | Contents |
 |---|---|
 | Part I · Foundations | Architecture overview, pi-ai unified LLM layer |
 | Part II · Agent Core | Agent Loop, tool system, state and session tree |
-| Part III · Persistent Orchestration | AgentHarness, context compaction and branch summaries |
-| Part IV · Coding Agent Product | Bootstrap pipeline, AgentSession, system prompts, three operating modes |
+| Part III · Persistent Orchestration | From AgentHarness to pi-durable, context compaction and branch summaries |
+| Part IV · Coding Agent Product | Bootstrap pipeline, AgentSession, system prompts, four operating modes |
 | Part V · Terminal UI | The homegrown pi-tui renderer, input and the editor |
-| Part VI · Extensions & Connectivity | Extension system, remote control |
+| Part VI · Extensions & Connectivity | Extension system, MCP, the codemode sandbox |
 | Part VII · Quality & Conclusion | Behavioral evaluation, epilogue |
 
-> Version note: the analysis is based on `v0.83.0` of the Pi Agent monorepo packages. All file paths in the book are relative to `pi-agent-src/`.
+> Version note: the analysis is based on `v1.8.0` of the Pi Agent monorepo packages. All file paths in the book are relative to `pi-agent-src/`.
 
 ## Repository layout
 
 | Path | Description |
 |---|---|
-| `book/` | All book content: `index.html` (preface), chapters `ch01`–`ch17`, and the shared `style.css` and `common.js` |
+| `book/` | All book content: `index.html` (preface), chapters `ch01`–`ch18`, and the shared `style.css` and `common.js` |
 | `book/en/` | English edition of the book (same framework, English content); deployed at `/en/...` |
 | `pi-agent-src/` | git submodule pointing at upstream [earendil-works/pi](https://github.com/earendil-works/pi.git), **read-only analysis target** |
 | `AGENTS.md` | Writing conventions and the checklist for AI maintainers |

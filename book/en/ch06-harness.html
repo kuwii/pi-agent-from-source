@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Chapter 6 · AgentHarness: A Persistable Orchestrator | Pi Agent Source Code Analysis</title>
+<title>Chapter 6 · From AgentHarness to pi-durable: The Migration of Persistent Orchestration | Pi Agent Source Code Analysis</title>
 <link rel="stylesheet" href="../style.css?v=__CACHE_BUST__">
 </head>
 <body data-chapter="ch06">
@@ -14,341 +14,229 @@
 
 <header class="chapter-head">
   <p class="chapter-kicker">Part III · Persistent Orchestration</p>
-  <h1>Chapter 6: AgentHarness — A Persistable Orchestrator</h1>
-  <p class="chapter-sub">A persistable, hook-driven orchestrator: IO dependency inversion, 22 typed hooks, safe-point persistence — and why the product layer ultimately bypassed it</p>
+  <h1>Chapter 6: From AgentHarness to pi-durable — The Migration of Persistent Orchestration</h1>
+  <p class="chapter-sub">The homegrown experimental harness asked out of the core, pi-agent-core down to six files, and "commit before showing" reborn in a new experimental package</p>
 </header>
 
-<h2 id="hook">The Gap the Core Deliberately Left</h2>
+<h2 id="void">The Old Chapter's Protagonist No Longer Exists</h2>
 
-<p>The core loop of Chapter 3 is pure: it only knows an <code>emit</code> callback and a set of "never-throwing" configuration slots. It touches no file system, performs no persistence, and manages no compaction. This is deliberate — but it is also incomplete. A real, usable agent needs to: persist the transcript to disk, compact the context when it grows too long, insert logic before and after tool calls, manage skills and prompt templates, and provide built-in file/Shell tools.</p>
+<p>If you're holding the earlier edition, this chapter will catch you off guard: the earlier edition's chapter 6 protagonist <code>AgentHarness</code> — that "persistable, hook-driven orchestrator" — <strong>no longer exists</strong> in the v1.8.0 codebase. Not refactored, not renamed. Deleted.</p>
 
-<p><code>pi-agent-core</code> puts these "batteries" in a separate layer: the Harness (<code>packages/agent/src/harness/**</code>). Its centerpiece is the <code>AgentHarness</code> class (<code>packages/agent/src/harness/agent-harness.ts</code>, about 1,186 lines), a <strong>persistable, hook-driven orchestrator</strong> built directly on top of <code>runAgentLoop</code>.</p>
+<p>This is the most important thing that has happened to <code>pi-agent-core</code> since the earlier edition was written. The commit that deleted it (<code>7fd478a2e</code>, 2026-10-01) has a one-line title:</p>
 
-<p>This chapter dissects this layer. But more importantly, we want to answer an architectural question: <strong>why does the same package contain both a minimal core and this fully-loaded Harness?</strong> And a sharper one: <strong>why did the product layer <code>pi-coding-agent</code> ultimately not use it, instead building its own orchestrator?</strong> The answers to these two questions are precisely the finest expression of the "minimal core" philosophy.</p>
+<blockquote>
+<p>feat(agent): remove the experimental harness from pi-agent-core</p>
+</blockquote>
+
+<p>Its body lists the migration manifest:</p>
+
+<blockquote>
+<p>pi-agent-core now contains only Agent, the agent loop, the proxy stream, and their types. Removed the harness, sessions and session storage, pico3, harness tools, compaction, skills, prompt templates, telemetry schemas, search types, and the uuidv7 and pi-telemetry re-exports, plus the ./node, ./harness/* and ./experimental/pico3 subpath exports. Durable sessions live in @earendil-works/pi-durable.</p>
+<p>Also removed packages/session-backends and the experimental mini and micro coding-agent frontends, with their scripts and build configuration.</p>
+</blockquote>
+
+<p>One deletion: 341 files, a net <strong>105,456 lines</strong> removed. The harness, sessions and session storage, harness tools, compaction, skills, prompt templates, telemetry schemas — all out of the core; the new home of durable sessions is <code>@earendil-works/pi-durable</code>; the standalone <code>session-backends</code> package and the experimental mini / micro frontends went down with it.</p>
+
+<p>This chapter tells the migration story: why a "batteries-included" orchestration layer got asked out of its own core, what the core has left, and what pi-durable — the package that took up the banner of persistent orchestration — actually is.</p>
 
 <hr class="sep">
 
-<h2 id="additions">What the Harness Adds on Top of the Core</h2>
+<h2 id="exodus">Why It Was Asked to Leave</h2>
 
-<p>The core <code>Agent</code> class (Chapter 5) is an in-memory loop wrapper. <code>AgentHarness</code> adds on top of it an entire suite of persistence and orchestration capabilities:</p>
+<p>First, the timeline. The harness lived in the core for about half a year (initial commit <code>a5b27367d</code>, 2026-05-03), going through three key turns along the way:</p>
+
+<ul>
+<li><strong>2026-08-11</strong>, <code>feat(agent): establish durable harness type contracts</code> — the core's <code>AgentTool</code> interface gained that conspicuously out-of-place <code>replay?: "never" | "safe"</code> field (seen in Chapter 4). Its comment calls it "the recovery policy for an effect whose durable intent exists but whose outcome is unknown." The core never reads the field — it is a <strong>type contract</strong> laid down in advance for the durable ecosystem about to be spun out.</li>
+<li><strong>2026-09-18</strong>, <code>feat(durable): move Pico into dedicated package</code> — the persistent-harness experiment codenamed Pico moved into the standalone package <code>packages/durable</code> (its design docs iterated up to "Pico5"). Note that it does <strong>not</strong> depend on pi-agent-core: its dependency list holds chord, pi-ai, pi-codemode, pi-schema, pi-telemetry. It did not reuse the old Harness code; it was rewritten on shared foundations.</li>
+<li><strong>2026-10-01</strong>, the old harness was deleted. The new package had to stand on its own feet first; only then did the old experiment exit.</li>
+</ul>
+
+<p>Why did it come to this? Source code doesn't answer "why" directly, but the chain of evidence is clear. The earlier edition actually planted the foreshadowing — half of its chapter 6 explained "why the product layer never used AgentHarness": the product built its own <code>AgentSession</code>, because a generic orchestrator and product concerns don't line up. <strong>A "batteries-included" layer that no real product ever used is a layer whose maintenance cost exceeds its value.</strong> Rather than fix it into "usability", the author made two more thorough decisions:</p>
+
+<ol>
+<li><strong>Persistent orchestration got a fundamentally different treatment.</strong> The old harness's persistence was "write buffer + flush at safe points" — die between two messages and whatever wasn't flushed is gone. pi-durable's persistence is "task state machine + atomic commits" — every step lands on disk before advancing, and a dead process resumes from the last checkpoint (detailed below). Not a patch: a different paradigm.</li>
+<li><strong>Experiments live where experiments belong.</strong> The new package's README opens with a warning: "<strong>Experimental.</strong> The API changes without notice between releases." — experimental things live in an explicit experimental cage, and the core is not that cage.</li>
+</ol>
 
 <figure class="fig">
-  <div class="fig-box"><canvas data-fig="harness-layers" data-w="860" data-h="520"></canvas></div>
-  <figcaption>Figure 1: AgentHarness adds a full suite of persistence and orchestration capabilities on top of the minimal core. The core loop stays pure — the Harness consumes the core rather than modifying it.</figcaption>
+  <div class="fig-box"><canvas data-fig="exodus" data-w="880" data-h="470"></canvas></div>
+  <figcaption>Figure 1: The great migration. On the left, pi-agent-core as the earlier edition knew it (a minimal core plus a batteries-included Harness experiment); on the right, v1.8.0: the core shrunk to six files, persistent orchestration moved into a standalone experimental package, and product orchestration was always in the product.</figcaption>
 </figure>
 
-<p>Item by item:</p>
+<p>This is "minimizing the core" undergoing a self-revision — the most drastic kind: not hesitating about what to add, but <strong>daring to delete an entire experimental layer the project itself wrote and ran for half a year</strong>. The deletion itself became proof of purity — if anything in the core had been depended on by coding-agent, this deletion couldn't have been this clean (coding-agent's dependency list still holds only <code>pi-agent-core</code>, <code>pi-ai</code>, and friends; not a trace of the harness).</p>
+
+<hr class="sep">
+
+<h2 id="what-remains">What the Core Has Left</h2>
+
+<p>After the migration, the directory listing of <code>packages/agent/src/</code> is short enough to memorize:</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>File</th><th>Lines</th><th>Job</th></tr></thead>
+<tbody>
+<tr><td><code>agent-loop.ts</code></td><td>952</td><td>The two-level nested loop + tool execution pipeline (Chapters 3–4)</td></tr>
+<tr><td><code>agent.ts</code></td><td>623</td><td>The stateful loop wrapper: transcript, events, queues (Chapter 5)</td></tr>
+<tr><td><code>proxy.ts</code></td><td>398</td><td>A stream function that proxies through a server (Chapter 3)</td></tr>
+<tr><td><code>types.ts</code></td><td>551</td><td>AgentTool, AgentEvent, AgentLoopConfig — all the types</td></tr>
+<tr><td><code>stream-fn.ts</code></td><td>20</td><td>The StreamFn type and constants</td></tr>
+<tr><td><code>index.ts</code></td><td>5</td><td>The export surface</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>2,549 lines in total. Compare with the earlier edition: the harness directory then carried 22 kinds of hooks, the session tree, compaction, skills, prompt templates, ExecutionEnv, and a whole set of built-in tools — none of those names appears in the core's directory listing anymore.</p>
+
+<p>What's worth pondering is how the core's "purity" got verified. The smallest proof that a core claims to be minimal is not a promise in documentation but <strong>deleting half of it and having downstream not react at all</strong>. A 341-file, 100k-line deletion triggered no core API change — because nobody (including the official product) ever truly depended on the harness. The mechanism/strategy separation (the earlier edition's core argument for that chapter) reached its endpoint here: <em>after every strategy moved out, the mechanism was intact</em>.</p>
+
+<p>So where did the old harness's responsibilities go? "Back to their own homes":</p>
 
 <ul>
-<li><strong>Persistent session tree</strong>: the Harness holds a <code>Session</code> (the tree from Chapter 5) and persists each turn's messages into it.</li>
-<li><strong>Hook system</strong>: 22 typed hook events let external code insert logic at key nodes of the loop.</li>
-<li><strong>Compaction and branch summaries</strong>: automatically generates summaries when the context grows too long, and branch summaries when switching branches.</li>
-<li><strong>Built-in tools</strong>: <code>bash</code>, <code>read</code>, <code>edit</code>, <code>write</code>, built on the <code>ExecutionEnv</code> abstraction.</li>
-<li><strong>Skills and prompt templates</strong>: loads <code>SKILL.md</code>, formats prompt templates.</li>
-<li><strong>Phase state machine</strong>: tracks what the harness is currently doing (idle/turn/compaction/...).</li>
+<li><strong>Session tree and compaction</strong>: the product layer always had its own <code>SessionManager</code> and <code>core/compaction/</code> (Chapters 5 and 7) and never used the harness's versions — now they are the only implementations.</li>
+<li><strong>Skills and prompt templates</strong>: the product always had its own copies in <code>core/skills.ts</code> and <code>core/prompt-templates.ts</code>.</li>
+<li><strong>Telemetry schemas</strong>: moved into the standalone <code>pi-telemetry</code> package.</li>
+<li><strong>Harness tools and ExecutionEnv</strong>: rewritten inside pi-durable — <code>packages/durable/src/tools/</code> (bash / edit / read / write / image, leaner than the product's set of eight) and <code>packages/durable/src/env/</code> (its own <code>ExecutionEnv</code> definition).</li>
+<li><strong>Durable sessions</strong>: <code>packages/durable/src/session/</code>.</li>
 </ul>
 
-<p>The key point: these capabilities are <strong>not in the core loop</strong>. The core loop stays pure — the Harness achieves all of this by stuffing callbacks into the core's configuration slots and subscribing to the core's event stream. The Harness is a <em>consumer</em> of the core, not a <em>modifier</em> of it.</p>
+<p>Not one responsibility "disappeared" — they each returned to the layer they belong to. Complexity conservation demonstrated once again: the complexity that moved out didn't lose a single line; it just no longer lives in the core.</p>
 
 <hr class="sep">
 
-<h2 id="exec-env"><code>ExecutionEnv</code>: Inverting IO Outward</h2>
+<h2 id="durable">pi-durable: Persistent Orchestration, Reborn</h2>
 
-<p>The Harness's built-in tools need to read and write files and execute commands. But it doesn't use <code>node:fs</code> and <code>node:child_process</code> directly — that would bind it to the Node environment. It defines an IO abstraction, <code>ExecutionEnv</code> (<code>packages/agent/src/harness/types.ts</code>):</p>
+<p>The opening two paragraphs of <code>@earendil-works/pi-durable</code>'s README (<code>packages/durable</code>, 113 TypeScript files and roughly 36,500 lines under src) are worth quoting in full:</p>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/types.ts">export interface ExecutionEnv extends FileSystem, Shell {}</pre>
+<blockquote>
+<p><strong>Experimental.</strong> The API changes without notice between releases.</p>
+<p>A durable agent harness. Conversations, model turns, tool calls, and your own state are committed to storage before anything is shown. If the process dies mid-turn, reopening the storage picks the work up where it stopped; a model request it died during counts as a failed attempt and is retried, so a request that keeps killing the process ends.</p>
+</blockquote>
 
-<p><code>FileSystem</code> is a set of file operations, each returning a <code>Result</code> rather than throwing:</p>
+<p>Two sentences, two promises. The first is a disclaimer: the API can change at any time — it's young; don't bet a product on it. The second is its core proposition: <strong>commit before showing</strong>. Any progress has already landed on disk before you can see it; if the process dies in the middle of a turn, reopening the storage picks the work up where it stopped.</p>
 
-<pre class="code" data-lang="ts">export interface FileSystem {
-	cwd: string;
-	absolutePath(path, abortSignal?): Promise&lt;Result&lt;string, FileError&gt;&gt;;
-	readTextFile(path, abortSignal?): Promise&lt;Result&lt;string, FileError&gt;&gt;;
-	readTextLines(path, options?): Promise&lt;Result&lt;string[], FileError&gt;&gt;;
-	readBinaryFile(path, abortSignal?): Promise&lt;Result&lt;Uint8Array, FileError&gt;&gt;;
-	writeFile(path, content, abortSignal?): Promise&lt;Result&lt;void, FileError&gt;&gt;;
-	appendFile(path, content, abortSignal?): Promise&lt;Result&lt;void, FileError&gt;&gt;;
-	listDir(path, abortSignal?): Promise&lt;Result&lt;FileInfo[], FileError&gt;&gt;;
-	canonicalPath(path, abortSignal?): Promise&lt;Result&lt;string, FileError&gt;&gt;;
-	exists(path, abortSignal?): Promise&lt;Result&lt;boolean, FileError&gt;&gt;;
-	createDir(path, options?): Promise&lt;Result&lt;void, FileError&gt;&gt;;
-	remove(path, options?): Promise&lt;Result&lt;void, FileError&gt;&gt;;
-	createTempDir(prefix?, abortSignal?): Promise&lt;Result&lt;string, FileError&gt;&gt;;
-	cleanup(): Promise&lt;void&gt;; // 必须尽力而为，且不得抛出
-}
+<p>Compare with the old harness to weigh that sentence. The old harness's persistence was "buffer + flush at safe points": die between two messages and the unbuffered one is lost. Durable's persistence makes "progress" itself a first-class citizen — and it even defines what <em>doesn't</em> count as progress (the core rule in the specification, <code>packages/durable/docs/spec.md</code>):</p>
 
-export interface Shell {
-	exec(command, options?): Promise&lt;Result&lt;{ stdout: string; stderr: string; exitCode: number }, ExecutionError&gt;&gt;;
-	cleanup(): Promise&lt;void&gt;;
-}</pre>
+<blockquote>
+<p>A Session atomically commits immutable entries, full task records, and Chord-tracked documents. Only committed state is observable.</p>
+</blockquote>
 
-<p>Two design decisions here are worth noting.</p>
+<h3 id="concepts">A New Vocabulary</h3>
 
-<p><strong>First, the <code>Result</code> type replaces exceptions.</strong> <code>Result&lt;TValue, TError&gt;</code> is a simple discriminated union:</p>
-
-<pre class="code" data-lang="ts">export type Result&lt;TValue, TError&gt; = { ok: true; value: TValue } | { ok: false; error: TError };</pre>
-
-<p>The documentation of <code>FileSystem</code> and <code>Shell</code> makes the requirement explicit: <strong>all failures are encoded into the returned <code>Result</code>, and implementations must uphold this invariant — never throw.</strong> This is the Chapter 3 "failure is data" contract continued at the IO layer. Tool execution logic can therefore be written as straightforward <code>if (result.ok) ... else ...</code>, without wrapping every file operation in <code>try/catch</code>. <code>cleanup()</code> even requires "best effort, and must not throw" — resource release can never blow up.</p>
-
-<p><strong>Second, dependency inversion makes tools portable across environments.</strong> Because tools depend on the <code>ExecutionEnv</code> interface rather than a concrete implementation, the same <code>createBashTool</code> can run on different environments. The Node environment uses <code>NodeExecutionEnv</code> (<code>packages/agent/src/harness/env/nodejs.ts</code>, based on <code>node:fs</code>/<code>node:child_process</code>); but in principle you could provide an implementation that forwards operations to a remote SSH host, a container, or a browser. The pluggable <code>operations</code> of tools mentioned in Chapter 4 (delegating file IO to a remote system) are built exactly on this abstraction.</p>
-
-<p><code>withFileMutationQueue</code> (the file mutex from Chapter 4) is also keyed by <code>ExecutionEnv</code> — a <code>WeakMap&lt;ExecutionEnv, ...&gt;</code> — so different execution environments get their own independent mutex queues. The IO abstraction and concurrency safety interlock naturally here.</p>
-
-<hr class="sep">
-
-<h2 id="phase">The Phase State Machine: What the Harness Is Doing Now</h2>
-
-<p><code>AgentHarness</code> tracks its macro-state with a phase field:</p>
-
-<pre class="code" data-lang="ts">export type AgentHarnessPhase = "idle" | "turn" | "compaction" | "branch_summary" | "retry";</pre>
+<p>Durable's term table barely overlaps with the old harness's. Five of the most important concepts (from the README's "Concepts" section):</p>
 
 <ul>
-<li><code>idle</code>: idle, ready to accept new operations</li>
-<li><code>turn</code>: running a conversation turn</li>
-<li><code>compaction</code>: compacting the context</li>
-<li><code>branch_summary</code>: generating a branch summary</li>
-<li><code>retry</code>: retrying</li>
+<li><strong>Harness</strong>: one open storage plus the machinery that runs agents on it. All changes go through one line of atomic commits, and nothing is shown before its commit is stored.</li>
+<li><strong>Conversation / Entry</strong>: a transcript, and one immutable record inside it (<code>pi.user</code> for a user message, <code>pi.assistant</code> for a model response, <code>pi.tool-result</code> for a tool result... or your own kind). The model sees the entries from the newest reset onward.</li>
+<li><strong>Task</strong>: a durable state machine that saves a checkpoint at every step, so a restarted process continues from the last one. Every task has an owner: its conversation, or another task. Among the built-ins, <code>pi.generation</code> (the model call) owns the <code>pi.tool</code> tasks of its tool calls, waits for them, and hands the run to the next generation.</li>
+<li><strong>Submission</strong>: something you hand to a conversation — user input or an entry to write — which you can wait for.</li>
+<li><strong>Document</strong>: typed JSON state stored next to the transcript and changed in commits. The built-ins hold each conversation's agent choices (<code>pi.agent</code>), provider-facing session identity (<code>pi.provider</code>), running generation and tools (<code>pi.live</code>), queued submissions (<code>pi.inbox</code>), and spend (<code>pi.usage</code>).</li>
 </ul>
 
-<p>One practical use of this state machine is <strong>mutex protection</strong>. For example, <code>navigateTree</code> (branch navigation) checks at the start:</p>
+<p>One "input answered", strung together as entries and tasks, looks like this:</p>
 
-<pre class="code" data-lang="ts">async navigateTree(...): Promise&lt;NavigateTreeResult&gt; {
-	if (this.phase !== "idle") throw new AgentHarnessError("busy", "navigateTree() requires idle harness");
-	// ...
-}</pre>
+<pre class="code" data-lang="text">submit(input) → pi.user
+  pi.generation → pi.system (only if the prompt or tools changed), pi.assistant (tool calls)
+    pi.tool × n → pi.tool-result × n   (owned by the generation, which waits for them)
+  pi.generation → pi.assistant (answer) → submission done</pre>
 
-<p><code>compact()</code> likewise requires idleness. This avoids the dangerous concurrency of "modifying the session tree while a conversation is running". The phase is not UI state (that is driven by the event stream); it is the harness's own internal ledger of "what am I busy with".</p>
+<p>Note the shape: the old "two-level loop" has been unpacked into a <strong>task ownership tree</strong>. The model call is no longer a function call inside a loop but a durable task; its tool calls are sub-tasks owned by that task. The loop's simplicity was traded for state's durability — two utterly different orchestration philosophies, and durable chose the latter.</p>
 
-<p>The Harness also uses an <code>activeTasks: Map&lt;Promise, "operation" | "mutation"&gt;</code> to track all in-flight async work, distinguishing "operations" from "mutations", so it can wait for them to finish on shutdown.</p>
+<h3 id="chord">The Foundation: chord</h3>
 
-<hr class="sep">
+<p>Durable's dependency list has no pi-agent-core, but it does have <code>@earendil-works/chord</code>. Chord is a <strong>cross-process object runtime</strong>: contracts (object types), documents (named JSON values written in transactions), derives (values computed from watchables), jobs (work that outlives the call that started it), links (local / IPC / WebSocket), plugin hot-reload, HTTP, workers, and web and terminal clients — roughly 85,000 lines under src, a complete piece of infrastructure.</p>
 
-<h2 id="turn-state"><code>createTurnState</code>: A Snapshot per Turn</h2>
+<p>What durable uses is a small slice of it: <code>Context</code> (context threaded through calls), <code>delta</code> (immutable delta tracking), <code>watch</code> (observing commits), <code>json</code>, and the store. Put differently: durable didn't invent "how to persistently store and broadcast state changes" from scratch — it stands on that general machinery and focuses on one thing: agent orchestration.</p>
 
-<p>At the start of each turn, the Harness takes a snapshot, <code>createTurnState()</code> (<code>packages/agent/src/harness/agent-harness.ts</code>):</p>
+<p>One name one layer down is also worth remembering: <code>pi-env</code> — durable's remote execution environment. A tiny Rust daemon deployed over SSH plus a <code>RemoteExecutionEnv</code> client, letting the agent's tools run on another machine (a GPU server, say) while the worker, storage, and credentials stay local. The old harness's ExecutionEnv dependency inversion (one of the protagonists of the earlier edition's chapter 6) finally has a real payoff here: <strong>the interface was carved out long ago; the implementation finally arrived</strong>.</p>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/agent-harness.ts">private async createTurnState() {
-	// 从会话树构建上下文，快照：
-	// messages, resources, toolContext, streamOptions, sessionId,
-	// systemPrompt, model, thinkingLevel, tools, activeTools
-}</pre>
-
-<p>It rebuilds the context from the <code>Session</code> (<code>buildSessionContext</code>), freezing the current model, thinking level, active tools, system prompt, resources, and more into an immutable per-turn state. That turn runs on this snapshot.</p>
-
-<p>Why re-snapshot every turn? Because state can be modified while running — the user might switch models or change active tools while the agent is working. If the loop kept using the stale state from startup, those changes would never take effect. The snapshot mechanism gives "changes between turns" a well-defined moment to take effect.</p>
-
-<p>This interlocks with the <code>prepareNextTurn</code> hook from Chapter 3. The Harness's <code>createLoopConfig</code> implements it like this:</p>
-
-<pre class="code" data-lang="ts">prepareNextTurn: async () => {
-	await this.flushPendingSessionWrites();      // 先把待写的落盘
-	const nextTurnState = await this.createTurnState(); // 重新从会话树快照
-	setTurnState(nextTurnState);
-	return {
-		context: this.createContext(nextTurnState),
-		model: nextTurnState.model,
-		thinkingLevel: nextTurnState.thinkingLevel,
-	};
-},</pre>
-
-<p>At the end of each turn and before the next one begins: first flush the buffered writes to disk, then rebuild the snapshot from the session tree, and return the fresh context/model/thinkingLevel to the loop. So mid-run modifications like <code>setModel()</code> take effect at the next turn boundary. This is a clean "changes take effect at safe points" model.</p>
+<p>All three packages (durable / chord / env) are marked experimental. This book's stance matches durable's own: explain what it is, why it exists, and how it relates to the main line, then stop — the API will change, and deep reading is pointless.</p>
 
 <hr class="sep">
 
-<h2 id="loop-config"><code>createLoopConfig</code>: From Core Slots to Harness Hooks</h2>
+<h2 id="persist-resume">Persist and Resume: the Machinery</h2>
 
-<p>This is the Harness's most central adaptation work. The core loop has only a handful of configuration slots (<code>transformContext</code>, <code>beforeToolCall</code>, <code>afterToolCall</code>, <code>prepareNextTurn</code>, <code>getSteeringMessages</code>, <code>getFollowUpMessages</code>), while the Harness has a much richer hook system. <code>createLoopConfig</code> is the adapter that maps the former onto the latter:</p>
+<p>"Survives a dead process" sounds like magic. Taken apart, it's three plain mechanisms stacked on each other.</p>
 
-<pre class="code" data-lang="ts">private createLoopConfig(getTurnState, setTurnState): AgentLoopConfig {
-	const turnState = getTurnState();
-	return {
-		model: turnState.model,
-		reasoning: turnState.thinkingLevel === "off" ? undefined : turnState.thinkingLevel,
-		convertToLlm,
-		// 核心的 transformContext 槽位 → harness 的 "context" hook
-		transformContext: async (messages) => {
-			const result = await this.emitHook({ type: "context", messages: [...messages] });
-			return result?.messages ?? messages;
-		},
-		// 核心的 beforeToolCall 槽位 → harness 的 "tool_call" hook
-		beforeToolCall: async ({ toolCall, args }) => {
-			const result = await this.emitHook({
-				type: "tool_call",
-				toolCallId: toolCall.id,
-				toolName: toolCall.name,
-				input: args,
-			});
-			return result ? { block: result.block, reason: result.reason } : undefined;
-		},
-		// 核心的 afterToolCall 槽位 → harness 的 "tool_result" hook
-		afterToolCall: async ({ toolCall, args, result, isError }) => {
-			const patch = await this.emitHook({
-				type: "tool_result",
-				toolCallId: toolCall.id,
-				toolName: toolCall.name,
-				input: args,
-				content: result.content,
-				details: result.details,
-				isError,
-				usage: result.usage,
-			});
-			return patch ? { content: patch.content, details: patch.details, isError: patch.isError, usage: patch.usage, terminate: patch.terminate } : undefined;
-		},
-		prepareNextTurn: async () => { /* 如上 */ },
-		getSteeringMessages: async () => this.drainQueuedMessages(this.steerQueue, this.steeringQueueMode),
-		getFollowUpMessages: async () => this.drainQueuedMessages(this.followUpQueue, this.followUpQueueMode),
-	};
-}</pre>
+<h3 id="commit-line">Mechanism one: every piece of progress is an atomic commit</h3>
 
-<p>Look at this mapping: the core's <code>transformContext</code> slot is wired to the harness's <code>context</code> hook, the core's <code>beforeToolCall</code> to the <code>tool_call</code> hook, and the core's <code>afterToolCall</code> to the <code>tool_result</code> hook. The core provides the <strong>mechanism</strong> ("here is a slot you can intercept"), and the Harness provides the <strong>policy</strong> ("which hooks fire when intercepted, and how results are aggregated").</p>
+<p>A Session owns one mutation line: appended entries, task records, and document changes are packaged into one atomic commit — all stored or none. The invariant in the spec is hard-edged:</p>
 
-<p>This adaptation direction matters: the Harness adapts to the core, not the core to the Harness. The core loop knows nothing about the hook system — it just calls <code>transformContext</code>; whether that callback internally triggers a 22-event hook system is none of its concern. That is what layering is for: the lower layer stays stable, the upper layer evolves freely.</p>
+<blockquote>
+<p>One Session commit is atomic across all record and document writes. [...] External effects do not run inside the Session mutation transaction.</p>
+</blockquote>
 
-<hr class="sep">
+<p>Note the second one: <strong>external side effects (calling the model, running tools) never run inside the commit transaction</strong>. The transaction only writes state; side effects are initiated by tasks outside the transaction, their "intent" first landing as a task record, and the outcome landing as a new commit. That's how "commit before showing" is implemented — and also the foundation for distinguishing "didn't happen" from "happened but wasn't recorded" after a crash.</p>
 
-<h2 id="hooks">The Hook System: 22 Typed Events</h2>
+<h3 id="task-sm">Mechanism two: tasks are state machines with checkpoints</h3>
 
-<p>The Harness's hook system is defined by <code>AgentHarnessEventResultMap</code> (<code>packages/agent/src/harness/types.ts</code>), listing all hook events and their return types:</p>
+<p>Every task is a durable state machine: each phase advance commits a checkpoint, and after a restart the process recovers from the last checkpoint and reruns the phase from its top (which is why time-waiting must exist as its own phase — the "sleep" itself is stored state, not an in-memory timer). The replay policy for tool calls is decided by declaration:</p>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/types.ts">export type AgentHarnessEventResultMap = {
-	before_agent_start: BeforeAgentStartResult | undefined;
-	context: ContextResult | undefined;
-	before_provider_request: BeforeProviderRequestResult | undefined;
-	before_provider_payload: BeforeProviderPayloadResult | undefined;
-	after_provider_response: undefined;
-	tool_call: ToolCallResult | undefined;
-	tool_result: ToolResultPatch | undefined;
-	session_before_compact: SessionBeforeCompactResult | undefined;
-	session_compact: undefined;
-	session_before_tree: SessionBeforeTreeResult | undefined;
-	session_tree: undefined;
-	retry_scheduled: undefined;
-	retry_attempt_start: undefined;
-	retry_finished: undefined;
-	model_update: undefined;
-	thinking_level_update: undefined;
-	resources_update: undefined;
-	tools_update: undefined;
-	queue_update: undefined;
-	save_point: undefined;
-	abort: undefined;
-	settled: undefined;
-};</pre>
+<blockquote>
+<p>Each call runs as its own durable task. Its intent is committed before <code>execute()</code> runs. If the process dies mid-call, the tool reruns on reopen only when it is declared <code>replay: "safe"</code>; otherwise the model gets an <code>interrupted</code> error result with the output committed so far.</p>
+</blockquote>
 
-<p>22 events, in two categories:</p>
+<p>See the familiar word — <code>replay: "safe"</code>. That field from Chapter 4, "never read by the core, laid down in advance for persistence", is cashed in right here. Tools that don't declare safe (edit, for instance) are <strong>not</strong> replayed after a crash: the model gets an interrupted error result carrying the output committed so far, and decides what to do. Rather than fail than repeat a side effect — the same paranoia as Chapter 3's "truncated tool calls fail rather than run".</p>
+
+<h3 id="crash-loop">Mechanism three: crash loops have a circuit breaker</h3>
+
+<p>A piece of work that deterministically kills its process (say, exhausting memory before its next checkpoint) would, if resumed blindly, crash forever. Durable's answer is counting:</p>
 
 <ul>
-<li><strong>Behavior-affecting</strong> (return values other than <code>undefined</code>): <code>before_agent_start</code>, <code>context</code>, <code>before_provider_request</code>, <code>before_provider_payload</code>, <code>tool_call</code>, <code>tool_result</code>, <code>session_before_compact</code>, <code>session_before_tree</code>. Handlers of these hooks can return a result to change behavior — for example, <code>tool_call</code> returning <code>{ block: true }</code> blocks a tool, and <code>context</code> returns a modified message list.</li>
-<li><strong>Notification-only</strong> (return <code>undefined</code>): <code>after_provider_response</code>, <code>session_compact</code>, <code>retry_scheduled</code>, <code>model_update</code>, <code>tools_update</code>, <code>abort</code>, <code>settled</code>, and others. These merely announce "something happened", for external code to record or sync state.</li>
+<li>The process dies during a model request: the request counts as one failed attempt (governed by <code>settings.retry</code>), the partial answer is kept as an aborted entry, and it retries after a backoff.</li>
+<li>Each task counts separately how many times a crash, eviction, or reset cut it off; at <code>settings.restartLimit</code> (default 5) it terminates instead of running again — a tool call gets a <code>restart_limit</code> error result, the task is marked <code>faulted</code>, and everything is reported to observers.</li>
+<li>A close is not a crash: a request it stopped is sent again.</li>
 </ul>
 
-<p><code>emitHook</code> is the trigger:</p>
-
-<pre class="code" data-lang="ts">private async emitHook&lt;TType extends keyof AgentHarnessEventResultMap&gt;(
-	event: { type: TType } &amp; ...,
-): Promise&lt;AgentHarnessEventResultMap[TType]&gt; {
-	// 依次调用注册的处理器，返回最后一个非 undefined 的结果
-}</pre>
-
-<p>It calls handlers in registration order and returns the <strong>last non-<code>undefined</code> result</strong>. This "last-wins" semantics lets multiple handlers stack, with later ones overriding earlier ones.</p>
-
-<p>Note that this hook system is <strong>strongly typed</strong>: the payload and return type of every event are precisely constrained by <code>AgentHarnessEventResultMap</code>. When you register a <code>tool_call</code> handler, you get full type checking at compile time. This stands in sharp contrast to "runtime hook strings" (<code>hooks.on("PreToolUse", ...)</code>) — where you only find out at runtime whether the event name is spelled correctly or what the payload looks like. In Chapter 14 we'll see that the product layer's extension system inherits this "typed extensions" taste.</p>
-
-<hr class="sep">
-
-<h2 id="persistence">Persistence: Writing at Safe Points</h2>
-
-<p>The Harness persists messages into the session tree, but not every message is written to disk immediately — it uses a write buffer, <code>pendingSessionWrites</code>, flushed in one go at safe points.</p>
-
-<p><code>handleAgentEvent</code> is the harness's event handler (the counterpart of the core <code>Agent</code>'s <code>processEvents</code>). On <code>message_end</code> it records the message into the buffer, and on <code>turn_end</code>/<code>agent_end</code> it flushes:</p>
-
-<pre class="code" data-lang="ts">private async handleAgentEvent(event: AgentEvent, signal?: AbortSignal): Promise&lt;void&gt; {
-	// message_end → 记入 pendingSessionWrites
-	// turn_end / agent_end → flushPendingSessionWrites()
-}
-
-private async flushPendingSessionWrites(): Promise&lt;void&gt; {
-	while (this.pendingSessionWrites.length &gt; 0) {
-		const write = this.pendingSessionWrites[0]!;
-		if (write.type === "message") {
-			await this.session.appendMessage(write.message);
-		} else if (write.type === "model_change") {
-			// ...
-		}
-		// 出队，继续
-	}
-}</pre>
-
-<p>Why buffer instead of writing immediately? Because changes can occur mid-run (<code>setModel()</code>, <code>setThinkingLevel()</code>); if written into the session tree immediately, they could interleave with the in-flight message stream and produce inconsistent intermediate states. Buffering them and flushing at safe points like <code>turn_end</code>/<code>agent_end</code>/<code>prepareNextTurn</code> guarantees that session tree writes are ordered and atomic.</p>
-
-<p><code>handleAgentEvent</code> also handles failure fallback — just like the core <code>Agent</code>, unexpected errors are converted into a normal failure event sequence (<code>message_start</code> → <code>message_end</code> → <code>turn_end</code> → <code>agent_end</code>) before being handed to <code>handleRunFailure</code> for persistence. The contract "failure is also a normal event sequence" carries through from the core all the way to the Harness.</p>
-
-<hr class="sep">
-
-<h2 id="compaction">Compaction and Branch Navigation</h2>
-
-<p>The Harness exposes the two session-tree operations mentioned in Chapter 5 as methods: <code>compact()</code> and <code>navigateTree()</code>.</p>
-
-<p><code>compact(customInstructions?)</code> (detailed in Chapter 7) triggers context compaction: it generates a summary, appends a <code>CompactionEntry</code>, and subsequent context builds use "summary + tail". It fires the <code>session_before_compact</code> and <code>session_compact</code> hooks around it and switches the phase to <code>compaction</code>.</p>
-
-<p><code>navigateTree(...)</code> navigates the session tree (branching, backtracking): it may generate a branch summary (<code>BranchSummaryEntry</code>) and then <code>moveTo</code> the target node. It fires the <code>session_before_tree</code> and <code>session_tree</code> hooks around it, with the phase switching to <code>branch_summary</code>. Both require the harness to be <code>idle</code> — you can't modify the tree mid-conversation.</p>
-
-<p>These two methods are the capability outlets of the "session tree" design. Because the transcript is a tree rather than an array, compaction is reversible and branching is free — the Harness merely wraps these low-level capabilities into two high-level operations with hooks and phase protection.</p>
-
-<hr class="sep">
-
-<h2 id="why-not">Why the Product Layer Did Not Use It</h2>
-
-<p>Now let's answer the sharp question: since <code>AgentHarness</code> provides such complete persistent orchestration, why doesn't <code>pi-coding-agent</code> use it, instead building its own 3,333-line <code>AgentSession</code>?</p>
-
-<p>The answer lies in a <strong>mismatch of concerns</strong>. <code>AgentHarness</code> is a <em>generic</em> persistent orchestrator — it cares about session trees, compaction, hooks, built-in tools, skills. But the product layer needs far more than that:</p>
-
-<ul>
-<li>Three operating modes (interactive TUI / print / RPC)</li>
-<li>An extension system (~40 events; registering tools/commands/keybindings/flags)</li>
-<li>Project trust decisions</li>
-<li>Slash commands, model-switching UI, theming</li>
-<li>Settings management, authentication, OAuth</li>
-<li>HTML export, session sharing</li>
-</ul>
-
-<p>These product-level concerns don't overlap with <code>AgentHarness</code>'s generic orchestration concerns. If the product layer forced itself onto <code>AgentHarness</code>, it would either stuff product logic into harness hooks (polluting the generic layer) or wrap the harness in yet another layer (making the harness a redundant middleman).</p>
-
-<p>So the product layer made a sober choice: <strong>sit directly on the core <code>Agent</code> and build its own orchestration.</strong> Recall <code>sdk.ts:294</code> from Chapter 1: <code>agent = new Agent({...})</code> — the product layer instantiates the core <code>Agent</code>, not <code>AgentHarness</code>. It reuses the core's loop and event stream, but handles product orchestration with its own <code>AgentSession</code> and persistence with its own <code>SessionManager</code> (JSONL).</p>
-
-<p>This reveals the real intent behind the two-layer design inside <code>pi-agent-core</code>:</p>
+<p>Plus one easily missed detail: <strong>an idempotent submission entry point</strong>. A submission carries a <code>requestId</code>; retrying with the same id returns the same submission instead of submitting twice — replaying the "submit input" action after a restart is safe. The README shows this in five lines of code: the idempotency key, an old warhorse of distributed systems, making its first systematic appearance in an agent harness.</p>
 
 <figure class="fig">
-  <div class="fig-box"><canvas data-fig="core-strategies" data-w="780" data-h="320"></canvas></div>
-  <figcaption>Figure 2: The core provides mechanisms; AgentHarness and AgentSession are two parallel orchestration strategies, and SDK users can build their own.</figcaption>
+  <div class="fig-box"><canvas data-fig="persist-resume" data-w="880" data-h="520"></canvas></div>
+  <figcaption>Figure 2: A turn that survives death. Intent lands first, execution happens, results land, and only then is anything shown; if the process dies mid-execution, reopening decides replay vs. error by declaration; work that keeps killing the process gets cut off by the circuit breaker.</figcaption>
 </figure>
 
-<p>The core provides the <strong>mechanism</strong> (loop, event stream, tool execution, message bridging). <code>AgentHarness</code> is an official <strong>strategy</strong> — "if you want a persistent agent out of the box". <code>AgentSession</code> is the product layer's <strong>other strategy</strong> — "if you want to build a full CLI product". SDK users can entirely write <strong>their own strategy</strong>.</p>
+<h3 id="hooks-durable">Shadows of the Hook System</h3>
 
-<p>The core doesn't force anyone to choose between <code>AgentHarness</code> and <code>AgentSession</code>, because it doesn't even know the two exist — it only exposes mechanisms. This is the full meaning of "minimal core": <strong>the core is small enough to be reused by any orchestration strategy, including ones the maintainers never imagined.</strong></p>
+<p>The old harness's proudest possession — its 22 typed hooks — revives in durable in a different form: extensions plug into built-in tasks via <code>hook(ToolTask, { beforeTool, afterTool })</code> and <code>hook(GenerationTask, { beforeRequest, onYield, afterRun, ... })</code>. More interesting: <code>beforeTool</code> can return <code>{ sleep: { until, signals } }</code> — parking a tool call <em>mid-air until a human approves it</em>, with every check rerun from the top when the human wakes it (signal arrives or deadline hits). Approval is no longer a synchronous dialog but a storable state that survives restarts. The old harness's "phase state machine protects concurrency" idea grew here into "task state machines carry everything".</p>
 
 <hr class="sep">
 
-<h2 id="practice">Practical Takeaways</h2>
+<h2 id="strategies">Two Strategies, One Mechanism</h2>
 
-<p><code>AgentHarness</code>'s relationship with the core offers four transferable patterns for designing extensible frameworks.</p>
+<p>Pull the lens back to the book's main line. The earlier edition summed things up with one diagram: <code>pi-agent-core</code> provides the mechanism; <code>AgentHarness</code> and <code>AgentSession</code> are two parallel orchestration strategies. The v1.8.0 picture has changed, but the conclusion hasn't — it has only gotten stronger:</p>
 
-<p><strong>Separate mechanism from policy, and keep the mechanism ignorant of the policy.</strong> The core loop provides slots (mechanism); the Harness and the product each stuff their own logic into the slots (policy); the core knows nothing about the policies. The problem it solves: a framework welds one particular usage into the core, forcing every other usage to contort around it. When the core exposes only mechanism, policies can flourish — a generic Harness, a product Session, and custom SDK usages each get what they need.</p>
+<ul>
+<li><strong>The core no longer provides any official strategy.</strong> Even the project's own strategy experiment moved out. The mechanism layer (2,549 lines) is fully decoupled from the strategy layer.</li>
+<li><strong>Strategies have two hosts</strong>: <code>AgentSession</code> (the product strategy — stable, serving the CLI product) and pi-durable (the experimental strategy — API subject to change, serving "persist everything" applications). The two don't depend on each other; each sits directly on the pi-ai foundation.</li>
+<li><strong>The judgment standard never changed</strong>: the core is small enough to favor no strategy. The earlier edition said "the core is small enough to be reused by any orchestration strategy, including ones the authors didn't imagine"; now one sentence can be added with confidence — <em>small enough that the authors could delete the strategy layer they themselves wrote for half a year without the core so much as coughing</em>.</li>
+</ul>
 
-<p><strong>Isolate the environment with dependency inversion.</strong> The tools' IO depends on the <code>ExecutionEnv</code> interface rather than <code>node:fs</code>, and every operation returns a <code>Result</code> instead of throwing. The problem it solves: business logic bound to one runtime, with <code>try/catch</code> scattered everywhere. When IO is an interface and failure is a <code>Result</code>, the same tools run in Node, remotely, or in containers, and execution logic stays straightforward.</p>
+<p>The comparison with Claude Code updates too. Claude Code packs orchestration, persistence, extensions, and MCP into one ever-swelling monolith; Pi's answer is to split "orchestration" itself into replaceable strategy packages, with the core retreating to just the loop. The integrated route bets that "integration brings experience"; the minimal route bets that "replaceability brings longevity". Durable's "Experimental" warning is the footnote to that bet: even the author admits the optimal answer for the orchestration layer hasn't been found — so it stays experimental, and so it doesn't live in the core.</p>
 
-<p><strong>Connect different abstraction layers with an adapter.</strong> <code>createLoopConfig</code> maps the core's few slots onto the Harness's rich hook system, in the direction "upper layer adapts to lower layer". The problem it solves: changing lower-layer interfaces to satisfy upper-layer needs, breaking the lower layer's stability. When the adaptation direction is right, the lower layer (core loop) stays stable for a long time while the upper layer (hook system) evolves freely.</p>
+<hr class="sep">
 
-<p><strong>Make changes take effect at safe points.</strong> Mid-run state modifications are buffered and flushed/take effect atomically at turn boundaries (<code>prepareNextTurn</code>) or at run end (<code>turn_end</code>). The problem it solves: mid-run modifications interleaving with in-flight work and producing inconsistent intermediate states. When changes have a well-defined effective moment, state consistency is guaranteed.</p>
+<h2 id="practice">Practice</h2>
+
+<p>This migration offers four transferable patterns for "how to treat the experimental code you wrote yourself".</p>
+
+<p><strong>Give experimental layers an exit, not a back door into the core.</strong> An orchestration experiment not yet validated by a product should move into a standalone experimental package (with an explicit API-change warning), not seep silently into the core or be silently forgotten. The problem it solves: the core being slowly polluted by "maybe useful" code until nobody dares delete it. When experiments have an explicit cage, deleting one is a routine operation.</p>
+
+<p><strong>Deletion is proof of purity.</strong> Want to know if your "minimal core" is really minimal? Try deleting a suspicious layer wholesale — if downstream doesn't react, the core really is minimal. The problem it solves: the dependency relationships declared in architecture docs drifting from the real ones. A 100k-line deletion with zero API changes is more convincing than any architecture diagram.</p>
+
+<p><strong>The right unit of persistence is the "commit", not the "write to disk".</strong> Make "atomic commit + invisible before commit + side effects outside the transaction" the invariant, and crash recovery goes from "best effort" to "defined behavior". The problem it solves: half-written state, lost buffers, side effects you can't say whether "happened". When all progress is a commit, resume is just a replay.</p>
+
+<p><strong>Give replay of side effects to declarations, and default to no replay.</strong> A tool is only allowed to rerun after a crash if it declares <code>replay: "safe"</code>; otherwise the model gets an error result with partial output; deterministically crashing work has a circuit-breaker count. The problem it solves: either blind replay (side effects run twice) or total discard (the user waits for nothing). Declaration-based policy hands the risk decision to whoever knows the tool best.</p>
 
 <hr class="sep">
 
 <h2 id="summary">Summary</h2>
 
-<p><code>AgentHarness</code> is the "fully-loaded" layer <code>pi-agent-core</code> provides on top of the minimal core: it inverts IO with <code>ExecutionEnv</code>, protects concurrency with the phase state machine, absorbs mid-run changes with per-turn snapshots, adapts core slots to 22 typed hooks via <code>createLoopConfig</code>, persists at safe points with a write buffer, and exposes the session tree's capabilities through <code>compact()</code>/<code>navigateTree()</code>.</p>
+<p>The <code>AgentHarness</code> of the earlier edition has been deleted wholesale in v1.8.0: 341 files, 105,456 lines — the harness, session storage, compaction, skills, prompt templates, and telemetry schemas all left <code>pi-agent-core</code>. The core has six files and 2,549 lines left: Agent, the loop, the proxy stream, and types. The new home of persistent orchestration is the experimental <code>@earendil-works/pi-durable</code>: built on pi-ai and chord (not on the old core), implementing with "atomic commits + task state machines + idempotent submissions + crash circuit breakers" the one thing the old harness never achieved — <strong>commit first, show second, and resume from the checkpoint when the process dies</strong>.</p>
 
-<p>But its deepest lesson isn't in itself — it's in the fact that it was <em>not used by the product</em>. The core provides mechanism, <code>AgentHarness</code> is one strategy, and the product's <code>AgentSession</code> is another — the core, small enough to favor no strategy, can be reused by all of them. This is the full circle of the "minimal core" philosophy.</p>
+<p>This migration is the most drastic self-proof of "minimizing the core": not refusing to add, but daring to ask out an entire experimental layer of the project's own making. Complexity conservation didn't fail either — the harness's responsibilities didn't shrink by a line; they each went home: the session tree and compaction back to the product, telemetry to its own package, tools and the execution environment reborn inside durable.</p>
 
-<p>In the next chapter, we go deep into the Harness's compaction and branch summaries — seeing how Pi Agent squeezes an overgrown context back inside the model's window without deleting history.</p>
+<p><strong>What got deleted was a hundred thousand lines; what stayed was the judgment that complexity does not belong in the core.</strong></p>
+
+<p>Durable has a <code>compaction.ts</code> too — but compaction's real home turf is the product layer: how the summary is generated, how the kept tail is chosen, when branch summaries appear. The next chapter takes compaction apart.</p>
 
 <div id="pb-nav-holder"></div>
 </article>
@@ -357,38 +245,42 @@ private async flushPendingSessionWrites(): Promise&lt;void&gt; {
 
 <script src="../common.js?v=__CACHE_BUST__"></script>
 <script>
-PB.fig("harness-layers", function (d) {
-  d.group({ x: 40, y: 320, w: 310, h: 140, label: "Core (agent.ts / agent-loop.ts)", tone: "teal", fill: d.theme.panel });
-  d.box({ id: "LOOP", x: 70, y: 370, w: 250, h: 56, title: "runAgentLoop", lines: ["Pure nested loops"], tone: "teal", titleSize: 13 });
+PB.fig("exodus", function (d) {
+  d.group({ x: 20, y: 30, w: 400, h: 400, label: "The earlier edition's era · pi-agent-core", tone: "slate" });
+  d.box({ id: "old-core", x: 45, y: 300, w: 350, h: 56, title: "Minimal core", lines: ["Agent · agent loop · types"], tone: "teal", titleSize: 12.5, size: 10.5 });
+  d.box({ id: "old-h", x: 45, y: 70, w: 350, h: 210, title: "Harness experiment (~1,186-line orchestrator + support)", lines: ["session tree · SessionStorage · compaction", "22 kinds of hooks · skills · prompt templates", "built-in tools · ExecutionEnv · telemetry schemas"], tone: "gold", titleSize: 12, size: 10.5 });
+  d.text("never used by the product — the product built AgentSession", 220, 448, { size: 11, color: d.theme.muted, halo: true });
 
-  d.group({ x: 390, y: 60, w: 430, h: 430, label: "Harness (harness/**)", tone: "accent", fill: d.theme.panel });
-  d.box({ id: "HARNESS", x: 405, y: 180, w: 150, h: 170, title: "AgentHarness", lines: ["Persistent orchestrator"], tone: "gold", titleSize: 13 });
-  d.box({ id: "SESSION", x: 590, y: 80, w: 200, h: 52, title: "Session tree", lines: ["Persistent transcript"], tone: "violet", titleSize: 13 });
-  d.box({ id: "HOOKS", x: 590, y: 150, w: 200, h: 52, title: "Hook system", lines: ["22 events"], tone: "violet", titleSize: 13 });
-  d.box({ id: "COMPACT", x: 590, y: 220, w: 200, h: 52, title: "Compaction + branch summaries", tone: "slate", titleSize: 13 });
-  d.box({ id: "TOOLS", x: 590, y: 290, w: 200, h: 52, title: "Built-in tools", lines: ["bash/read/edit/write"], tone: "slate", titleSize: 13 });
-  d.box({ id: "ENV", x: 590, y: 360, w: 200, h: 52, title: "ExecutionEnv", lines: ["IO inversion"], tone: "teal", titleSize: 13 });
-  d.box({ id: "SKILLS", x: 590, y: 430, w: 200, h: 52, title: "Skills + prompt templates", tone: "slate", titleSize: 13 });
+  d.group({ x: 500, y: 30, w: 360, h: 400, label: "v1.8.0", tone: "accent" });
+  d.box({ id: "core-new", x: 525, y: 70, w: 310, h: 90, title: "pi-agent-core · 2,549 lines", lines: ["agent-loop / agent / proxy / types", "mechanism only, no official strategy"], tone: "teal", titleSize: 12.5, size: 10.5 });
+  d.box({ id: "durable-new", x: 525, y: 190, w: 310, h: 90, title: "pi-durable (experimental)", lines: ["~36,500 lines · built on pi-ai + chord", "atomic commits · task state machines · crash resume"], tone: "gold", titleSize: 12.5, size: 10.5 });
+  d.box({ id: "prod", x: 525, y: 310, w: 310, h: 90, title: "pi-coding-agent (product)", lines: ["AgentSession · SessionManager · compaction", "always sat on the core Agent, never changed"], tone: "violet", titleSize: 12.5, size: 10.5 });
 
-  d.arrow("HARNESS", "LOOP", { from: "left", to: "right" });
-  d.arrow("HARNESS", "SESSION", { from: "right", to: "left" });
-  d.arrow("HARNESS", "HOOKS", { from: "right", to: "left" });
-  d.arrow("HARNESS", "COMPACT", { from: "right", to: "left" });
-  d.arrow("HARNESS", "TOOLS", { from: "right", to: "left" });
-  d.arrow("HARNESS", "ENV", { from: "right", to: "left" });
-  d.arrow("HARNESS", "SKILLS", { from: "right", to: "left" });
-  d.arrow("TOOLS", "ENV", { from: "bottom", to: "top" });
+  d.arrow("old-h", "durable-new", { from: "right", to: "left", label: "rewritten" });
+  d.arrow("old-core", "core-new", { from: "right", to: "left", label: "stays as-is" });
+
+  d.text("commit 7fd478a2e · 2026-10-01 · 341 files · −105,456 lines", 440, 452, { size: 11.5, color: d.theme.muted, halo: true });
 });
 
-PB.fig("core-strategies", function (d) {
-  d.box({ id: "CORE", x: 250, y: 36, w: 280, h: 76, title: "Core Agent + runAgentLoop", lines: ["Mechanism: loop + event stream"], tone: "accent", titleSize: 13.5 });
-  d.box({ id: "HARNESS", x: 30, y: 190, w: 220, h: 86, title: "AgentHarness", lines: ["One strategy: generic persistence"], tone: "gold", titleSize: 13 });
-  d.box({ id: "SESSION", x: 280, y: 190, w: 220, h: 86, title: "AgentSession", lines: ["Another strategy: product-level"], tone: "teal", titleSize: 13 });
-  d.box({ id: "SDKUSER", x: 530, y: 190, w: 220, h: 86, title: "SDK users", lines: ["Your own strategy"], tone: "slate", titleSize: 13 });
-
-  d.arrow("CORE", "HARNESS", { from: "bottom", to: "top" });
-  d.arrow("CORE", "SESSION", { from: "bottom", to: "top" });
-  d.arrow("CORE", "SDKUSER", { from: "bottom", to: "top" });
+PB.fig("persist-resume", function (d) {
+  d.sequence({
+    x: 10, y: 16, w: 860, rowH: 40, tailPad: 10,
+    participants: [
+      { id: "APP", label: "App / UI", tone: "accent" },
+      { id: "TASK", label: "Tasks (pi.generation / pi.tool)", tone: "gold" },
+      { id: "STORE", label: "Storage (commit line)", tone: "teal" }
+    ],
+    steps: [
+      { from: "APP", to: "TASK", label: "submit(input, requestId) — the idempotent entry point" },
+      { from: "TASK", to: "STORE", label: "① commit the intent: pi.user + task record (counts only once stored)" },
+      { from: "TASK", to: "STORE", label: "② model calls / tool runs happen outside the transaction" },
+      { from: "TASK", to: "STORE", label: "③ commit the outcome: pi.assistant / pi.tool-result + checkpoint" },
+      { from: "STORE", to: "APP", kind: "return", label: "④ the commit publishes → the UI sees progress only now" },
+      { kind: "note", label: "✝ process dies between ② and ③: reopen storage → resume()" },
+      { from: "STORE", to: "TASK", label: "recover from the checkpoint; replay only when replay: \"safe\", else the model gets interrupted" },
+      { kind: "note", label: "keeps killing the process? counted to restartLimit (default 5) → the breaker terminates and reports" }
+    ]
+  });
 });
 </script>
 </body>

@@ -20,13 +20,16 @@
 
 <h2 id="heart">跳动的心脏</h2>
 
-<p>第 2 章展示了 <code>pi-ai</code> 如何把约 38 个提供商藏到一套统一的流式 API 之后——<code>StreamFn</code> 进，<code>AssistantMessageEventStream</code> 出，失败编码进流。但单次模型调用不是 Agent。Agent 是一个循环：调用模型，执行工具，把结果反馈回去，再调用模型，直到工作完成。</p>
+<p>第 2 章展示了 <code>pi-ai</code> 如何把 43 个提供商藏到一套统一的流式 API 之后——<code>StreamFn</code> 进，<code>AssistantMessageEventStream</code> 出，失败编码进流。但单次模型调用不是 Agent。Agent 是一个循环：调用模型，执行工具，把结果反馈回去，再调用模型，直到工作完成。</p>
 
-<p>每个系统都有一个重心。在数据库里是存储引擎，在编译器里是中间表示。在 Pi Agent 里，它是 <code>packages/agent/src/agent-loop.ts</code>——驱动每一次交互的核心循环，从 REPL 里的第一次按键到 headless <code>-p</code> 调用的最后一次工具调用。</p>
+<p>如果你读过参考书里 Claude Code 的 <code>query.ts</code>——那个包含多层压缩、多类错误恢复、十几种终止状态的"潜艇"——那么 Pi Agent 的循环会让你松一口气。v1.8.0 的 <code>packages/agent/src/agent-loop.ts</code>（952 行）的核心 <code>runLoop</code> 函数依然是一个<strong>两层嵌套的 <code>while</code> 循环</strong>，没有压缩迷宫，没有恢复阶梯。它的复杂性不在循环内部，而在它<em>外推</em>出去的东西：压缩交给 <code>transformContext</code>/<code>prepareNextTurn</code> 回调，错误恢复交给 <code>pi-ai</code> 的双层重试，停止决策交给 <code>finishTurn</code> 钩子。</p>
 
-<p>如果你读过参考书里 Claude Code 的 <code>query.ts</code>——那个 1,730 行、包含四层压缩、五类错误恢复、十种终止状态的"潜艇"——那么 Pi Agent 的循环会让你松一口气。<code>agent-loop.ts</code> 的核心 <code>runLoop</code> 函数是一个<strong>两层嵌套的 <code>while</code> 循环</strong>，没有压缩迷宫，没有恢复阶梯。它的复杂性不在循环内部，而在它<em>外推</em>出去的东西：压缩交给 <code>transformContext</code> 回调，错误恢复交给 <code>pi-ai</code> 的双层重试，停止决策交给 <code>shouldStopAfterTurn</code> 钩子。</p>
+<p>而且这个包比旧版书写时更瘦了：Harness 被请出核心之后（第 6 章详述），<code>pi-agent-core</code> 只剩六个文件——<code>agent-loop.ts</code>、<code>agent.ts</code>、<code>proxy.ts</code>、<code>stream-fn.ts</code>、<code>types.ts</code>、<code>index.ts</code>，合计 2,549 行。本章的主角 <code>agent-loop.ts</code> 是其中最大的一个，也是整个系统的心跳：从 REPL 里的第一次按键到 headless <code>-p</code> 调用的最后一次工具调用，都从这里经过。</p>
 
-<p>本章从头到尾追踪这个循环。读完之后，你会理解它为什么能这么干净——以及那份干净是用什么换来的。</p>
+<figure class="fig">
+  <div class="fig-box"><canvas data-fig="loop-shape" data-w="880" data-h="640"></canvas></div>
+  <figcaption>图 1：循环的形状。内层处理工具调用与转向消息，外层接住"本应停止却来了追问"的情况；六个钩子槽位决定了它在每一处可以交给外界什么。</figcaption>
+</figure>
 
 <hr class="sep">
 
@@ -69,7 +72,7 @@ export async function runAgentLoop(
 
 <p>注意这个封装有多薄：它只是把 <code>emit</code> 桥接到 <code>stream.push</code>，把返回值桥接到 <code>stream.end</code>。<code>createAgentStream()</code> 创建的 <code>EventStream</code> 以 <code>agent_end</code> 事件为完成条件，从该事件里提取 <code>messages</code> 作为最终结果。</p>
 
-<p>这与参考书里 Claude Code 的选择形成了对照。Claude Code 用 async generator（<code>yield</code> 消息、返回 <code>Terminal</code> 联合类型）作为循环的形状。Pi Agent 用 <code>EventStream</code> + <code>emit</code> 回调。两者都提供背压和可组合性，但 Pi 的分离有一个额外好处：<strong>核心循环 <code>runLoop</code> 完全不依赖任何流式抽象</strong>，它只认识一个 <code>emit</code> 函数。这让循环本身可以被任何编排器（核心 <code>Agent</code>、Harness、产品层的 <code>AgentSession</code>）以任意方式驱动。第 6 章会看到 Harness 如何直接驱动 <code>runAgentLoop</code>，第 9 章会看到产品层如何通过核心 <code>Agent</code> 间接驱动它。</p>
+<p>这与参考书里 Claude Code 的选择形成了对照。Claude Code 用 async generator（<code>yield</code> 消息）作为循环的形状。Pi Agent 用 <code>EventStream</code> + <code>emit</code> 回调。两者都提供背压和可组合性，但 Pi 的分离有一个额外好处：<strong>核心循环 <code>runLoop</code> 完全不依赖任何流式抽象</strong>，它只认识一个 <code>emit</code> 函数。这让循环本身可以被任何编排器以任意方式驱动。第 1 章图 2 里那个"最小核心"的三个入口——<code>Agent</code> 类、<code>agentLoop</code> 封装、以及直接调用 <code>runAgentLoop</code>——就是这种自由的具体形态。</p>
 
 <p>还有一对"续接"变体 <code>runAgentLoopContinue</code> / <code>agentLoopContinue</code>，用于重试场景——上下文里已经有用户消息或工具结果，不需要再追加新消息。它有一个前置校验：最后一条消息不能是 <code>assistant</code>（否则提供商会拒绝请求）。</p>
 
@@ -77,7 +80,7 @@ export async function runAgentLoop(
 
 <h2 id="contracts">让循环保持简单的契约：永不抛出</h2>
 
-<p>在追踪循环体之前，必须理解它为什么能这么简洁。秘密在 <code>AgentLoopConfig</code> 的每一个回调上。打开 <code>packages/agent/src/types.ts</code>，你会发现每个回调的文档里都重复着同一句话：</p>
+<p>在追踪循环体之前，必须理解它为什么能这么简洁。秘密在 <code>AgentLoopConfig</code> 的每一个回调上。打开 <code>packages/agent/src/types.ts</code>，你会发现每个回调的文档里都重复着同一句话（节选）：</p>
 
 <pre class="code" data-lang="ts" data-file="packages/agent/src/types.ts">export interface AgentLoopConfig extends SimpleStreamOptions {
 	model: Model&lt;any&gt;;
@@ -92,10 +95,12 @@ export async function runAgentLoop(
 	// Contract: must not throw or reject. Return undefined when no key is available.
 	getApiKey?: (provider: string) =&gt; Promise&lt;string | undefined&gt; | string | undefined;
 
-	// Contract: must not throw or reject.
-	shouldStopAfterTurn?: (context: ShouldStopAfterTurnContext) =&gt; boolean | Promise&lt;boolean&gt;;
+	finishTurn?: FinishTurn;          // 轮次收尾决策：continue / end
+	prepareRequest?: PrepareRequest;   // 每次提供商请求前的最后改写机会
 
-	prepareNextTurn?: (context: PrepareNextTurnContext) =&gt; AgentLoopTurnUpdate | undefined | Promise&lt;...&gt;;
+	prepareNextTurn?: (
+		context: PrepareNextTurnContext,
+	) =&gt; AgentLoopTurnUpdate | undefined | Promise&lt;AgentLoopTurnUpdate | undefined&gt;;
 
 	// Contract: must not throw or reject. Return [] when no steering messages are available.
 	getSteeringMessages?: () =&gt; Promise&lt;AgentMessage[]&gt;;
@@ -104,14 +109,25 @@ export async function runAgentLoop(
 	getFollowUpMessages?: () =&gt; Promise&lt;AgentMessage[]&gt;;
 
 	toolExecution?: ToolExecutionMode; // 默认 "parallel"
-	// ... beforeToolCall / afterToolCall / toolExecution 等
+
+	beforeToolCall?: (context: BeforeToolCallContext, signal?: AbortSignal) =&gt; Promise&lt;BeforeToolCallResult | undefined&gt;;
+	afterToolCall?: (context: AfterToolCallContext, signal?: AbortSignal) =&gt; Promise&lt;AfterToolCallResult | undefined&gt;;
 }</pre>
 
-<p><code>convertToLlm</code>、<code>transformContext</code>、<code>getApiKey</code>、<code>shouldStopAfterTurn</code>、<code>getSteeringMessages</code>、<code>getFollowUpMessages</code>——每一个都写着 <strong>"must not throw or reject"</strong>。加上第 2 章 <code>StreamFn</code> 的"永不抛出"契约，整个循环的所有协作者都承诺：失败是返回值，不是异常。</p>
+<p><code>convertToLlm</code>、<code>transformContext</code>、<code>getApiKey</code>、<code>getSteeringMessages</code>、<code>getFollowUpMessages</code>——每一个都写着 <strong>"must not throw or reject"</strong>。加上第 2 章 <code>StreamFn</code> 的"永不抛出"契约，整个循环的所有协作者都承诺：失败是返回值，不是异常。</p>
 
 <p>这就是循环内部几乎没有 <code>try/catch</code> 的原因。它不需要防御性地包裹每个回调，因为契约已经排除了异常这条路。复杂性没有消失——它被转移到了契约的<em>实现方</em>（<code>pi-ai</code> 把失败编码进流，<code>convertToLlm</code> 返回安全兜底值）。这是一种用"契约纪律"换"循环简洁"的交易，而 Pi Agent 认为这笔交易划算。</p>
 
-<p><code>AgentLoopConfig</code> 的回调也是循环与外界的全部接缝。压缩？那是 <code>transformContext</code> 的事。停止策略？那是 <code>shouldStopAfterTurn</code> 的事。轮间换模型？那是 <code>prepareNextTurn</code> 的事。循环本身对这些一无所知——它只是在固定的时机调用这些回调。第 7 章的压缩、第 9 章的产品编排，都是通过往这些槽位里塞回调来实现的。</p>
+<p>与旧版相比，槽位的名单变了几个。旧版的 <code>shouldStopAfterTurn</code>（返回布尔的"停不停"钩子）不见了，取而代之的是表达力更强的 <code>finishTurn</code>——它返回一个<strong>决策</strong>而不只是真假：</p>
+
+<pre class="code" data-lang="ts" data-file="packages/agent/src/types.ts">export type AgentTurnDecision = { action: "continue" } | { action: "end" };
+
+export type FinishTurn = (
+	turn: AgentTurnContext,
+	signal?: AbortSignal,
+) =&gt; AgentTurnDecision | void | Promise&lt;AgentTurnDecision | undefined&gt; | Promise&lt;void&gt;;</pre>
+
+<p>源码注释解释了 <code>{ action: "continue" }</code> 的精确语义：它<strong>保证下一次提供商请求</strong>——如果工具结果、steering 或 follow-up 调度恰好满足了这个请求，就不多花一次调用；否则循环用当前上下文再走一轮纯上下文请求。换句话说，"续接"从"循环的副作用"升级成了"调用方的一等决策"。错误与中止依然是硬退出，不受此钩子影响。</p>
 
 <hr class="sep">
 
@@ -129,41 +145,54 @@ export async function runAgentLoop(
 ): Promise&lt;void&gt; {
 	let currentContext = initialContext;
 	let config = initialConfig;
-	let firstTurn = true;
+	let lastCompletedTurn: PrepareNextTurnContext | undefined;
+	let explicitContinuation = false;
+	// Check for steering messages at start (user may have typed while waiting)
 	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
 
-	// 外层循环：当 agent 本应停止后又有 follow-up 消息到达时继续
+	// Outer loop: continues when queued follow-up messages arrive after agent would stop
 	while (true) {
 		let hasMoreToolCalls = true;
 
-		// 内层循环：处理工具调用与 steering 消息
+		// Inner loop: process tool calls and steering messages
 		while (hasMoreToolCalls || pendingMessages.length &gt; 0) {
-			if (!firstTurn) await emit({ type: "turn_start" });
-			else firstTurn = false;
-
-			// 1. 注入待处理消息（steering）
-			if (pendingMessages.length &gt; 0) {
-				for (const message of pendingMessages) {
-					await emit({ type: "message_start", message });
-					await emit({ type: "message_end", message });
-					currentContext.messages.push(message);
-					newMessages.push(message);
+			let preparedMessages: AgentMessage[] = [];
+			if (lastCompletedTurn) {
+				// 轮间准备：可替换 context / model / thinkingLevel，可追加入消息
+				const nextTurnSnapshot = await config.prepareNextTurn?.(lastCompletedTurn);
+				if (nextTurnSnapshot) { /* 更新 currentContext / preparedMessages / config */ }
+				// 准备可能很久（比如压缩），期间排队的 steering 要捡回来
+				if (pendingMessages.length === 0) {
+					pendingMessages = (await config.getSteeringMessages?.()) || [];
 				}
-				pendingMessages = [];
+				await emit({ type: "turn_start" });
 			}
 
-			// 2. 流式获取助手响应
+			// 注入 prepared + steering 消息（带工具装载声明）
+			for (const message of declareToolChanges(currentContext, [...preparedMessages, ...pendingMessages])) {
+				await emit({ type: "message_start", message });
+				await emit({ type: "message_end", message });
+				currentContext.messages.push(message);
+				newMessages.push(message);
+			}
+			pendingMessages = [];
+
+			// 提供商请求前的最后改写机会
+			const requestUpdate = await config.prepareRequest?.({ context: currentContext, model: config.model, thinkingLevel: ... }, signal);
+			if (requestUpdate) { /* 更新 currentContext / config */ }
+
+			// Stream assistant response
 			const message = await streamAssistantResponse(currentContext, config, signal, emit, streamFunction);
 			newMessages.push(message);
 
-			// 3. 错误/中止 → 立即终止
 			if (message.stopReason === "error" || message.stopReason === "aborted") {
+				await config.finishTurn?.(lastCompletedTurn, signal);
 				await emit({ type: "turn_end", message, toolResults: [] });
 				await emit({ type: "agent_end", messages: newMessages });
 				return;
 			}
 
-			// 4. 执行工具调用
+			// Check for tool calls
 			const toolCalls = message.content.filter((c) =&gt; c.type === "toolCall");
 			const toolResults: ToolResultMessage[] = [];
 			hasMoreToolCalls = false;
@@ -180,32 +209,36 @@ export async function runAgentLoop(
 				}
 			}
 
+			const decision = await config.finishTurn?.(lastCompletedTurn, signal);
 			await emit({ type: "turn_end", message, toolResults });
-
-			// 5. 轮间准备：可替换 context / model / thinking
-			const nextTurnSnapshot = await config.prepareNextTurn?.({ message, toolResults, context: currentContext, newMessages });
-			if (nextTurnSnapshot) {
-				currentContext = nextTurnSnapshot.context ?? currentContext;
-				config = { ...config, model: nextTurnSnapshot.model ?? config.model, /* thinking... */ };
-			}
-
-			// 6. 停止检查
-			if (await config.shouldStopAfterTurn?.({ message, toolResults, context: currentContext, newMessages })) {
+			if (decision?.action === "end") {
 				await emit({ type: "agent_end", messages: newMessages });
 				return;
 			}
 
-			// 7. 轮询 steering 消息
+			explicitContinuation = decision?.action === "continue";
 			pendingMessages = (await config.getSteeringMessages?.()) || [];
+			if (hasMoreToolCalls || pendingMessages.length &gt; 0) {
+				explicitContinuation = false;
+			}
 		}
 
-		// 内层结束：agent 本应停止。检查 follow-up 消息。
+		// Agent would stop here. Check for follow-up messages.
 		const followUpMessages = (await config.getFollowUpMessages?.()) || [];
 		if (followUpMessages.length &gt; 0) {
+			explicitContinuation = false;
 			pendingMessages = followUpMessages;
-			continue; // 外层循环继续
+			continue;
 		}
-		break; // 真的结束了
+
+		// No natural request was selected, so fulfill the continuation decision with one context-only turn.
+		if (explicitContinuation) {
+			explicitContinuation = false;
+			continue;
+		}
+
+		// No more messages, exit
+		break;
 	}
 
 	await emit({ type: "agent_end", messages: newMessages });
@@ -215,27 +248,28 @@ export async function runAgentLoop(
 
 <h3>内层循环：工具调用与 steering</h3>
 
-<p>内层 <code>while (hasMoreToolCalls || pendingMessages.length &gt; 0)</code> 是经典 Agent 循环的形状：只要还有工具调用要处理，就继续。每次迭代：</p>
+<p>内层 <code>while (hasMoreToolCalls || pendingMessages.length &gt; 0)</code> 是经典 Agent 循环的形状：只要还有工具调用要处理，或者还有排队消息要注入，就继续。每次迭代：</p>
 
 <ol>
-<li>发出 <code>turn_start</code>（首轮除外）</li>
-<li>注入任何待处理的 steering 消息</li>
+<li>轮间准备：<code>prepareNextTurn</code> 可替换 context/model/thinkingLevel、追加消息（注释点名"准备可能很久，比如压缩"——压缩就住在这个槽位里，第 7 章详述）</li>
+<li>发出 <code>turn_start</code>，注入 prepared + steering 消息（经 <code>declareToolChanges</code> 包装，见下文）</li>
+<li><code>prepareRequest</code>：提供商请求前的最后一次改写机会</li>
 <li>流式获取助手响应</li>
-<li>如果响应出错/中止，终止整个 agent</li>
+<li>如果响应出错/中止，收尾后终止整个 agent</li>
 <li>提取并执行工具调用，把结果追加进上下文</li>
-<li>发出 <code>turn_end</code></li>
-<li>调用 <code>prepareNextTurn</code>（可换模型/上下文）</li>
-<li>调用 <code>shouldStopAfterTurn</code>（可优雅停止）</li>
+<li>调用 <code>finishTurn</code>，发出 <code>turn_end</code>；决策为 <code>end</code> 则直接收工</li>
 <li>轮询新的 steering 消息</li>
 </ol>
 
-<p><code>hasMoreToolCalls</code> 的更新是关键：它等于 <code>!executedToolBatch.terminate</code>。也就是说，只要这一批工具调用里没有一个"终止信号"，循环就继续。模型不需要显式说"我还要继续"——只要它发出了工具调用，循环就默认继续；只要它不再发工具调用，<code>hasMoreToolCalls</code> 就是 <code>false</code>，内层循环结束。</p>
+<p><code>hasMoreToolCalls</code> 的更新是关键：它等于 <code>!executedToolBatch.terminate</code>。也就是说，只要这一批工具调用没有一个"终止信号"，循环就继续。模型不需要显式说"我还要继续"——只要它发出了工具调用，循环就默认继续；只要它不再发工具调用，内层循环就等待 steering/follow-up 的检验。</p>
 
-<h3>外层循环：follow-up</h3>
+<h3>外层循环：follow-up 与显式续接</h3>
 
-<p>外层 <code>while (true)</code> 处理一种特殊情况：agent 已经没有工具调用、也没有 steering 消息，<em>本应停止</em>了——但此时可能有 follow-up 消息在排队。</p>
+<p>外层 <code>while (true)</code> 处理两种"本应停止却还要继续"的情况：</p>
 
-<p>steering 与 follow-up 的区别是时机：<strong>steering</strong> 是"agent 还在工作时插话"（内层循环每轮末尾轮询），<strong>follow-up</strong> 是"等 agent 忙完再说下一件事"（外层循环在内层结束后轮询）。这个二层结构让产品层可以实现"用户在 agent 工作时输入了补充说明"（steering）和"用户排队了下一个任务"（follow-up）两种体验。第 9 章会看到 <code>AgentSession</code> 如何用两个队列驱动这两个回调。</p>
+<p><strong>follow-up 消息。</strong>steering 与 follow-up 的区别是时机：<strong>steering</strong> 是"agent 还在工作时插话"（内层循环每轮末尾轮询），<strong>follow-up</strong> 是"等 agent 忙完再说下一件事"（外层循环在内层结束后轮询）。这个二层结构让产品层可以实现"用户在 agent 工作时输入了补充说明"和"用户排队了下一个任务"两种体验。第 9 章会看到 <code>AgentSession</code> 如何用两个队列驱动这两个回调。</p>
+
+<p><strong>显式续接。</strong>这是 v1.x 的新东西：如果 <code>finishTurn</code> 返回了 <code>{ action: "continue" }</code>，而此刻既没有工具结果也没有排队消息，外层循环会<strong>再走一轮纯上下文请求</strong>来兑现这个决策（<code>explicitContinuation</code> 标志）。"continue"不再依赖碰巧有消息可注入——它是调用方手里的一张牌。</p>
 
 <h3>续接与停止：所有决策点</h3>
 
@@ -245,27 +279,34 @@ export async function runAgentLoop(
 <table>
 <thead><tr><th>决策点</th><th>条件</th><th>结果</th></tr></thead>
 <tbody>
-<tr><td>模型失败</td><td><code>stopReason === "error" | "aborted"</code></td><td>发 <code>agent_end</code>，返回</td></tr>
+<tr><td>模型失败</td><td><code>stopReason === "error" | "aborted"</code></td><td>发 <code>agent_end</code>，返回（硬退出，<code>finishTurn</code> 拦不住）</td></tr>
 <tr><td>工具终止</td><td>一批工具调用全部 <code>terminate: true</code></td><td><code>hasMoreToolCalls = false</code>，内层结束</td></tr>
 <tr><td>无工具调用</td><td>助手消息没有 <code>toolCall</code> 块</td><td><code>hasMoreToolCalls = false</code>，内层结束</td></tr>
-<tr><td>优雅停止</td><td><code>shouldStopAfterTurn()</code> 返回 true</td><td>发 <code>agent_end</code>，返回</td></tr>
+<tr><td>调用方收工</td><td><code>finishTurn()</code> 返回 <code>{ action: "end" }</code></td><td>发 <code>agent_end</code>，返回</td></tr>
+<tr><td>调用方续接</td><td><code>finishTurn()</code> 返回 <code>{ action: "continue" }</code></td><td>外层循环再走一轮（哪怕没有新消息）</td></tr>
 <tr><td>follow-up 到达</td><td><code>getFollowUpMessages()</code> 非空</td><td>外层循环继续</td></tr>
-<tr><td>自然完成</td><td>无工具、无 steering、无 follow-up</td><td><code>break</code>，发 <code>agent_end</code></td></tr>
+<tr><td>自然完成</td><td>无工具、无 steering、无 follow-up、无续接决策</td><td><code>break</code>，发 <code>agent_end</code></td></tr>
 </tbody>
 </table>
 </div>
 
-<p>没有"四层压缩"，没有"升级阶梯"，没有十种终止状态的可辨识联合。循环的终止原因被外推了：压缩失败、token 超限这些会在 <code>transformContext</code> 或 <code>pi-ai</code> 里处理，最终以 <code>stopReason: "error"</code> 的形式进入第 3 个决策点。这是最小化哲学在循环内部的直接体现。</p>
+<p>没有"多层压缩"，没有"升级阶梯"。压缩失败、token 超限这些会在 <code>transformContext</code>/<code>prepareNextTurn</code> 或 <code>pi-ai</code> 里处理，最终以 <code>stopReason: "error"</code> 的形式进入第一个决策点。这是最小化哲学在循环内部的直接体现。</p>
+
+<hr class="sep">
+
+<h2 id="declare-tools">工具装载声明：<code>declareToolChanges</code></h2>
+
+<p>骨架里有一个旧版没有的新角色：<code>declareToolChanges</code>。它处理的是 v1.x 的一个核心张力——<strong>"运行时尚可执行的工具"与"模型被声明可调用工具"是两回事</strong>。</p>
+
+<p>源码注释说得清楚：<code>context.tools</code> 是运行时能执行什么；转录里的 system 消息声明模型可以调用什么。每次注入消息前，两者的差值被算成 <code>toolsAdded</code>/<code>toolsRemoved</code>，以一条 system 消息的形式向模型宣布。扩展在会话中途注册了新工具？下一条 system 消息就会告诉模型"你多了这些工具"。工具被移除？同样会宣布。</p>
+
+<p>这个机制是第 4 章"工具曝光模型"的地基：codemode、tool_search、MCP 的按需曝光，最终都要落到"转录里的声明与实际可执行集合的差量"上。循环本身不关心曝光策略——它只负责 faithfully 播报差值。</p>
 
 <hr class="sep">
 
 <h2 id="stream-assistant-response"><code>streamAssistantResponse</code>：LLM 边界</h2>
 
-<p>循环里唯一与模型打交道的地方是 <code>streamAssistantResponse</code>。它的注释一针见血：</p>
-
-<blockquote>
-<p>This is where AgentMessage[] gets transformed to Message[] for the LLM.</p>
-</blockquote>
+<p>循环里唯一与模型打交道的地方是 <code>streamAssistantResponse</code>。v1.8.0 的版本比旧版更短，因为"系统提示词与工具声明"不再需要在这里拼装——第 2 章的 <code>normalizeContext()</code> 已经接管了这件事：</p>
 
 <pre class="code" data-lang="ts" data-file="packages/agent/src/agent-loop.ts">async function streamAssistantResponse(
 	context: AgentContext,
@@ -274,67 +315,39 @@ export async function runAgentLoop(
 	emit: AgentEventSink,
 	streamFunction: StreamFn,
 ): Promise&lt;AssistantMessage&gt; {
-	// 1. 可选的上下文变换（AgentMessage[] → AgentMessage[]）
+	// Apply context transform if configured (AgentMessage[] → AgentMessage[])
 	let messages = context.messages;
 	if (config.transformContext) {
 		messages = await config.transformContext(messages, signal);
 	}
 
-	// 2. 转换成 LLM 消息（AgentMessage[] → Message[]）
+	// Convert to LLM-compatible messages (AgentMessage[] → Message[])
 	const llmMessages = await config.convertToLlm(messages);
 
-	// 3. 构建 LLM 上下文
-	const llmContext: Context = {
-		systemPrompt: context.systemPrompt,
-		messages: llmMessages,
-		tools: context.tools,
-	};
+	const llmContext = normalizeContext({ messages: llmMessages });
 
-	// 4. 解析 API key（对会过期的 token 很重要）
+	// Resolve API key (important for expiring tokens)
 	const resolvedApiKey =
 		(config.getApiKey ? await config.getApiKey(config.model.provider) : undefined) || config.apiKey;
 
-	// 5. 调用 StreamFn，迭代事件流
-	const response = await streamFunction(config.model, llmContext, { ...config, apiKey: resolvedApiKey, signal });
-
-	let partialMessage: AssistantMessage | null = null;
-	let addedPartial = false;
-	for await (const event of response) {
-		switch (event.type) {
-			case "start":
-				partialMessage = event.partial;
-				context.messages.push(partialMessage);
-				addedPartial = true;
-				await emit({ type: "message_start", message: { ...partialMessage } });
-				break;
-			case "text_delta": /* ...各类 delta... */
-				if (partialMessage) {
-					partialMessage = event.partial;
-					context.messages[context.messages.length - 1] = partialMessage;
-					await emit({ type: "message_update", assistantMessageEvent: event, message: { ...partialMessage } });
-				}
-				break;
-			case "done":
-			case "error": {
-				const finalMessage = await response.result();
-				context.messages[context.messages.length - 1] = finalMessage;
-				await emit({ type: "message_end", message: finalMessage });
-				return finalMessage;
-			}
-		}
-	}
-	// ...
+	const response = await streamFunction(config.model, llmContext, {
+		...config,
+		apiKey: resolvedApiKey,
+		identity: mergeClientIdentity(DEFAULT_AGENT_IDENTITY, config.identity),
+		signal,
+	});
+	// ...（start / 各类 delta / done / error 的事件折叠，见下文）
 }</pre>
 
 <p>这里有几个值得注意的设计。</p>
 
-<p><strong>两次消息转换，职责分明。</strong> <code>transformContext</code> 在 <code>AgentMessage</code> 层面工作（裁剪旧消息、注入外部上下文），<code>convertToLlm</code> 把 <code>AgentMessage[]</code> 翻译成提供商的 <code>Message[]</code>（过滤掉 UI-only 的自定义消息）。第 7 章的压缩挂在 <code>transformContext</code> 上，第 5 章的自定义消息过滤挂在 <code>convertToLlm</code> 上。两个槽位，两种关注点。</p>
+<p><strong>两次消息转换，职责分明。</strong> <code>transformContext</code> 在 <code>AgentMessage</code> 层面工作（裁剪旧消息、注入外部上下文），<code>convertToLlm</code> 把 <code>AgentMessage[]</code> 翻译成提供商的 <code>Message[]</code>（过滤掉 UI-only 的自定义消息）。第 7 章的压缩挂在 <code>transformContext</code>/<code>prepareNextTurn</code> 上，第 5 章的自定义消息过滤挂在 <code>convertToLlm</code> 上。两个槽位，两种关注点。</p>
 
-<p><strong>partial message 的原地更新。</strong> 流式开始时，<code>start</code> 事件带来一个 <code>partial</code> 消息，被 push 进 <code>context.messages</code>；之后每个 delta 事件都用新的 <code>partial</code> <strong>替换数组最后一个元素</strong>（<code>context.messages[context.messages.length - 1] = partialMessage</code>）。这样上下文里始终只有一个"正在生成中"的助手消息，而不是每个 delta 一个。<code>done</code>/<code>error</code> 时用 <code>response.result()</code> 拿到的最终消息替换它。</p>
+<p><strong>partial message 的原地更新。</strong>流式开始时，<code>start</code> 事件带来一个 <code>partial</code> 消息，被 push 进 <code>context.messages</code>；之后每个 delta 事件都用新的 <code>partial</code> <strong>替换数组最后一个元素</strong>。这样上下文里始终只有一个"正在生成中"的助手消息，而不是每个 delta 一个。<code>done</code>/<code>error</code> 时用 <code>response.result()</code> 拿到的最终消息替换它——而且 result 会被顺手盖上请求时记录的 <code>thinkingLevel</code>。</p>
 
-<p><strong><code>getApiKey</code> 每次调用都解析。</strong> 注释解释了原因：像 GitHub Copilot 这样的短期 OAuth token 可能在漫长的工具执行阶段过期。每次模型调用前重新解析 key，避免用过期凭证请求。</p>
+<p><strong><code>getApiKey</code> 每次调用都解析。</strong>注释解释了原因：像 GitHub Copilot 这样的短期 OAuth token 可能在漫长的工具执行阶段过期。每次模型调用前重新解析 key，避免用过期凭证请求。</p>
 
-<p><strong><code>done</code> 和 <code>error</code> 走同一条路径。</strong> 因为 <code>EventStream</code> 的 <code>result()</code> 在出错时也 resolve（resolve 成那个 <code>stopReason: "error"</code> 的消息），这里不需要区分成功与失败——统一拿最终消息、发 <code>message_end</code>、返回。失败的处理被推迟到循环体的第 3 步（检查 <code>stopReason</code>）。</p>
+<p><strong><code>done</code> 和 <code>error</code> 走同一条路径。</strong>因为 <code>EventStream</code> 的 <code>result()</code> 在出错时也 resolve（resolve 成那个 <code>stopReason: "error"</code> 的消息），这里不需要区分成功与失败——统一拿最终消息、发 <code>message_end</code>、返回。失败的处理被推迟到循环体的错误检查。</p>
 
 <hr class="sep">
 
@@ -342,7 +355,7 @@ export async function runAgentLoop(
 
 <p>循环里有一处防御性代码，背后是一个真实的陷阱。当助手响应的 <code>stopReason === "length"</code>（输出被 token 上限截断）时，它发出的工具调用可能携带<strong>被截断的参数</strong>。</p>
 
-<p>问题在于：流式工具调用的参数是用一个"尽力而为的 JSON  salvager"增量解析的。一个被截断的工具调用，其参数可能恰好解析并校验通过，但内容是悄悄不完整的——比如一个文件路径被截断了一半。执行这样的工具调用是危险的。</p>
+<p>问题在于：流式工具调用的参数是用一个"尽力而为的 JSON salvager"增量解析的。一个被截断的工具调用，其参数可能恰好解析并校验通过，但内容是悄悄不完整的——比如一个文件路径被截断了一半。执行这样的工具调用是危险的。</p>
 
 <p>循环的处理是直接失败掉这一批所有工具调用：</p>
 
@@ -361,49 +374,42 @@ export async function runAgentLoop(
 
 <hr class="sep">
 
-<h2 id="prepare-next-turn"><code>prepareNextTurn</code>：轮间变身</h2>
+<h2 id="agent-event"><code>AgentEvent</code>：循环的语言</h2>
 
-<p><code>prepareNextTurn</code> 是一个容易被忽略但很强大的钩子。它在每轮 <code>turn_end</code> 之后被调用，可以返回一个新的 <code>context</code>、<code>model</code>、<code>thinkingLevel</code>：</p>
+<p>循环不说别的，只说 <code>AgentEvent</code>。这个可辨识联合（<code>packages/agent/src/types.ts</code>）是循环与外界唯一的通信语言——十种事件，覆盖 agent、轮次、消息、工具四个层次的生命周期（完整列表见第 1 章）。v1.8.0 的小变化是 <code>tool_execution_end</code> 多了 <code>durationMs</code>（单调时钟测量的 <code>execute()</code> 耗时）。</p>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/agent-loop.ts">const nextTurnSnapshot = await config.prepareNextTurn?.({ message, toolResults, context: currentContext, newMessages });
-if (nextTurnSnapshot) {
-	currentContext = nextTurnSnapshot.context ?? currentContext;
-	config = {
-		...config,
-		model: nextTurnSnapshot.model ?? config.model,
-		reasoning: nextTurnSnapshot.thinkingLevel === undefined ? config.reasoning : /* ... */,
-	};
-}</pre>
+<p><code>message_update</code> 只在助手消息流式期间发出，携带原始的 <code>AssistantMessageEvent</code>（来自 <code>pi-ai</code>），让消费者可以做增量渲染。</p>
 
-<p>注意它替换的是循环的<strong>局部变量</strong> <code>currentContext</code> 和 <code>config</code>——下一轮就用新的值。这让产品层可以在一轮对话中途切换模型（比如"这个任务用更强的模型"）、重新读取会话树以拾取运行中的变更、或调整 thinking 级别。第 9 章会看到 <code>AgentSession</code> 如何用这个钩子在轮间重新从会话树构建上下文。</p>
+<p>核心 <code>Agent</code> 类（<code>packages/agent/src/agent.ts</code>，623 行）的角色是这条事件流的<strong>归约器</strong>（reducer）。它的 <code>processEvents(event)</code> 方法根据事件类型更新自己的可变状态——<code>message_end</code> 把消息推进 <code>messages</code>，<code>tool_execution_start/end</code> 往 <code>pendingToolCalls</code> 集合里增删——然后把事件分发给所有订阅者。它还持有两个消息队列，把循环的两个轮询槽位接到产品世界：</p>
+
+<pre class="code" data-lang="ts" data-file="packages/agent/src/agent.ts">steer(message: AgentMessage): void {
+	this.steeringQueue.enqueue(message);
+}
+
+followUp(message: AgentMessage): void {
+	this.followUpQueue.enqueue(message);
+}
+// getSteeringMessages: () =&gt; this.steeringQueue.drain()
+// getFollowUpMessages: () =&gt; this.followUpQueue.drain()
+// 两个队列默认 "one-at-a-time"：每次只交付最旧的一条，其余留到下一个排空点</pre>
+
+<p><code>prompt()</code> 在 agent 忙碌时会直接报错，并提示"用 <code>steer()</code> 或 <code>followUp()</code> 排队"——API 的形状本身就在教育使用者理解两种时机的区别。第 5 章会详述 <code>Agent</code> 的状态管理。</p>
+
+<p>这种"循环发事件、上层归约"的架构，让同一个循环可以服务完全不同的消费者：TUI 把事件渲染成画面，print 模式把事件写成文本，JSON 模式序列化成 JSONL，RPC 模式把事件序列化过管道。它们订阅同一条 <code>AgentEvent</code> 流，只是归约方式不同。第 11 章会看到四种运行模式如何消费这条流。</p>
 
 <hr class="sep">
 
-<h2 id="agent-event"><code>AgentEvent</code>：循环的语言</h2>
+<h2 id="proxy">一个新居民：<code>proxy.ts</code> 与流代理</h2>
 
-<p>循环不说别的，只说 <code>AgentEvent</code>。这个可辨识联合（<code>packages/agent/src/types.ts</code>）是循环与外界唯一的通信语言：</p>
+<p>v1.8.0 的核心包里多了一个旧版没有的文件：<code>proxy.ts</code>（398 行）。它的头注释一句话说明用途：</p>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/types.ts">export type AgentEvent =
-	// Agent 生命周期
-	| { type: "agent_start" }
-	| { type: "agent_end"; messages: AgentMessage[] }
-	// 轮次生命周期 - 一个轮次 = 一次助手响应 + 其工具调用/结果
-	| { type: "turn_start" }
-	| { type: "turn_end"; message: AgentMessage; toolResults: ToolResultMessage[] }
-	// 消息生命周期 - user、assistant、toolResult 都会发
-	| { type: "message_start"; message: AgentMessage }
-	| { type: "message_update"; message: AgentMessage; assistantMessageEvent: AssistantMessageEvent }
-	| { type: "message_end"; message: AgentMessage }
-	// 工具执行生命周期
-	| { type: "tool_execution_start"; toolCallId: string; toolName: string; args: any }
-	| { type: "tool_execution_update"; toolCallId: string; toolName: string; args: any; partialResult: any }
-	| { type: "tool_execution_end"; toolCallId: string; toolName: string; result: any; isError: boolean };</pre>
+<blockquote>
+<p>Proxy stream function for apps that route LLM calls through a server. The server manages auth and proxies requests to LLM providers.</p>
+</blockquote>
 
-<p>十种事件，覆盖了 agent、轮次、消息、工具四个层次的生命周期。<code>message_update</code> 只在助手消息流式期间发出，携带原始的 <code>AssistantMessageEvent</code>（来自 <code>pi-ai</code>），让消费者可以做增量渲染。</p>
+<p><code>streamProxy(model, context, options)</code> 是一个标准的 <code>StreamFn</code> 实现，但它不直连任何提供商——它把请求发给一个<strong>自己管理的服务器</strong>，由服务器持有认证、代理转发到 LLM 提供商。服务器回传的是"部分字段被剥掉的" <code>ProxyAssistantMessageEvent</code>（省带宽），客户端据此重建 <code>AssistantMessage</code>。</p>
 
-<p>核心 <code>Agent</code> 类（<code>packages/agent/src/agent.ts</code>）的角色就是这条事件流的<strong>归约器</strong>（reducer）。它的 <code>processEvents(event)</code> 方法根据事件类型更新自己的可变状态——<code>message_end</code> 把消息推进 <code>messages</code>，<code>tool_execution_start/end</code> 往 <code>pendingToolCalls</code> 集合里增删——然后把事件分发给所有订阅者。第 5 章会详述 <code>Agent</code> 的状态管理。</p>
-
-<p>这种"循环发事件、上层归约"的架构，让同一个循环可以服务完全不同的消费者：TUI 把事件渲染成画面，print 模式把事件写成文本或 JSON，RPC 模式把事件序列化过管道。它们订阅同一条 <code>AgentEvent</code> 流，只是归约方式不同。第 11 章会看到三种运行模式如何消费这条流。</p>
+<p>把它放进核心，是"最小化"的又一次自我修订：与其让每个应用自己写"经服务器调模型"的适配，不如把这条路径做成核心自带的、与直连<code>StreamFn</code> 同构的流函数——循环代码一行不用改，换一个 <code>streamFn</code> 就能从"直连 API"切到"经服务器"。这也解释了第 1 章图 1 里那条容易被忽略的边：durable/chord 生态与核心之间，连接件是流函数，而不是包依赖。</p>
 
 <hr class="sep">
 
@@ -413,11 +419,11 @@ if (nextTurnSnapshot) {
 
 <p><strong>用户输入：</strong> <code>Fix the null pointer bug in src/auth/validate.ts</code></p>
 
-<p><strong>轮次 1：模型读文件。</strong> <code>runAgentLoop</code> 发出 <code>agent_start</code>、<code>turn_start</code>，把用户消息发出 <code>message_start</code>/<code>message_end</code>。内层循环第一轮：<code>streamAssistantResponse</code> 调用模型，流式返回"让我看看这个文件"加一个 <code>toolCall</code>：<code>read({ path: "src/auth/validate.ts" })</code>。<code>stopReason</code> 是 <code>toolUse</code>，不是 error，继续。提取到一个工具调用，<code>executeToolCalls</code> 执行它（read 是并发安全的，第 4 章详述），文件内容作为 <code>toolResult</code> 追加进上下文。<code>hasMoreToolCalls = true</code>（没有 terminate）。<code>turn_end</code>。<code>shouldStopAfterTurn</code> 返回 false。轮询 steering——没有。内层继续。</p>
+<p><strong>轮次 1：模型读文件。</strong> <code>runAgentLoop</code> 发出 <code>agent_start</code>、<code>turn_start</code>，把用户消息发出 <code>message_start</code>/<code>message_end</code>。内层循环第一轮：<code>streamAssistantResponse</code> 调用模型，流式返回"让我看看这个文件"加一个 <code>toolCall</code>：<code>read({ path: "src/auth/validate.ts" })</code>。<code>stopReason</code> 是 <code>toolUse</code>，不是 error，继续。提取到一个工具调用，<code>executeToolCalls</code> 执行它（read 是并发安全的，第 4 章详述），文件内容作为 <code>toolResult</code> 追加进上下文。<code>hasMoreToolCalls = true</code>（没有 terminate）。<code>finishTurn</code> 没有设置（或返回 undefined），<code>turn_end</code>。轮询 steering——没有。内层继续。</p>
 
-<p><strong>轮次 2：模型编辑文件。</strong> <code>turn_start</code>。模型流式返回"第 42 行有 bug——<code>userId</code> 可能为 null"加一个 <code>toolCall</code>：<code>edit({ path: ..., old_string: ..., new_string: ... })</code>。edit 不是并发安全的，但这一批只有一个工具，串行执行。编辑应用成功，<code>toolResult</code> 追加。<code>turn_end</code>。继续。</p>
+<p><strong>轮次 2：模型编辑文件。</strong> <code>prepareNextTurn</code> 被调用（第一轮的工具结果就是它的输入），返回 undefined——保持现状。<code>turn_start</code>。模型流式返回"第 42 行有 bug——<code>userId</code> 可能为 null"加一个 <code>toolCall</code>：<code>edit({ path: ..., old_string: ..., new_string: ... })</code>。edit 不是并发安全的，但这一批只有一个工具，串行执行。编辑应用成功，<code>toolResult</code> 追加。<code>turn_end</code>。继续。</p>
 
-<p><strong>轮次 3：模型宣布完成。</strong> <code>turn_start</code>。模型流式返回"我加了一个守卫子句修复了空指针 bug"。没有 <code>toolCall</code> 块。<code>toolCalls.length === 0</code>，所以 <code>hasMoreToolCalls</code> 保持 <code>false</code>。<code>turn_end</code>。<code>shouldStopAfterTurn</code> 返回 false。轮询 steering——没有。内层循环条件 <code>hasMoreToolCalls || pendingMessages.length &gt; 0</code> 为假，退出内层。外层轮询 follow-up——没有。<code>break</code>。发出 <code>agent_end</code>。</p>
+<p><strong>轮次 3：模型宣布完成。</strong> <code>turn_start</code>。模型流式返回"我加了一个守卫子句修复了空指针 bug"。没有 <code>toolCall</code> 块。<code>toolCalls.length === 0</code>，所以 <code>hasMoreToolCalls</code> 保持 <code>false</code>。<code>turn_end</code>。轮询 steering——没有。内层循环条件 <code>hasMoreToolCalls || pendingMessages.length &gt; 0</code> 为假，退出内层。外层轮询 follow-up——没有。没有 <code>explicitContinuation</code>。<code>break</code>。发出 <code>agent_end</code>。</p>
 
 <p>总计：三次模型调用，两次工具执行，零次权限弹窗（Pi Agent 没有逐工具审批，第 1 章详述）。整个流程在同一个两层 <code>while</code> 结构里完成，没有一处特殊分支。</p>
 
@@ -429,9 +435,9 @@ if (nextTurnSnapshot) {
 
 <p><strong>用契约纪律换循环简洁。</strong> 让循环的所有协作者（模型调用、消息转换、停止判断、消息队列）都承诺"永不抛出，失败是返回值"。它解决的问题是：循环里 <code>try/catch</code> 散落、错误处理与正常逻辑纠缠。当异常这条路被契约排除，循环就退化成了一串直白的顺序步骤。代价是你必须认真实现这些契约——但复杂性被推到了边界，而不是弥漫在核心。</p>
 
-<p><strong>把循环逻辑与可观察封装分离。</strong> 核心循环只认识一个 <code>emit</code> 回调；<code>EventStream</code> 封装是薄薄一层桥接。它解决的问题是：循环被绑死在某一种消费方式上。当 <code>runLoop</code> 不依赖任何流式抽象，它就能被任意编排器以任意方式驱动——内存 Agent、持久 Harness、产品会话，全都复用同一个循环。</p>
+<p><strong>把循环逻辑与可观察封装分离。</strong> 核心循环只认识一个 <code>emit</code> 回调；<code>EventStream</code> 封装是薄薄一层桥接。它解决的问题是：循环被绑死在某一种消费方式上。当 <code>runLoop</code> 不依赖任何流式抽象，它就能被任意编排器以任意方式驱动——内存 Agent、SDK 应用、产品会话，全都复用同一个循环。</p>
 
-<p><strong>用嵌套循环表达不同时机的事件。</strong> 内层处理"工作期间的插入"（steering），外层处理"工作结束后的续接"（follow-up）。它解决的问题是：把两种时机混为一谈，导致要么插话被忽略、要么续接提前触发。两个循环、两个队列、两个回调槽位，时机语义就清晰了。</p>
+<p><strong>用嵌套循环表达不同时机的事件。</strong> 内层处理"工作期间的插入"（steering），外层处理"工作结束后的续接"（follow-up 与显式 continue 决策）。它解决的问题是：把两种时机混为一谈，导致要么插话被忽略、要么续接提前触发。两个循环、两个队列、两个回调槽位，时机语义就清晰了。</p>
 
 <p><strong>对"看似成功实则可疑"的结果保持怀疑。</strong> 截断的工具调用参数可能解析通过但内容不完整——宁可失败掉让模型重发，也不要执行可疑调用。它解决的问题是：流式增量解析的"尽力而为"特性会悄悄产生半截数据。在 Agent 系统里，"能解析"不等于"安全"，对边界情况保持偏执是值得的。</p>
 
@@ -446,7 +452,7 @@ if (nextTurnSnapshot) {
       if (msg.stopReason === "error" || msg.stopReason === "aborted") return end();
       const calls = toolCalls(msg);
       hasMore = calls.length ? !execute(calls).terminate : false;
-      if (await config.shouldStopAfterTurn?.()) return end();
+      if ((await config.finishTurn?.())?.action === "end") return end();
       pending = await config.getSteeringMessages?.() || [];
     }
     const followUp = await config.getFollowUpMessages?.() || [];
@@ -456,15 +462,17 @@ if (nextTurnSnapshot) {
   return end();
 }</pre>
 
-<p>Pi Agent 循环里的每一处细节都是对这个骨架的细化：<code>streamAssistantResponse</code> 细化了模型调用，<code>failToolCallsFromTruncatedMessage</code> 细化了工具执行，<code>prepareNextTurn</code> 细化了轮间转换。从骨架开始，只在你真正遇到某个细化所解决的问题时才加上它。</p>
+<p>Pi Agent 循环里的每一处细节都是对这个骨架的细化：<code>streamAssistantResponse</code> 细化了模型调用，<code>failToolCallsFromTruncatedMessage</code> 细化了工具执行，<code>prepareNextTurn</code>/<code>prepareRequest</code> 细化了轮间转换。从骨架开始，只在你真正遇到某个细化所解决的问题时才加上它。</p>
 
 <hr class="sep">
 
 <h2 id="summary">总结</h2>
 
-<p>Pi Agent 的核心循环是一个两层嵌套的 <code>while</code>：内层处理工具调用与 steering，外层处理 follow-up。它通过 <code>emit</code> 回调发出十种 <code>AgentEvent</code>，通过 <code>StreamFn</code> 与模型世界相交，通过一组"永不抛出"的回调槽位（<code>transformContext</code>、<code>convertToLlm</code>、<code>shouldStopAfterTurn</code>、<code>prepareNextTurn</code>、<code>getSteeringMessages</code>、<code>getFollowUpMessages</code>）把压缩、停止、续接、轮间转换全部外推。</p>
+<p>Pi Agent 的核心循环是一个两层嵌套的 <code>while</code>：内层处理工具调用与 steering，外层处理 follow-up 与显式续接。它通过 <code>emit</code> 回调发出十种 <code>AgentEvent</code>，通过 <code>StreamFn</code> 与模型世界相交，通过一组"永不抛出"的回调槽位（<code>transformContext</code>、<code>convertToLlm</code>、<code>finishTurn</code>、<code>prepareRequest</code>、<code>prepareNextTurn</code>、<code>getSteeringMessages</code>、<code>getFollowUpMessages</code>）把压缩、停止、续接、轮间转换全部外推。</p>
 
 <p>它之所以干净，不是因为 Agent 这件事简单，而是因为复杂性被有意识地推到了循环之外。理解这一点，你就理解了 Pi Agent 与综合体路线最根本的分歧：不是谁做得多，而是谁把复杂性放在了哪里。</p>
+
+<p><strong>循环只写「一轮」之内的事；轮子之外的一切——压缩、停止、续接、重试——都留给回调槽位。</strong></p>
 
 <p>下一章，我们放大循环里那个被一笔带过的 <code>executeToolCalls</code>——工具如何定义、校验、执行，以及并发是如何安全地发生的。</p>
 
@@ -474,5 +482,35 @@ if (nextTurnSnapshot) {
 </div>
 
 <script src="common.js?v=__CACHE_BUST__"></script>
+<script>
+PB.fig("loop-shape", function (d) {
+  d.group({ x: 30, y: 40, w: 820, h: 560, label: "外层循环 · while (true) —— 接住 follow-up 与显式续接", tone: "gold" });
+  d.group({ x: 70, y: 100, w: 560, h: 460, label: "内层循环 · while (hasMoreToolCalls || pendingMessages)", tone: "teal" });
+
+  var SW = 480, SX = 110;
+  d.box({ id: "s1", x: SX, y: 140, w: SW, h: 46, title: "prepareNextTurn · 注入 steering / prepared 消息", tone: "slate", titleSize: 12, size: 10.5 });
+  d.box({ id: "s2", x: SX, y: 206, w: SW, h: 46, title: "prepareRequest · 请求前最后一次改写", tone: "slate", titleSize: 12, size: 10.5 });
+  d.box({ id: "s3", x: SX, y: 272, w: SW, h: 46, title: "streamAssistantResponse · StreamFn", tone: "accent", titleSize: 12 });
+  d.box({ id: "s4", x: SX, y: 338, w: SW, h: 46, title: "error / aborted → 收尾并终止（硬退出）", tone: "violet", titleSize: 12, size: 11 });
+  d.box({ id: "s5", x: SX, y: 404, w: SW, h: 46, title: "executeToolCalls · 并行/串行 · length → 全部失败", tone: "slate", titleSize: 12, size: 10.5 });
+  d.box({ id: "s6", x: SX, y: 470, w: SW, h: 46, title: "finishTurn · 决策 continue / end · turn_end", tone: "gold", titleSize: 12, size: 10.5 });
+
+  d.arrow("s1", "s2", { from: "bottom", to: "top" });
+  d.arrow("s2", "s3", { from: "bottom", to: "top" });
+  d.arrow("s3", "s4", { from: "bottom", to: "top", dashed: true });
+  d.arrow("s3", "s5", { from: "bottom", to: "top" });
+  d.arrow("s5", "s6", { from: "bottom", to: "top" });
+  d.arrow("s6", "s1", { from: "left", to: "left", bend: -34 });
+
+  d.box({ id: "steer", x: 680, y: 140, w: 150, h: 56, title: "getSteering", lines: ["轮末轮询排队消息"], tone: "teal", titleSize: 11.5, size: 10 });
+  d.box({ id: "follow", x: 680, y: 470, w: 150, h: 56, title: "getFollowUp", lines: ["内层结束后轮询"], tone: "gold", titleSize: 11.5, size: 10 });
+  d.arrow("s6", "steer", { from: "right", to: "bottom", dashed: true, bend: -20 });
+  d.arrow("steer", "s1", { from: "top", to: "right", dashed: true });
+  d.arrow("s6", "follow", { from: "right", to: "left", dashed: true });
+  d.path([[830, 498], [845, 498], [845, 70], [440, 70]], { dashed: true });
+
+  d.text("terminate / end / 无消息 → agent_end", 440, 622, { size: 11.5, color: d.theme.muted, halo: true });
+});
+</script>
 </body>
 </html>

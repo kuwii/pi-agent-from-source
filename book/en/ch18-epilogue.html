@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 18 · Epilogue: The Minimalist Bet | Pi Agent Source Code Analysis</title>
+<link rel="stylesheet" href="../style.css?v=__CACHE_BUST__">
+</head>
+<body data-chapter="ch18">
+
+<div id="pb-main">
+<div class="pb-content-col">
+<article class="chapter">
+
+<header class="chapter-head">
+  <p class="chapter-kicker">Part VII · Quality &amp; Conclusion</p>
+  <h1>Chapter 18: Epilogue — The Minimalist Bet</h1>
+  <p class="chapter-sub">The six bets the old edition placed, answered by v1.8.0; two new bets placed toward the future</p>
+</header>
+
+<h2 id="hook">How Far We Have Come</h2>
+
+<p>This edition of the book is a rewrite. The old edition was written in the v0.83.0 era; from there to v1.8.0 the upstream repository has run more than five thousand commits. So this chapter carries one extra job the old edition did not have: looking back. Of the six architectural bets the old edition placed, which won, which changed, which nearly lost — the v1.8.0 source code is the report card.</p>
+
+<p>Let us walk the road once more. We started at the foundation of <code>pi-ai</code> (ch02), watching it unify forty-some LLM providers behind one streaming API; we climbed the core loop of <code>pi-agent-core</code> (ch03) — now astonishingly small, just the loop, the proxy stream, and the types; we took apart the tool system (ch04), seeing how tools declare themselves and how they are exposed to the model; we understood state and the session tree (ch05), the design that models the transcript as a branchable tree. Then we watched the experimental orchestrator AgentHarness leave the core as persistent orchestration migrated to the standalone pi-durable (ch06), and saw compaction control the context without deleting history (ch07).</p>
+
+<p>On the product side: the <code>pi</code> command's startup pipeline (ch08), the 4,600-plus-line central orchestrator AgentSession (ch09), the assembled system prompt and resources (ch10), and four operating modes sharing one event stream (ch11). After two chapters on the terminal interface (ch12, ch13), we arrived at extensions and connectivity: how the extension system turns part of the product itself into replaceable extensions (ch14), how the once-"refused" MCP moved in as a client package plus an exposure policy (ch15), and how model-written scripts run in a sandbox whose only capability is calling tools (ch16). Finally, pi-evals (ch17) turns "did it get better" into a number.</p>
+
+<p>Eight bets, two storylines. First the storylines restated, then the accounts, one by one.</p>
+
+<hr class="sep">
+
+<h2 id="conservation">Conservation of Complexity, in a New Shape</h2>
+
+<p>First, restate the core observation. The complexity a production-grade agent must handle is conserved — multi-provider adapters, streaming, tools, concurrency, context bloat, persistence, error recovery, rendering, extensibility, security: none of these problems disappear because you declined to write them.</p>
+
+<p>The old edition stated the law like this: the integrated route absorbs complexity into the core; the minimal route pushes complexity to the edge. v1.8.0 gives a more precise statement: <strong>what is conserved is not the choice between "do it or not," but the shape of "complexity always lives outside the core."</strong> MCP moved from "refused" to "done," but the client moved into its own package, the integration into a built-in extension, and the exposure policy keeps declaration pollution outside the default value — three relocations, and not one of them moved back into the core. Even the ejection of our own experimental AgentHarness from the core was the same shape executed one more time.</p>
+
+<hr class="sep">
+
+<h2 id="bet1">Bet One: Layering Is a Firewall</h2>
+
+<p><strong>The old bet</strong>: split the system into strictly one-directionally dependent packages (<code>ai → agent → coding-agent</code>, with <code>tui</code> independent); each layer depends only on the abstraction of the layer below.</p>
+
+<p><strong>What changed in v1.8.0</strong>: the packages grew from nine to twelve, but not one dependency direction among the three core layers changed. Every new package is lateral growth: <code>pi-mcp</code> and <code>pi-codemode</code> depend on no pi package; <code>pi-schema</code> and <code>pi-telemetry</code> are infrastructure sidelines; <code>pi-durable</code>, <code>chord</code>, and <code>pi-env</code> are experimental runtimes. No new layer was added; no dependency was broken.</p>
+
+<p><strong>Verdict</strong>: won — and in the hardest possible way. The city grew, but the plan did not change. Growth is added as "new districts" (standalone packages), not by "adding floors to the core." The firewall not only survived; it proved sufficient under scale expansion.</p>
+
+<hr class="sep">
+
+<h2 id="bet2">Bet Two: Core and Orchestration Separated</h2>
+
+<p><strong>The old bet</strong>: the core loop only emits events; persistent orchestration (AgentHarness) and product orchestration (AgentSession) are both <em>consumers</em> of the core, which does not know they exist.</p>
+
+<p><strong>What changed in v1.8.0</strong>: the most radical change in the whole book. AgentHarness was deleted from <code>pi-agent-core</code> entirely — the upstream commit message says it plainly: pi-agent-core now contains only Agent, the agent loop, the proxy stream, and their types. The harness, sessions, session storage, compaction, skills, and prompt templates all moved out; the new home for durable sessions is the standalone experimental package <code>pi-durable</code>. Where the old edition worried that "the core is too small and pushes too much burden onto orchestrators," Pi's answer was to move the official orchestrator out altogether.</p>
+
+<p><strong>Verdict</strong>: this bet did not win — it won too much. The old ideal was "the core favors no strategy"; v1.8.0 executed it as "the core holds no official strategy at all." Orchestration belongs entirely to the strategy layer; the core keeps only mechanism. The bet was not falsified; it was upgraded into a stronger proposition: <strong>between mechanism and strategy, not even an "official reference implementation" needs to live in the core.</strong></p>
+
+<hr class="sep">
+
+<h2 id="bet3">Bet Three: Failure Is Data, Not Exceptions</h2>
+
+<p><strong>The old bet</strong>: <code>StreamFn</code> never throws; failures are encoded into the stream's terminal events; all IO returns <code>Result</code>; the loop's collaborator callbacks agree to must not throw.</p>
+
+<p><strong>What changed in v1.8.0</strong>: the loop-layer contract is preserved as-is; pi-durable pushed this bet somewhere it had never been — <strong>process death itself became data</strong>. The durable README promises it: if the process dies mid-turn, reopening the storage picks the work up where it stopped; the model request it died during counts as a failed attempt and is retried as a failure. Crashes were folded into the data structure of "failure is data."</p>
+
+<p><strong>Verdict</strong>: holds, and strengthened. From "streams don't throw" to "even a dead process becomes a retryable record," the boundary of this bet was pushed all the way to the deepest place a system can fail. The old edition asked whether failures could all be data; v1.8.0 answers: even death qualifies.</p>
+
+<hr class="sep">
+
+<h2 id="bet4">Bet Four: A Session Is a Tree</h2>
+
+<p><strong>The old bet</strong>: the transcript is an appendable, branchable, compactable immutable entry tree; compaction inserts summary nodes rather than deleting history.</p>
+
+<p><strong>What changed in v1.8.0</strong>: the tree model stayed in the product layer — <code>session-manager.ts</code> still maintains the session tree, with branching, backtracking, and branch summarization (<code>branch-summarization.ts</code>) all present. But the infrastructure the old edition built around the tree was trimmed: the standalone storage package (briefly renamed session-backends) was deleted together with the SQLite backend; storage is no longer part of the official narrative. New evidence comes from codemode: <code>store</code>/<code>load</code> writes are appended to the session as <code>codemode-store</code> entries, and <strong>each branch sees only the values written on its own path</strong> — the tree model even permeated the state layer of tools.</p>
+
+<p><strong>Verdict</strong>: holds, but the shape of the bet was corrected. The tree is a product-layer concept, not a storage-layer promise; the "pluggable storage backend" retired from the official story. A self-correction in the minimalist direction: when one JSONL file can say the job, stop feeding a database package.</p>
+
+<hr class="sep">
+
+<h2 id="bet5">Bet Five: Extensions Are Typed</h2>
+
+<p><strong>The old bet</strong>: extensibility rests on a strongly typed <code>ExtensionAPI</code>, not runtime hook strings; optional ecosystem capabilities like MCP stay out of the core and are left to extensions. <strong>The risk the old edition flagged</strong>: without built-in MCP, out-of-the-box access to the MCP ecosystem is less convenient than with a built-in solution.</p>
+
+<p><strong>What changed in v1.8.0</strong>: the event surface grew to 41; more importantly, "built-in extension" became a formal mechanism — llama.cpp, codemode, tool-search, and mcp in the <code>builtInExtensions</code> list, the latter three with <code>replaceable: true</code>, so a same-named third-party extension can take over entirely. The official MCP integration is itself a built-in extension: it walks the tool pipeline, is governed by permission extensions, and can be replaced.</p>
+
+<p><strong>Verdict</strong>: the old edition's biggest risk was dissolved in the most Pi way possible — not by moving MCP into the core, but by promoting the "official extension" to first-class citizenship. The risk did not materialize; the architecture absorbed it. When there is no status gap between built-in and extension, "not provided by the core" and "provided by the product" can be the same thing.</p>
+
+<hr class="sep">
+
+<h2 id="bet6">Bet Six: Security Lives at the Boundary, Not Before Every Action</h2>
+
+<p><strong>The old bet</strong>: no built-in per-tool approval; isolation delegated to containers; the security decision narrowed to a one-time "project trust."</p>
+
+<p><strong>What changed in v1.8.0</strong>: project trust remains, with more weight — project-tier <code>mcp.json</code> is read only after trust is granted, because a stdio server's <code>command</code> is a program to be started on your machine. Meanwhile, codemode delivered the purest form of boundary security: <strong>the capability list is the boundary</strong>. There are no doors inside the sandbox; all a script can do is the few things injected into it. And every tool call — from the model or from a script — walks the same validation, hook, and permission pipeline.</p>
+
+<p><strong>Verdict</strong>: holds, and the boundary grew more refined. The old edition's boundary was spatial (inside vs. outside the container); v1.8.0 adds a capability boundary (inside vs. outside the injected list). The two boundaries back each other up: the container blocks environmental infiltration, the capability list blocks script overreach.</p>
+
+<hr class="sep">
+
+<h2 id="bet7">New Bet Seven: The Protocol Ecosystem Is Worth Waiting For</h2>
+
+<p>This is a bet v1.8.0 newly placed — the old edition bet the opposite direction ("not providing MCP").</p>
+
+<p><strong>The bet</strong>: faced with a rapidly evolving external protocol, the right posture is not to absorb it but to build a self-contained thin client, isolate its side effects (tool-declaration pollution, connection timing, authentication flows) in a policy layer, and wait for the ecosystem to converge.</p>
+
+<p><strong>Evidence</strong>: <code>pi-mcp</code> does not even use the official SDK — the protocol layer is fully self-contained; it takes protocol revisions seriously (negotiation for the stateless revision, restart fallback when a server rejects <code>initialize</code>); the exposure policy keeps MCP's biggest side effect outside the default value. Protocol complexity is sealed in one package, and that package depends on no pi package — however the standard changes, the loss stays inside one package.</p>
+
+<p><strong>Risk</strong>: the protocol is still young (SSE abandoned, the stateless revision just landed), and self-containment means carrying the evolution cost yourself; if the ecosystem eventually converges back on the official SDK, self-containment becomes a maintenance burden.</p>
+
+<p><strong>Transferable</strong>: when integrating an external standard, "thin client + controlled exposure" is a low-regret strategy. What you buy is not just code isolation but the right to exit when the standard changes.</p>
+
+<hr class="sep">
+
+<h2 id="bet8">New Bet Eight: The Model Deserves a Programming Language</h2>
+
+<p><strong>The bet</strong>: as models get stronger, "the model writes code to call tools" will gradually replace "tools declared one by one"; the framework's job shrinks to three things — sandbox, pipeline, directory.</p>
+
+<p><strong>Evidence</strong>: inside the codemode sandbox, model-written JavaScript calls tools in parallel and filters large results, with only the output entering the context (nested results cannot even hold the full 1 MiB of a <code>bash</code> output — a script can); tool declarations have a 3000-token budget, and MCP tools are by default not declared at all; <code>searchTools()</code> turns "what tools should the model see" from a declaration problem into a retrieval problem.</p>
+
+<p><strong>Risk</strong>: script debugging gains a layer; one failed script may waste a turn of completed tool calls; the bar for prompt engineering is higher. Pi's response is to push the default value outward — codemode is inactive by default; whether to use it and how is left to the owner of the session.</p>
+
+<p><strong>Transferable</strong>: give the model expressive power, not permissions. A language amplifies intelligence while capabilities stay in the injector's hands — the separation of expression and permission is the core syntax of this bet.</p>
+
+<hr class="sep">
+
+<h2 id="costs">The Costs of Minimalism: An Honest Examination</h2>
+
+<p>This book does not want to romanticize minimalism. Looking back across a major version bump, some costs changed and some got clearer.</p>
+
+<p><strong>First, minimal core ≠ minimal product — this one grew more lopsided.</strong> <code>agent-loop.ts</code> is under a thousand lines, but <code>agent-session.ts</code> is 4,616 lines, <code>InteractiveMode</code> is 7,453 lines, and <code>pi-tui</code>'s source is just over twenty thousand. What is minimized is the core runtime, not the whole product; everything a product must handle — four modes, the extension system, project trust, MCP, codemode, the TUI, input — is handled, none of it missing. Pi's achievement is not writing less code but putting complexity in the right place.</p>
+
+<p><strong>Second, someone has to carry the pushed-out complexity — the manner of carrying changed.</strong> The old edition said: MCP is pushed out to extensions, so users must find or write their own. In v1.8.0 that sentence is partly outdated — the official client and official integration have greatly lowered MCP's out-of-the-box cost. The new threshold appears elsewhere: codemode's learning curve, durable's experimental status (its README declares the API may change at any time). The answer to "who carries it" shifted from "write your own extension" to "choose your own strategy" — the threshold did not disappear; it changed shape.</p>
+
+<p><strong>Third, contract discipline is a hidden cost — unchanged.</strong> "Failure is data," "must not throw," "self-describing tools" are maintained by discipline, not fully by the compiler. One callback that quietly throws can still break the loop's assumptions.</p>
+
+<p><strong>The fourth is new: the maintenance boundary of experimentalism.</strong> The old edition's fourth cost (two remote protocols coexisting and needing convergence) was solved by deletion — the entire server stack was removed. But the experimental cohort of durable/chord/env raises a new question: they stand outside the official narrative, the API promises no stability, and the documentation admits experimental status themselves. The book may write about them, but the narrative must not rest on them — that is how this book treats them, and the boundary the maintainers drew for themselves.</p>
+
+<p>These costs are not reasons against minimalism but necessary parts of understanding it. Minimalism trades "the user's threshold" and "the maintenance of discipline" for "the core's simplicity" and "the freedom of extension." Whether it is worth it depends on who your users are and how long your core must live.</p>
+
+<hr class="sep">
+
+<h2 id="practice">Transferable Lessons</h2>
+
+<p>If you take only ten lessons from this book, let them be these:</p>
+
+<ol>
+<li><strong>Conservation of complexity</strong>: complexity does not disappear; it transfers. What decides a system's quality is not how much complexity there is, but where it is placed — and whether, after the transfer, the core still recognizes its own boundaries.</li>
+<li><strong>Layering is a firewall</strong>: strictly one-directional layers let interfaces block complexity; growth is added as new packages, not as floors on the core.</li>
+<li><strong>Separate mechanism from strategy</strong>: the core provides small, stable mechanism; orchestration strategies evolve freely — and may not even keep an official strategy inside the core.</li>
+<li><strong>Failure is data</strong>: in streaming systems, make failures events/<code>Result</code>; pushed to the extreme, even a dead process becomes a retryable record.</li>
+<li><strong>Self-describing components</strong>: tools declare their schema, concurrency, rendering, and prompt guidelines; the orchestrator stays ignorant, and the system scales linearly.</li>
+<li><strong>A session is a tree</strong>: when history needs backtracking, branching, and reversible compaction, model it as an immutable tree plus a position pointer — and the tree may be a product-layer concept, not a storage-layer promise.</li>
+<li><strong>A capability list beats a boundary check</strong>: rather than build a sandbox that "inspects dangerous motions," build one that "has nothing except the injected capabilities." The former's security depends on the completeness of its checks; the latter's on the restraint of its injection.</li>
+<li><strong>The event stream is the contract</strong>: express system progress as an event stream; each usage is one projection of it; a new consumer is a new subscriber.</li>
+<li><strong>Typed extensions, replaceable defaults</strong>: make the extension surface a strongly typed API; make built-in features extensions a third party can take over — leave a door between "built-in" and "core."</li>
+<li><strong>Drive trade-offs with evaluation</strong>: turn "did it get better" into a baseline × candidate controlled experiment; make architectural trade-offs verifiable hypotheses, not beliefs.</li>
+</ol>
+
+<p>None of these ten is original to Pi Agent. Its value lies in applying the whole set consistently through five major version evolutions — and in deleting its own experimental code once, proving that these principles bind the maintainers too.</p>
+
+<hr class="sep">
+
+<h2 id="golden">The Golden Path, One More Look</h2>
+
+<p>In ch01 we built the golden path. Now you know what lies under each of its segments — and how two optional branches merge into the same pipeline:</p>
+
+<figure class="fig">
+  <div class="fig-box"><canvas data-fig="golden" data-w="1100" data-h="680"></canvas></div>
+  <figcaption>Figure 1: The golden path, one more look — every participant is labeled with its chapter source; MCP and codemode are optional branches, but they walk the same tool pipeline.</figcaption>
+</figure>
+
+<p>Every segment of this path is a standalone reusable layer, a piece of complexity pushed to the edge, a deliberate trade-off. Once you understand why each segment is what it is, you understand Pi Agent — not by memorizing its API, but by understanding its taste.</p>
+
+<hr class="sep">
+
+<h2 id="future">The Future of Agents, and the Place of Minimalism</h2>
+
+<p>Finally, the future.</p>
+
+<p>AI coding agents are still evolving fast. Models grow stronger, context windows grow wider, and the tool ecosystem (MCP and the like) grows richer. Under these trends, will the "minimal core" become obsolete?</p>
+
+<p>v1.8.0 brought two new arguments to this old question. First, codemode is empirical proof of the judgment "intelligence lives in the model": when the model is strong enough to write its own orchestration code, the framework's most valuable asset is no longer "deciding the orchestration for the model" but "providing a safe, governable runtime for the model's orchestration" — sandbox, pipeline, directory. Second, the experimental cohort of durable, chord, and env shows the minimal route growing things beyond the coding agent: a session runtime that can carry "persist before you display," a cross-process object model, a remote execution environment. They are all still experimental, but the direction is consistent — <strong>mechanism stays in packages; strategy is left to the user</strong>.</p>
+
+<p>The deeper insight is unchanged: <strong>as the model itself takes on more and more of the "intelligence," the core value of an agent framework tilts ever more toward "mechanism" rather than "strategy."</strong> Keep the core minimal to keep up with the model's evolution; keep strategies pluggable to hold uses not yet invented. In the v0.83.0 era this was a hypothesis; in the v1.8.0 era, the MCP client package and the codemode sandbox make it look like a promise being kept.</p>
+
+<p>Will this bet win? Nobody knows. But understanding why it is a <em>coherent, self-consistent, seriously executed</em> bet is itself what this book wanted to give you.</p>
+
+<hr class="sep">
+
+<h2 id="summary">The Last Word</h2>
+
+<p>Pi Agent is not a Claude Code with "fewer features." It is another answer to another question.</p>
+
+<p>Claude Code answers: "How do we securely build as much capability as possible into as many hands as possible?" The answer is the integrated one — a vast monolith, exquisite permissions, everything built in.</p>
+
+<p>Pi Agent answers: "How do we keep the core minimal while letting capability extend without limit?" The answer is the same list it keeps restating: a minimal core, typed extensions, container isolation, a standalone MCP client package, a capability-based sandbox, pluggable strategies. And on this list, the loudest line in v1.8.0 is: <strong>even our own experiments have the day they get moved out.</strong></p>
+
+<p>Both routes lead to production-grade agents. The choice between them depends on whom you believe should carry the complexity — the author of the framework, or the user of it.</p>
+
+<p>After reading this book you may not agree with every one of Pi Agent's trade-offs. But you should be able to see that behind every trade-off there is one coherent line of logic, and one clear answer to "where should complexity live."</p>
+
+<p>And that is the most essential work of architecture.</p>
+
+<div id="pb-nav-holder"></div>
+</article>
+</div>
+</div>
+
+<script src="../common.js?v=__CACHE_BUST__"></script>
+<script>
+PB.fig("golden", function (d) {
+  d.sequence({
+    x: 30, y: 16, w: 1040, rowH: 38, tailPad: 8,
+    participants: [
+      { id: "U", label: "User / TUI", tone: "accent" },
+      { id: "IM", label: "InteractiveMode", sub: "ch11", tone: "slate" },
+      { id: "AS", label: "AgentSession", sub: "ch9", tone: "teal" },
+      { id: "A", label: "Agent runLoop", sub: "ch3", tone: "gold" },
+      { id: "AI", label: "pi-ai", sub: "ch2", tone: "violet" },
+      { id: "T", label: "Tools", sub: "ch4", tone: "slate" },
+      { id: "S", label: "Session tree", sub: "ch5", tone: "violet" }
+    ],
+    steps: [
+      { from: "U", to: "IM", label: "input and Enter" },
+      { from: "IM", to: "AS", label: "prompt(text)" },
+      { from: "AS", to: "AS", kind: "self", label: "extension intercept / skill expansion / templates (ch10,14)" },
+      { from: "AS", to: "A", label: "agent.prompt(messages)" },
+      { from: "A", to: "A", kind: "self", label: "convertToLlm (ch5)" },
+      { from: "A", to: "AI", label: "streamFn → streamSimple" },
+      { from: "AI", to: "A", kind: "return", label: "stream events (failures are events too)" },
+      { from: "A", to: "T", label: "executeToolCalls (parallel / mutex)" },
+      { from: "T", to: "A", kind: "return", label: "ToolResultMessage" },
+      { kind: "note", label: "optional branches: MCP tools (ch15) and codemode scripts (ch16) walk the same tool pipeline" },
+      { from: "A", to: "AS", kind: "return", label: "AgentEvent" },
+      { from: "AS", to: "IM", kind: "return", label: "AgentSessionEvent" },
+      { from: "IM", to: "U", kind: "return", label: "differential rendering (ch12)" },
+      { from: "AS", to: "S", label: "persist into the session tree" },
+      { kind: "note", label: "compact when too long (ch7)" }
+    ]
+  });
+});
+</script>
+</body>
+</html>

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>第 11 章 · 三种运行模式 | Pi Agent 源码解析</title>
+<title>第 11 章 · 运行模式 | Pi Agent 源码解析</title>
 <link rel="stylesheet" href="style.css?v=__CACHE_BUST__">
 </head>
 <body data-chapter="ch11">
@@ -14,33 +14,35 @@
 
 <header class="chapter-head">
   <p class="chapter-kicker">第四部分 · 编码 Agent 产品</p>
-  <h1>第 11 章：三种运行模式</h1>
-  <p class="chapter-sub">同一套 Agent 实现的三种投影：交互式 TUI、headless print 与 RPC，各自消费同一条 AgentSessionEvent 流</p>
+  <h1>第 11 章：运行模式——交互、打印、JSON 与 RPC</h1>
+  <p class="chapter-sub">同一套 Agent 实现的四种投影：交互式 TUI、headless 文本、JSON 事件流与 JSON-RPC，各自消费同一条 AgentSessionEvent 流</p>
 </header>
 
-<h2 id="hook">同一条流，三种呈现</h2>
+<h2 id="hook">同一条流，四种呈现</h2>
 
-<p>第 8 章我们看到，<code>resolveAppMode</code> 把 <code>pi</code> 命令分流成三种模式：交互式 TUI、headless print、RPC。第 9 章我们看到，三种模式共享同一个 <code>AgentSession</code>，订阅同一条 <code>AgentSessionEvent</code> 流。</p>
+<p>第 8 章我们看到，<code>resolveAppMode</code> 把 <code>pi</code> 命令分流成四种模式：交互式 TUI、headless print、JSON 事件流、RPC。第 9 章我们看到，四种模式共享同一个 <code>AgentSession</code>，订阅同一条 <code>AgentSessionEvent</code> 流。</p>
 
-<p>本章的主题是这条分流的终点：三种模式各自如何消费那条事件流。它们的核心逻辑几乎完全相同——都是"订阅事件、驱动 <code>prompt()</code>、处理结果"——但呈现方式截然不同：一个渲染成彩色终端界面给人看，一个输出纯文本或 JSON 给脚本用，一个序列化成 JSON-RPC 给 IDE 和守护进程用。</p>
+<p>本章的主题是这条分流的终点：四种模式各自如何消费那条事件流。它们的核心逻辑几乎完全相同——都是「订阅事件、驱动 <code>prompt()</code>、处理结果」——但呈现方式截然不同：一个渲染成终端界面给人看，一个输出纯文本给脚本用，一个把事件流序列化成 JSON 行给程序实时解析，一个把整个会话暴露成 JSON-RPC 给 IDE 和编辑器用。</p>
 
-<p>这是"事件流即契约"设计的 payoff。因为 <code>AgentSession</code> 把所有进展都表达成事件，新增一种"消费方式"就不需要碰任何 Agent 逻辑——只需要写一个新的事件订阅者。Pi Agent 的三种模式，就是这个原则的三次实例化。</p>
+<p>相比老版本，最重要的变化是 <strong>JSON 从 print 的一个「输出格式」升格为独立模式</strong>（<code>--mode json</code>）。它和 print 共享同一个实现（<code>runPrintMode</code>），但有自己的协议文档（<code>docs/json.md</code>）、自己的线格式定义（<code>src/modes/json-event.ts</code>）——一条给机器看的、有明确契约的事件流，值得自己的名字。</p>
+
+<p>这是「事件流即契约」设计的 payoff。因为 <code>AgentSession</code> 把所有进展都表达成事件，新增一种「消费方式」就不需要碰任何 Agent 逻辑——只需要写一个新的事件订阅者。</p>
 
 <hr class="sep">
 
 <h2 id="base">共享的底座</h2>
 
-<p>三种模式都从同一个起点开始：<code>AgentSessionRuntime</code>（第 8 章的 runtime 宿主）。它持有一个 <code>AgentSession</code>，并支持重建（reload、切换会话）。模式拿到 runtime，从中取出 <code>AgentSession</code>，然后：</p>
+<p>四种模式都从同一个起点开始：<code>AgentSessionRuntime</code>（第 8 章的 runtime 宿主）。它持有一个 <code>AgentSession</code>，并支持重建（reload、切换会话）。模式拿到 runtime，从中取出 <code>AgentSession</code>，然后：</p>
 
 <ol>
 <li>订阅 <code>session.subscribe(listener)</code>——listener 收到 <code>AgentSessionEvent</code></li>
-<li>驱动 <code>session.prompt(text)</code>（或 steer/followUp）</li>
-<li>在 listener 里处理事件——这是三种模式唯一的分歧点</li>
+<li>驱动 <code>session.prompt(text)</code>（或 steer / followUp）</li>
+<li>在 listener 里处理事件——这是四种模式唯一的分歧点</li>
 </ol>
 
 <figure class="fig">
-  <div class="fig-box"><canvas data-fig="modes" data-w="880" data-h="560"></canvas></div>
-  <figcaption>图 1：同一条 AgentSessionEvent 流的三种消费方式——渲染成 TUI 给人、写成 stdout 给脚本、序列化成 JSON-RPC 给 IDE 与守护进程。</figcaption>
+  <div class="fig-box"><canvas data-fig="modes" data-w="900" data-h="580"></canvas></div>
+  <figcaption>图 1：同一条 AgentSessionEvent 流的四种消费方式——渲染成 TUI 给人、写文本给脚本、序列化 JSON 行给程序、翻译成 JSON-RPC 给 IDE。print 与 JSON 共享同一个实现。</figcaption>
 </figure>
 
 <p>让我们逐个看。</p>
@@ -49,179 +51,217 @@
 
 <h2 id="interactive">交互式模式：<code>InteractiveMode</code></h2>
 
-<p>交互式模式是给人用的完整 TUI REPL，实现在 <code>packages/coding-agent/src/modes/interactive/interactive-mode.ts</code>（约 6,100 行，是产品层最大的文件）：</p>
+<p>交互式模式是给人用的完整 TUI REPL，实现在 <code>packages/coding-agent/src/modes/interactive/interactive-mode.ts</code>——<strong>7,453 行</strong>，是产品层最大的文件：</p>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/modes/interactive/interactive-mode.ts">export function createInteractiveTui(options: InteractiveTuiOptions): TUI { ... } // :339
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/modes/interactive/interactive-mode.ts">export interface InteractiveModeOptions {
+	migratedProviders?: string[];        // 迁移警告
+	startupDiagnostics?: ...;            // 引导期收集的诊断（第 8 章）
+	modelFallbackMessage?: string;
+	autoTrustOnReloadCwd?: string;
+	initialMessage?; initialImages?; initialMessages?;
+	verbose?: boolean;
+	tuiMode?: TuiMode;                   // fullscreen / regular
+	initialThemeSetting?: string;
+	terminal?: Terminal;
+	programResumeToken?: string;         // OSC 7577：终端重启后的恢复命令
+	programResumeFlags?: readonly string[];
+}
 
 export class InteractiveMode {
-	constructor(runtimeHost: AgentSessionRuntime, options: InteractiveModeOptions = {})
-	async init(): Promise&lt;void&gt;;
-	async run(): Promise&lt;void&gt;;          // :886 REPL 主循环
-	renderInitialMessages(): void;
-	async getUserInput(): Promise&lt;string&gt;; // :3575
-	stop(): void;
-	private async handleEvent(event: AgentSessionEvent): Promise&lt;void&gt;; // :2910
-	// 大量斜杠命令处理器：handleModelCommand, handleCompactCommand, ...
+	constructor(runtimeHost: AgentSessionRuntime, options?: InteractiveModeOptions)
+	async init(): Promise&lt;void&gt;;   // :1111
+	async run(): Promise&lt;void&gt;;    // :1311
+	// ...
+	private async handleEvent(event: AgentSessionEvent): Promise&lt;void&gt;; // :3645
 }</pre>
 
-<p><code>run()</code> 是 REPL 主循环，它的形状大致是：</p>
+<p><code>run()</code> 开头的动作列表本身就很有信息量：<code>init()</code> 之后，它异步启动模型目录刷新（15 秒超时）、版本检查、扩展包更新检查、tmux 键盘协议检查——全部 fire-and-forget，不阻塞 REPL。然后进入主循环：等用户输入，斜杠命令走处理器，普通输入走 <code>session.prompt()</code>。</p>
 
-<pre class="code" data-lang="text">订阅 session 事件 → handleEvent
-渲染初始消息（续接的会话）
-while (true) {
-	const input = await getUserInput()   // 等用户输入
-	if (是斜杠命令) 处理命令
-	else session.prompt(input)           // 驱动对话
-	await session.waitForIdle()          // 等这一轮结束
-}</pre>
-
-<p>关键是 <code>handleEvent</code>（<code>:2910</code>）——它把每个 <code>AgentSessionEvent</code> 翻译成 TUI 组件。这是交互式模式的核心工作：</p>
+<p>核心工作是 <code>handleEvent</code>（:3645）——把每个 <code>AgentSessionEvent</code> 翻译成 TUI 组件：</p>
 
 <ul>
-<li><code>message_start</code>/<code>message_update</code>（助手消息）→ 增量渲染助手文本（Markdown 高亮）</li>
-<li><code>tool_execution_start</code>/<code>update</code>/<code>end</code> → 渲染工具调用（用第 4 章工具的 <code>renderCall</code>/<code>renderResult</code>，比如 edit 的彩色 diff）</li>
-<li><code>compaction_start</code>/<code>end</code> → 显示压缩进度</li>
-<li><code>auto_retry_start</code> → 显示"重试中"</li>
-<li><code>queue_update</code> → 显示排队的消息</li>
-<li><code>thinking_level_changed</code>/模型变更 → 更新 footer</li>
+<li><code>message_start</code>/<code>message_update</code>（助手消息）→ 增量渲染助手文本（Markdown 高亮、Mermaid 图）</li>
+<li><code>tool_execution_start</code>/<code>update</code>/<code>end</code> → 渲染工具调用（第 4 章工具的 <code>renderCall</code>/<code>renderResult</code>，比如 edit 的彩色 diff）</li>
+<li><code>compaction_start</code>/<code>end</code> → 压缩进度；<code>auto_retry_start</code> → 「重试中」；<code>queue_update</code> → 排队消息</li>
+<li><code>thinking_level_changed</code> / 模型变更 → 更新 footer</li>
 </ul>
 
-<p><code>createInteractiveTui</code> 构建底层的 <code>pi-tui</code> <code>TUI</code>（第 12 章），<code>InteractiveMode</code> 往里面添加约 45 个组件（<code>src/modes/interactive/components/</code>）：<code>assistant-message</code>、<code>tool-execution</code>、<code>bash-execution</code>、<code>diff</code>、<code>footer</code>、<code>model-selector</code>、<code>session-selector</code>、<code>trust-selector</code>、<code>compaction-summary-message</code> 等。</p>
+<p>组件目录（<code>src/modes/interactive/components/</code>）现在有 <strong>49 个文件</strong>：除了经典的 <code>assistant-message</code>、<code>tool-execution</code>、<code>diff</code>、<code>footer</code>、<code>model-selector</code>，还有 <code>first-time-setup</code>（首次设置向导）、<code>easter-egg-3d</code>（彩蛋，懒加载）、<code>mermaid</code>（架构图渲染）、<code>skill-invocation-message</code>、<code>trust-selector</code>……「给人用」的需求清单就是这么长。</p>
 
-<p>斜杠命令在这里处理。<code>getUserInput</code> 拿到输入后，如果是 <code>/model</code>、<code>/compact</code>、<code>/export</code> 等命令，调对应的 <code>handleXxxCommand</code>；否则交给 <code>session.prompt()</code>（第 9 章的漏斗会进一步处理扩展命令、skill、模板）。</p>
-
-<p>交互式模式还管理大量交互细节：Ctrl+P 循环模型（<code>session.cycleModel</code>）、Ctrl+C 中止（<code>session.abort()</code>）、图片粘贴、外部编辑器（<code>external-editor.ts</code>）、模型搜索（<code>model-search.ts</code>）、主题（<code>theme/</code>）。这些都是"给人用"才需要的——它们构成了产品的大部分代码，但没有一行触及核心 Agent 逻辑。</p>
+<p>两个 v1.x 细节。其一，<code>programResumeToken</code>：第 8 章取走的 OSC 7577 令牌在这里兑现——pi 告诉终端「重启后该怎么恢复我」，连同 <code>resumeFlags</code> 里原样记录的 flag 一起。其二，run 里那个 tmux 键盘检查：tmux 默认不透传现代键盘协议，检查失败会给警告——终端生态的边角料细节，只有真做过 TUI 的人会写。</p>
 
 <hr class="sep">
 
-<h2 id="print">print 模式：<code>runPrintMode</code></h2>
+<h2 id="print">print 与 JSON 模式：<code>runPrintMode</code></h2>
 
-<p>print 模式是 headless 的，给脚本和管道用。实现在 <code>packages/coding-agent/src/modes/print-mode.ts</code>：</p>
+<p>print 模式是 headless 的，给脚本和管道用；JSON 模式与它共享实现。实现在 <code>packages/coding-agent/src/modes/print-mode.ts</code>（181 行）：</p>
 
 <pre class="code" data-lang="ts" data-file="packages/coding-agent/src/modes/print-mode.ts">export interface PrintModeOptions {
 	/** Output mode: "text" for final response only, "json" for all events */
 	mode: "text" | "json";
-	messages: string[];
-	initialMessage?;
-	initialImages?;
+	messages?: string[];
+	initialMessage?: string;   // 可含 @file 内容
+	initialImages?: ImageContent[];
 }
 export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: PrintModeOptions): Promise&lt;number&gt;</pre>
 
-<p>它返回一个 exit code（<code>Promise&lt;number&gt;</code>）——这是给 shell 用的，<code>pi -p "..." &amp;&amp; echo success</code> 依赖它。</p>
-
-<p>两种输出模式：</p>
+<p>返回 <code>Promise&lt;number&gt;</code>——exit code。这是给 shell 用的：<code>pi -p "..." &amp;&amp; echo success</code> 依赖它。</p>
 
 <ul>
-<li><strong><code>text</code></strong>：跑完对话，只输出最终的助手文本（用 <code>session.getLastAssistantText()</code>）。这是 <code>pi -p "fix the bug"</code> 的默认行为——干净地输出结果，适合 <code>$(pi -p "...")</code> 这样的命令替换。</li>
-<li><strong><code>json</code></strong>：把<strong>所有</strong> <code>AgentSessionEvent</code> 流式输出为 JSON 行（JSON Lines）。这是 <code>--mode json</code> 的行为——每个事件一行 JSON，机器可以实时解析整个对话过程。</li>
+<li><strong><code>text</code></strong>：跑完对话，只输出最终助手文本。适合 <code>$(pi -p "...")</code> 这样的命令替换。</li>
+<li><strong><code>json</code></strong>：把<strong>所有</strong>事件流式输出为 JSON 行（JSON Lines）。订阅回调只有一行——</li>
 </ul>
 
-<p><code>json</code> 模式特别有用：它把交互式模式里"渲染成画面"的事件流，原样序列化成结构化数据。外部程序可以实时跟踪工具调用、token 用量、压缩事件，而不需要解析终端 ANSI 序列。</p>
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/modes/print-mode.ts">		unsubscribe = session.subscribe((event) =&gt; {
+			if (mode === "json") {
+				writeRawStdout(`${JSON.stringify(toJsonEvent(event))}\n`);
+			}
+		});</pre>
 
-<p>print 模式的事件消费比交互式简单得多——它订阅事件，<code>text</code> 模式下只关心最终的助手消息，<code>json</code> 模式下把每个事件 <code>JSON.stringify</code> 后写到 stdout。没有 TUI，没有组件，没有快捷键。它证明了事件流的另一个好处：<strong>消费者可以只关心自己需要的事件</strong>，忽略其余。</p>
+<h3 id="wire">线格式：<code>toJsonEvent</code> 的瘦身</h3>
+
+<p>JSON 模式不是无脑 <code>JSON.stringify(event)</code>。<code>src/modes/json-event.ts</code> 定义了线上事件类型 <code>JsonAgentSessionEvent</code>，对 <code>message_update</code> 做了关键变换——注释说得清楚：<strong>「从流式线上事件中移除累积的助手快照」</strong>。核心 <code>message_update</code> 事件的 <code>partial</code> 字段是「截至目前的完整消息」——每来一个 delta 就重发全量，线上传这个会把带宽烧在重复数据上。线格式只保留：</p>
+
+<ul>
+<li><code>usage</code>（累积用量，大小恒定，值得带）</li>
+<li><code>assistantMessageEvent</code> 里的<strong>增量</strong>事件（<code>text_delta</code> 等），剥掉 <code>partial</code></li>
+<li><code>toolcall_start</code> 特殊处理：从 partial 里提出 <code>id</code> 和 <code>toolName</code> 附在事件上——因为 <code>partial</code> 被剥了，工具调用的身份得单独保住</li>
+</ul>
+
+<p>消费者的重建协议在 <code>docs/json.md</code> 里写死了：<code>message_start</code> 给初始消息，delta 增量构建，<code>message_end</code> 给最终权威消息。文档还有一段罕见的诚实：「Node.js 的 <code>readline</code> 不适合这个流——它还会识别 Unicode 行/段分隔符（U+2028/U+2029），而它们是 JSON 字符串里的合法字符。请按 LF 切分字节流。」还有背压警告：「停止消费记录的读取者会让 pi 卡住。」协议文档写到这个粒度，说明被真实集成方踩过。</p>
+
+<p>print 模式还有一些只有 headless 才需要的工程细节：SIGTERM/SIGHUP 处理器（exit code 143/129，重复信号强制退出，先 <code>killTrackedDetachedChildren</code> 清理分离的子进程）；<code>setRebindSession</code>——runtime 换会话时重新订阅，「先订阅再绑定，这样 session_start 处理器发的事件也能进 JSON 输出」；输出统一走 <code>output-guard</code> 的 <code>writeRawStdout</code>（带背压），stdout 是协议通道，谁都不能乱写。</p>
 
 <hr class="sep">
 
 <h2 id="rpc">RPC 模式：<code>runRpcMode</code></h2>
 
-<p>RPC 模式是给机器用的——IDE 集成、守护进程（第 15 章的 <code>pi-server</code> 就 spawn <code>pi --mode rpc</code> 子进程）。实现在 <code>packages/coding-agent/src/modes/rpc/rpc-mode.ts</code>：</p>
+<p>RPC 模式是给机器用的——IDE 集成、编辑器插件、任何语言写的宿主程序。实现在 <code>packages/coding-agent/src/modes/rpc/</code>：<code>rpc-mode.ts</code>（837 行，服务端）、<code>rpc-client.ts</code>（617 行，官方 TypeScript 客户端）、<code>rpc-types.ts</code>（303 行，协议类型）、<code>jsonl.ts</code>（帧解析）。</p>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/modes/rpc/rpc-mode.ts">export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise&lt;never&gt;</pre>
-
-<p>注意返回类型 <code>Promise&lt;never&gt;</code>——它永不返回。RPC 模式进入一个无限循环，从 stdin 读命令、往 stdout 写响应和事件，直到对端关闭连接。</p>
-
-<p>通信协议是 <strong>JSON Lines over stdin/stdout</strong>：</p>
-
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/modes/rpc/rpc-mode.ts">const handleCommand = async (command: RpcCommand): Promise&lt;RpcResponse | undefined&gt; =&gt; { ... }; // :385
-// 读循环：
-parsed = JSON.parse(line);   // :750 每行一个 JSON 命令
-const command = parsed as RpcCommand;</pre>
-
-<p><code>RpcCommand</code>（<code>packages/coding-agent/src/modes/rpc/rpc-types.ts</code>）是命令词汇表：</p>
-
-<pre class="code" data-lang="text" data-file="packages/coding-agent/src/modes/rpc/rpc-types.ts">prompt, steer, follow_up, abort,
-new_session, get_state, set_model, cycle_model, set_thinking_level,
-compact, bash, switch_session, fork, clone, get_tree, get_messages, set_session_name, ...</pre>
-
-<p>每个命令对应 <code>AgentSession</code> 的一个方法。<code>handleCommand</code> 是一个大分派器：收到 <code>prompt</code> 命令就调 <code>session.prompt()</code>，收到 <code>set_model</code> 就调 <code>session.setModel()</code>，收到 <code>compact</code> 就调 <code>session.compact()</code>。响应（<code>RpcResponse</code>）和事件（<code>AgentSessionEvent</code>）都以 JSON 行写回 stdout。</p>
-
-<p>RPC 模式还有一个 <code>extension_ui_request</code>/<code>extension_ui_response</code> 机制——扩展可能需要在 IDE 里弹一个选择框或输入框（第 14 章）。这些 UI 请求通过 RPC 发给对端（IDE），对端渲染并把用户选择发回来。于是扩展的 UI 也能跨越进程边界。</p>
-
-<p>RPC 模式是"事件流即契约"的极致体现：它把整个 <code>AgentSession</code> 的能力暴露成一组 JSON 命令，让任何能 spawn 进程、读写 stdin/stdout 的程序都能驱动一个完整的 pi Agent。第 15 章的守护进程正是这样做的。</p>
-
-<hr class="sep">
-
-<h2 id="compare">三种模式的对照</h2>
+<p><code>docs/rpc.md</code> 开头就划清了边界：<strong>进程内集成用 SDK；跨进程用 RPC</strong>。协议是严格的 JSON Lines over stdin/stdout，四类记录：</p>
 
 <div class="table-wrap">
 <table>
-<thead><tr><th></th><th>交互式</th><th>print</th><th>RPC</th></tr></thead>
+<thead><tr><th>方向</th><th>记录</th><th>用途</th></tr></thead>
 <tbody>
-<tr><td>入口</td><td><code>InteractiveMode.run()</code></td><td><code>runPrintMode()</code></td><td><code>runRpcMode()</code></td></tr>
-<tr><td>服务对象</td><td>人</td><td>脚本 / 管道</td><td>IDE / 守护进程</td></tr>
-<tr><td>触发条件</td><td>默认（双 TTY）</td><td><code>-p</code> 或非 TTY</td><td><code>--mode rpc</code></td></tr>
-<tr><td>输入来源</td><td>TUI 编辑器</td><td>CLI 参数 / stdin</td><td>stdin JSON 命令</td></tr>
-<tr><td>输出去向</td><td>终端（TUI 渲染）</td><td>stdout（text/json）</td><td>stdout JSON 行</td></tr>
-<tr><td>事件消费</td><td>渲染成 ~45 个组件</td><td>text 取最终文本 / json 全量序列化</td><td>序列化成 RPC 事件</td></tr>
-<tr><td>生命周期</td><td>直到 <code>/quit</code></td><td>跑完退出（返回 exit code）</td><td>永不返回（<code>Promise&lt;never&gt;</code>）</td></tr>
-<tr><td>斜杠命令</td><td>交互式处理</td><td>不适用</td><td>通过 RPC 命令</td></tr>
+<tr><td>stdin</td><td>Command</td><td>让 pi 发 prompt、查状态、改配置、管会话</td></tr>
+<tr><td>stdout</td><td><code>response</code></td><td>报告一条命令的成败与数据</td></tr>
+<tr><td>stdout</td><td>Session event</td><td>流式输出运行、消息、工具、队列、压缩、重试活动</td></tr>
+<tr><td>双向</td><td>Extension UI record</td><td>在 pi 与客户端之间转发扩展交互</td></tr>
 </tbody>
 </table>
 </div>
 
-<p>三者的代码量差异巨大——交互式 6,100 行，print 几百行，RPC 一千多行。但它们的<strong>核心逻辑</strong>（订阅事件、驱动 prompt）几乎相同。代码量的差异全部来自"如何呈现"：交互式要渲染丰富的 UI、处理键盘交互；print 只要写文本；RPC 只要序列化 JSON。</p>
+<p><code>RpcCommand</code>（<code>rpc-types.ts</code>）是命令词汇表，共 <strong>33 种</strong>，按注释分组：</p>
 
-<p>这个分布本身就是架构健康的标志：<strong>复杂性集中在"与人交互"，而非"与 Agent 交互"。</strong> 因为 Agent 交互被 <code>AgentSession</code> 和事件流彻底封装了，每种模式只需要处理自己的呈现层。</p>
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/modes/rpc/rpc-types.ts">export type RpcCommand =
+	// Prompting
+	| { id?: string; type: "prompt"; message: string; images?: ImageContent[]; streamingBehavior?: "steer" | "followUp" }
+	| { id?: string; type: "steer"; ... }
+	| { id?: string; type: "follow_up"; ... }
+	| { id?: string; type: "abort" }
+	| { id?: string; type: "clear_queue" }
+	| { id?: string; type: "new_session"; parentSession?: string }
+	// State
+	| { id?: string; type: "get_state" }
+	// Model / Thinking / Queue modes / Compaction / Retry / Bash ...
+	| { id?: string; type: "set_model"; provider: string; modelId: string }
+	| { id?: string; type: "cycle_model" }
+	| { id?: string; type: "set_thinking_level"; level: ThinkingLevel }
+	| { id?: string; type: "set_steering_mode"; mode: "all" | "one-at-a-time" }
+	| { id?: string; type: "compact"; customInstructions?: string }
+	| { id?: string; type: "set_auto_retry"; enabled: boolean }
+	| { id?: string; type: "bash"; command: string; excludeFromContext?: boolean }
+	// Session
+	| { id?: string; type: "switch_session"; sessionPath: string }
+	| { id?: string; type: "fork"; entryId: string }
+	| { id?: string; type: "get_tree" }
+	| { id?: string; type: "get_messages" }
+	// Commands (available for invocation via prompt)
+	| { id?: string; type: "get_commands" };</pre>
+
+<p>每个命令对应 <code>AgentSession</code> 的一个方法（或 runtime 宿主的一个能力）。注意几个设计。</p>
+
+<p><strong>命令关联靠 id。</strong> 每条命令可带字符串 <code>id</code>，响应原样重复它。文档明确建议：「命令处理是异步的，客户端应按 id 关联而不是按响应顺序。」这是从无数次「响应错位」事故里长出来的协议纪律。</p>
+
+<p><strong><code>prompt</code> 的响应说的是「发生了什么」，不是「完成了」。</strong> <code>RpcResponse</code> 的 prompt 分支带回 <code>data: { disposition }</code>——第 9 章漏斗产出的 <code>"started"</code> / <code>"queued"</code> / <code>"handled"</code>。文档警告：响应成功只意味着 prompt 被接受、排队或被处理，「如果是 handled，不会有 run 启动，别等 <code>agent_settled</code>」。而 <code>agent_end</code> 只关闭一次底层 run——重试、溢出恢复、压缩、steering 都还可能继续；<strong>想知道「pi 不会再自动干下去了」，等 <code>agent_settled</code></strong>。第 9 章那个 settle 事件，在协议层兑现成了生命周期的锚点。</p>
+
+<p><strong>扩展 UI 跨越进程边界。</strong> <code>extension_ui_request</code> / <code>extension_ui_response</code> 记录把扩展的交互请求（select、confirm、editor、……）转发给客户端——IDE 弹一个选择框，用户的选择再发回来。扩展不关心自己跑在 TUI 还是 IDE 里（第 14 章细讲这个机制）。</p>
+
+<p><code>rpc-client.ts</code> 是官方给的「正确姿势」：spawn pi、按 id 关联响应、类型化的命令方法、事件投递给 listener。文档甚至给出了选型表：进程内 → SDK，跨进程 TS → RpcClient，其他语言/隔离进程 → 裸 JSONL。</p>
+
+<hr class="sep">
+
+<h2 id="compare">四种模式的对照</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th></th><th>交互式</th><th>print（text）</th><th>JSON</th><th>RPC</th></tr></thead>
+<tbody>
+<tr><td>入口</td><td><code>InteractiveMode.run()</code></td><td colspan="2"><code>runPrintMode()</code>（共享实现）</td><td><code>runRpcMode()</code></td></tr>
+<tr><td>触发条件</td><td>默认（双 TTY）</td><td><code>-p</code> 或非 TTY</td><td><code>--mode json</code></td><td><code>--mode rpc</code></td></tr>
+<tr><td>服务对象</td><td>人</td><td>脚本 / 管道</td><td>程序（实时解析）</td><td>IDE / 宿主程序</td></tr>
+<tr><td>输入来源</td><td>TUI 编辑器</td><td>CLI 参数 / stdin</td><td>CLI 参数 / stdin</td><td>stdin JSON 命令</td></tr>
+<tr><td>输出去向</td><td>终端（TUI 渲染）</td><td>stdout（最终文本）</td><td>stdout（JSONL 事件）</td><td>stdout（JSONL 响应+事件）</td></tr>
+<tr><td>事件消费</td><td>渲染成 49 个组件</td><td>只取最终助手文本</td><td>全量序列化（<code>toJsonEvent</code> 瘦身）</td><td>同 JSON + 命令响应 + 扩展 UI</td></tr>
+<tr><td>生命周期</td><td>直到 <code>/quit</code></td><td>跑完退出（exit code）</td><td>跑完退出（exit code）</td><td>长驻，直到对端关闭</td></tr>
+<tr><td>信号处理</td><td>—</td><td colspan="2">SIGTERM/SIGHUP → 清理子进程后退出</td><td>stdin 关闭即退</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>代码量差异巨大——交互式 7,453 行，print+JSON 181 行，RPC 约 1,800 行（含客户端）。但它们的<strong>核心逻辑</strong>（订阅事件、驱动 prompt）几乎相同。差异全部来自「如何呈现」：交互式要渲染丰富的 UI、处理键盘交互；print 只要写文本；JSON 只要瘦身序列化；RPC 只要翻译协议。</p>
+
+<p>这个分布本身就是架构健康的标志：<strong>复杂性集中在「与人交互」，而非「与 Agent 交互」。</strong> 因为 Agent 交互被 <code>AgentSession</code> 和事件流彻底封装了，每种模式只需要处理自己的呈现层。</p>
 
 <hr class="sep">
 
 <h2 id="why">为什么这很重要</h2>
 
-<p>让我们退一步看这个设计的价值。</p>
-
-<p>假设 Pi Agent 当初把 UI 逻辑和 Agent 逻辑缠在一起——就像很多 Agent 那样，REPL 循环里直接调用模型、直接打印输出。那么：</p>
+<p>退一步看这个设计的价值。假设 Pi 当初把 UI 逻辑和 Agent 逻辑缠在一起——REPL 循环里直接调模型、直接打印输出——那么：</p>
 
 <ul>
-<li>想要 headless 模式？得把 UI 代码从 REPL 里剥离出来。</li>
+<li>想要 headless 模式？得把 UI 代码从 REPL 里剥离。</li>
+<li>想要结构化事件流？得再写一个输出层。</li>
 <li>想要 IDE 集成？得重写一个不带 UI 的驱动循环。</li>
-<li>想要守护进程？又得重写一遍。</li>
 </ul>
 
-<p>每一次都要重新处理"调用模型、执行工具、管理状态"的逻辑，每一处都可能引入与主循环微妙不同的行为。</p>
+<p>每一次都要重新处理「调用模型、执行工具、管理状态」，每一处都可能引入与主循环微妙不同的行为。</p>
 
-<p>Pi Agent 的做法把这一切避免了。<code>AgentSession</code> 是唯一的 Agent 逻辑所在；它把进展表达成 <code>AgentSessionEvent</code>；模式只是事件的消费者。于是：</p>
+<p>Pi 的做法把这一切避免了。<code>AgentSession</code> 是唯一的 Agent 逻辑所在；进展全部表达成 <code>AgentSessionEvent</code>；模式只是事件的消费者。于是：</p>
 
 <ul>
-<li>新增 headless 模式 = 写一个只输出文本的订阅者（<code>runPrintMode</code>）</li>
-<li>新增 IDE 集成 = 写一个把事件序列化成 JSON-RPC 的订阅者（<code>runRpcMode</code>）</li>
-<li>新增守护进程 = spawn 一个 RPC 子进程（第 15 章）</li>
+<li>headless 文本 = 只输出最终文本的订阅者（<code>runPrintMode</code>，text）</li>
+<li>结构化事件流 = 同一订阅者加一行瘦身序列化（json）</li>
+<li>IDE 集成 = 把能力暴露成 JSON 命令的订阅者（<code>runRpcMode</code>）</li>
+<li>守护进程/自定义宿主 = spawn 一个 RPC 子进程，或直接用 SDK</li>
 </ul>
 
-<p>三种模式不是"三套 Agent 实现"，而是"一套 Agent 实现的三种投影"。这就是第 3 章"循环发事件、上层归约"架构在产品层的最终兑现。</p>
+<p>四种模式不是「四套 Agent 实现」，而是「一套 Agent 实现的四种投影」。这是第 3 章「循环发事件、上层归约」架构在产品层的最终兑现。</p>
 
 <hr class="sep">
 
 <h2 id="practice">实践应用</h2>
 
-<p>Pi Agent 的三种模式为"如何让一个系统服务多种使用方式"提供了四条可迁移的模式。</p>
+<p>Pi 的运行模式为「如何让一个系统服务多种使用方式」提供了四条可迁移的模式。</p>
 
-<p><strong>事件流即契约，模式即投影。</strong> 把系统的所有进展表达成一条事件流，每种使用方式只是流的一个消费者/投影。它解决的问题是：每新增一种使用方式都要重写核心逻辑，导致多套实现彼此漂移。当核心只发事件，新增模式就只是新增一个订阅者，核心逻辑永远只有一份。</p>
+<p><strong>事件流即契约，模式即投影。</strong> 把系统的所有进展表达成一条事件流，每种使用方式只是流的一个消费者。它解决的问题是：每新增一种使用方式都要重写核心逻辑，多套实现彼此漂移。当核心只发事件，新增模式就只是新增订阅者。</p>
 
-<p><strong>让消费者只关心自己需要的事件。</strong> print 的 text 模式只取最终助手文本，忽略中间事件；交互式渲染所有事件。它解决的问题是：消费者被迫处理它不关心的事件。当事件流是细粒度的，消费者可以各取所需。</p>
+<p><strong>线上格式要瘦身，重建协议要写死。</strong> <code>toJsonEvent</code> 剥掉累积快照只传增量，<code>docs/json.md</code> 把「start 给初始、delta 构建、end 权威」的重建协议和 LF 切帧规则写进文档。它解决的问题是：把内部事件结构原样搬到线上，带宽浪费在重复数据上，集成方各自发明解析器。线上格式是契约，契约要经得起第三方逐字节核对。</p>
 
-<p><strong>用返回类型表达生命周期语义。</strong> print 返回 <code>Promise&lt;number&gt;</code>（exit code），RPC 返回 <code>Promise&lt;never&gt;</code>（永不退出）。它解决的问题是：调用方不清楚模式的生命周期。当返回类型本身就说明"我会退出并给你 exit code"或"我永不返回"，误用就更难发生。</p>
+<p><strong>用返回类型和 disposition 表达生命周期。</strong> print 返回 exit code，RPC 的 prompt 响应带 <code>disposition</code>，「完成与否」交给 <code>agent_settled</code> 判断。它解决的问题是：调用方把「命令被接受」误读成「工作已完成」。让协议的每个环节都说清自己担保什么。</p>
 
-<p><strong>把复杂性集中在真正复杂的地方。</strong> 三种模式的代码量差异全部来自"与人交互"（UI），而非"与 Agent 交互"。它解决的问题是：核心逻辑被 UI 复杂性淹没，难以测试和复用。当 Agent 交互被彻底封装，复杂性就只集中在它该在的地方——呈现层。</p>
+<p><strong>把复杂性集中在真正复杂的地方。</strong> 四种模式的代码量差异全部来自呈现层。它解决的问题是：核心逻辑被 UI 复杂性淹没。当 Agent 交互被彻底封装，复杂性就只集中在它该在的地方。</p>
 
 <hr class="sep">
 
 <h2 id="summary">总结</h2>
 
-<p>Pi Agent 的三种运行模式——交互式 TUI、headless print、RPC——共享同一个 <code>AgentSession</code> 和同一条 <code>AgentSessionEvent</code> 流，区别仅在于如何消费这条流。交互式模式（6,100 行）把事件渲染成约 45 个 TUI 组件给人看；print 模式把事件输出为纯文本或 JSON 行给脚本用，并返回 exit code；RPC 模式把 <code>AgentSession</code> 的能力暴露成 JSON 命令词汇，序列化事件给 IDE 和守护进程，永不返回。</p>
+<p>Pi 的四种运行模式——交互式 TUI、headless 文本、JSON 事件流、RPC——共享同一个 <code>AgentSession</code> 和同一条 <code>AgentSessionEvent</code> 流，区别仅在于如何消费。交互式模式（7,453 行、49 个组件）把事件渲染成终端界面给人看；print 模式跑完输出最终文本并交出 exit code；JSON 模式共享同一实现，用 <code>toJsonEvent</code> 把事件瘦身成增量线格式，配一份写到字节粒度的协议文档；RPC 模式把 <code>AgentSession</code> 的能力暴露成 33 种 JSON 命令，用 id 关联响应，用 <code>agent_settled</code> 锚定生命周期，还能把扩展 UI 转发给客户端。</p>
 
-<p>三者的核心逻辑几乎相同，代码量差异全部来自呈现层。这是"事件流即契约"设计的最终兑现：三种模式不是三套 Agent 实现，而是一套实现的三种投影。新增一种使用方式，只需要新增一个事件订阅者。</p>
+<p>四者的核心逻辑几乎相同，代码量差异全部来自呈现层。<strong>模式不是分支，是投影——同一个东西在四种光下的影子。</strong> 新增一种使用方式，只需要新增一个事件订阅者。</p>
 
-<p>到这里，第四部分结束。我们已经走完了产品层的全貌：从 <code>cli.ts</code> 启动（第 8 章），到 <code>AgentSession</code> 编排（第 9 章），到系统提示词装配（第 10 章），到三种模式消费（第 11 章）。下一部分，我们深入那个被反复提到的 <code>pi-tui</code>——完全自研的终端渲染器，看交互式模式那些组件底下，是一个怎样的渲染引擎。</p>
+<p>到这里，第四部分结束：从 <code>cli.ts</code> 启动（第 8 章），到 <code>AgentSession</code> 编排（第 9 章），到系统提示词装配（第 10 章），到四种模式消费（第 11 章）。下一部分，我们进入那个支撑起 7,453 行交互模式的底层——完全自研的 <code>pi-tui</code> 渲染器。</p>
 
 <div id="pb-nav-holder"></div>
 </article>
@@ -231,24 +271,28 @@ compact, bash, switch_session, fork, clone, get_tree, get_messages, set_session_
 <script src="common.js?v=__CACHE_BUST__"></script>
 <script>
 PB.fig("modes", function (d) {
-  d.box({ id: "rt", x: 330, y: 36, w: 220, h: 52, title: "AgentSessionRuntime", tone: "accent", titleSize: 13 });
-  d.box({ id: "as", x: 330, y: 136, w: 220, h: 62, title: "AgentSession", lines: ["session.subscribe(...)"], tone: "gold", titleSize: 13 });
-  d.box({ id: "im", x: 40, y: 268, w: 240, h: 68, title: "InteractiveMode", lines: ["渲染成 TUI"], tone: "teal", titleSize: 13 });
-  d.box({ id: "pm", x: 320, y: 268, w: 240, h: 68, title: "runPrintMode", lines: ["写 stdout（text/json）"], tone: "violet", titleSize: 13 });
-  d.box({ id: "rm", x: 600, y: 268, w: 240, h: 68, title: "runRpcMode", lines: ["序列化 JSON-RPC"], tone: "violet", titleSize: 13 });
-  d.box({ id: "u1", x: 40, y: 410, w: 240, h: 52, title: "人", tone: "accent", titleSize: 13 });
-  d.box({ id: "u2", x: 320, y: 410, w: 240, h: 52, title: "脚本 / 管道", tone: "slate", titleSize: 13 });
-  d.box({ id: "u3", x: 600, y: 410, w: 240, h: 52, title: "IDE / 守护进程", tone: "slate", titleSize: 13 });
+  d.box({ id: "rt", x: 340, y: 30, w: 220, h: 52, title: "AgentSessionRuntime", tone: "accent", titleSize: 13 });
+  d.box({ id: "as", x: 340, y: 126, w: 220, h: 62, title: "AgentSession", lines: ["session.subscribe(...)"], tone: "gold", titleSize: 13 });
+  d.box({ id: "im", x: 20, y: 258, w: 200, h: 68, title: "InteractiveMode", lines: ["渲染成 TUI"], tone: "teal", titleSize: 13 });
+  d.box({ id: "pt", x: 250, y: 258, w: 190, h: 68, title: "runPrintMode", lines: ["text：最终文本"], tone: "violet", titleSize: 13 });
+  d.box({ id: "pj", x: 470, y: 258, w: 190, h: 68, title: "runPrintMode", lines: ["json：JSONL 事件"], tone: "violet", titleSize: 13 });
+  d.box({ id: "rm", x: 690, y: 258, w: 190, h: 68, title: "runRpcMode", lines: ["JSON-RPC 协议"], tone: "teal", titleSize: 13 });
+  d.box({ id: "u1", x: 20, y: 396, w: 200, h: 52, title: "人", tone: "accent", titleSize: 13 });
+  d.box({ id: "u2", x: 250, y: 396, w: 190, h: 52, title: "脚本 / 管道", tone: "slate", titleSize: 13 });
+  d.box({ id: "u3", x: 470, y: 396, w: 190, h: 52, title: "程序（实时解析）", tone: "slate", titleSize: 12.5 });
+  d.box({ id: "u4", x: 690, y: 396, w: 190, h: 52, title: "IDE / 宿主", tone: "slate", titleSize: 13 });
 
   d.arrow("rt", "as", { from: "bottom", to: "top" });
-  d.arrow("as", "im", { from: "bottom", to: "top", label: "AgentSessionEvent" });
-  d.arrow("as", "pm", { from: "bottom", to: "top", label: "AgentSessionEvent" });
-  d.arrow("as", "rm", { from: "bottom", to: "top", label: "AgentSessionEvent" });
+  d.arrow("as", "im", { label: "AgentSessionEvent" });
+  d.arrow("as", "pt", { label: "AgentSessionEvent" });
+  d.arrow("as", "pj", { label: "同一实现" });
+  d.arrow("as", "rm", { label: "AgentSessionEvent" });
   d.arrow("im", "u1", { from: "bottom", to: "top" });
-  d.arrow("pm", "u2", { from: "bottom", to: "top" });
-  d.arrow("rm", "u3", { from: "bottom", to: "top" });
+  d.arrow("pt", "u2", { from: "bottom", to: "top" });
+  d.arrow("pj", "u3", { from: "bottom", to: "top" });
+  d.arrow("rm", "u4", { from: "bottom", to: "top" });
 
-  d.text("三种模式共享同一条事件流，区别只在如何呈现", 440, 520, { size: 12, color: d.theme.muted, halo: true });
+  d.text("四种模式共享同一条事件流，区别只在如何呈现", 450, 510, { size: 12, color: d.theme.muted, halo: true });
 });
 </script>
 </body>

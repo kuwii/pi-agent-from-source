@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>第 8 章 · 启动流水线：从 cli.ts 到模式分发 | Pi Agent 源码解析</title>
+<title>第 8 章 · 启动流水线 | Pi Agent 源码解析</title>
 <link rel="stylesheet" href="style.css?v=__CACHE_BUST__">
 </head>
 <body data-chapter="ch08">
@@ -15,90 +15,96 @@
 <header class="chapter-head">
   <p class="chapter-kicker">第四部分 · 编码 Agent 产品</p>
   <h1>第 8 章：启动流水线——从 cli.ts 到模式分发</h1>
-  <p class="chapter-sub">从进程级设置到三种运行形态的完整启动旅程：子命令提前退出、TTY 自动降级，一切为了不加载任何用不到的东西</p>
+  <p class="chapter-sub">从进程级设置到四种运行形态的完整启动旅程：子命令提前退出、TTY 自动降级、重活全部推迟——一切为了不加载任何用不到的东西</p>
 </header>
 
 <h2 id="birth">一个命令的诞生</h2>
 
-<p>前面三部分，我们自底向上走完了 <code>pi-ai</code>（模型层）、<code>pi-agent-core</code>（运行时层）。现在进入产品层 <code>pi-coding-agent</code>——<code>pi</code> 命令本身。本章追踪一个最日常的动作：你在终端敲下 <code>pi</code> 回车，到屏幕上出现那个等待输入的提示符之间，发生了什么。</p>
+<p>前面三部分，我们自底向上走完了模型层（<code>pi-ai</code>）、运行时层（<code>pi-agent-core</code>）和持久化编排。现在进入产品层 <code>pi-coding-agent</code>——<code>pi</code> 命令本身。本章追踪一个最日常的动作：你在终端敲下 <code>pi</code> 回车，到屏幕上出现那个等待输入的提示符之间，发生了什么。</p>
 
-<p>启动流水线看似琐碎，实则暴露了一个产品的核心架构决策。Pi Agent 的启动要在极短时间内回答一连串问题：进哪种模式？用哪个模型？信任这个项目吗？加载哪些扩展？激活哪些工具？而这些决策必须在<strong>不加载任何用不到的东西</strong>的前提下完成——回忆第 2 章的惰性加载，启动速度是 Pi Agent 的执念。</p>
+<p>启动流水线看似琐碎，实则暴露了一个产品的核心架构决策。Pi 的启动要在极短时间内回答一连串问题：进哪种模式？用哪个模型？信任这个项目吗？加载哪些扩展？激活哪些工具？而这些决策必须在<strong>不加载任何用不到的东西</strong>的前提下完成——启动速度是 Pi 的执念，这一点从代码组织上就能看出来。</p>
 
-<p>我们会看到，这条流水线如何把"一个 CLI 命令"分流成三种截然不同的运行形态：交互式 TUI、headless print、以及给 IDE 用的 RPC。</p>
+<p>我们会看到，这条流水线如何把「一个 CLI 命令」分流成四种运行形态：交互式 TUI、headless print、JSON 事件流、以及给 IDE 用的 RPC。第 11 章会逐一展开这四种形态；本章只管把它们分发出去。</p>
 
 <hr class="sep">
 
-<h2 id="shim">入口 shim：cli.ts</h2>
+<h2 id="shim">入口 shim：六行的 cli.ts</h2>
 
-<p>一切从一个极简的入口文件开始（<code>packages/coding-agent/src/cli.ts</code>）：</p>
+<p>一切从一个只有六行的入口文件开始（<code>packages/coding-agent/src/cli.ts</code>）：</p>
 
 <pre class="code" data-lang="ts" data-file="packages/coding-agent/src/cli.ts">#!/usr/bin/env node
-import { APP_NAME } from "./config.ts";
-import { configureHttpDispatcher } from "./core/http-dispatcher.ts";
+import { setupCli } from "./cli/setup.ts";
 import { main } from "./main.ts";
 
-process.title = APP_NAME;
-process.env.PI_CODING_AGENT = "true";
-process.emitWarning = (() =&gt; {}) as typeof process.emitWarning;
-
-// 在任何提供商 SDK 发请求之前配置 undici 的全局 dispatcher
-configureHttpDispatcher();
-
+setupCli();
 main(process.argv.slice(2));</pre>
 
-<p>这个文件只做四件事，每件都有讲究：</p>
+<p>v1.x 把进程级设置抽进了 <code>setupCli()</code>（<code>src/cli/setup.ts</code>），但做的事和老版本一样多：</p>
+
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/cli/setup.ts">export function setupCli(): void {
+	process.title = APP_NAME;
+	process.env.PI_CODING_AGENT = "true";
+	process.env.AI_AGENT = "pi";
+	process.emitWarning = (() =&gt; {}) as typeof process.emitWarning;
+
+	// Configure undici before provider SDKs issue requests. Settings are applied
+	// once SettingsManager has loaded global/project configuration.
+	configureHttpDispatcher();
+}</pre>
 
 <ul>
-<li><strong><code>process.title = APP_NAME</code></strong>：把进程名设成 <code>pi</code>，这样 <code>ps</code> 里看到的是 <code>pi</code> 而不是 <code>node</code>。</li>
-<li><strong><code>process.env.PI_CODING_AGENT = "true"</code></strong>：打一个环境标记。子进程（比如工具启动的 shell）可以通过它知道自己跑在 pi 里。</li>
-<li><strong><code>process.emitWarning = () =&gt; {}</code></strong>：静默 Node 的警告输出。一个面向用户的 CLI 不应该被 DeprecationWarning 刷屏。</li>
-<li><strong><code>configureHttpDispatcher()</code></strong>：在任何提供商 SDK 发请求<strong>之前</strong>配置 undici（Node 的 HTTP 客户端）的全局 dispatcher——这是设置 HTTP 代理的地方。注释强调了时机：必须赶在第一个请求之前。</li>
+<li><strong><code>process.title = APP_NAME</code></strong>：把进程名设成 <code>pi</code>，<code>ps</code> 里看到的不是 <code>node</code>。</li>
+<li><strong>两个环境标记</strong>：<code>PI_CODING_AGENT=true</code> 和 <code>AI_AGENT=pi</code>。子进程（工具启动的 shell）靠它们知道自己跑在 pi 里。</li>
+<li><strong>静默 Node 警告</strong>：面向用户的 CLI 不该被 DeprecationWarning 刷屏。</li>
+<li><strong><code>configureHttpDispatcher()</code></strong>：在任何提供商 SDK 发请求<strong>之前</strong>配置 undici 的全局 dispatcher——HTTP 代理的设置点。注意注释：完整的代理设置要等 SettingsManager 加载完配置再应用一次，这里只是先占好位置。</li>
 </ul>
 
-<p>然后调用真正的引导函数 <code>main(process.argv.slice(2))</code>。入口 shim 与引导逻辑分离，让 <code>main</code> 可以被程序化调用（SDK 用户、测试、守护进程都可以直接调 <code>main</code> 或更底层的 <code>createAgentSession</code>），而不必经过这个 shim。</p>
+<p>然后调用真正的引导函数 <code>main(process.argv.slice(2))</code>。shim 与引导逻辑分离，意味着 <code>main</code> 可以被程序化调用（SDK 用户、测试都直接调它），不必经过这个文件。</p>
 
 <hr class="sep">
 
 <h2 id="bootstrap">main()：引导序列</h2>
 
-<p><code>main()</code>（<code>packages/coding-agent/src/main.ts</code>，约 918 行）是真正的引导。它的签名透露了一个扩展点：</p>
-
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/main.ts">export interface MainOptions {
-	extensionFactories?: InlineExtension[];
-}
-export async function main(args: string[], options?: MainOptions)</pre>
-
-<p><code>extensionFactories</code> 允许调用方注入内联扩展——内置的 llama.cpp 扩展就是通过这个机制加入的（第 14 章详述）。</p>
-
-<p>引导序列大致是这样的（按顺序）：</p>
+<p><code>main()</code>（<code>packages/coding-agent/src/main.ts</code>，1,098 行）是真正的引导。文件头的注释自我定位很准确：这个文件只负责<strong>解析 CLI 参数并翻译成 <code>createAgentSession()</code> 的选项</strong>——「The SDK does the heavy lifting.」</p>
 
 <figure class="fig">
   <div class="fig-box"><canvas data-fig="bootflow" data-w="820" data-h="1340"></canvas></div>
-  <figcaption>图 1：启动引导的完整决策链。从 <code>main(args)</code> 到按模式分发，三个决策点（子命令、版本/导出、help/模型列表）各带一条提前退出的旁路。</figcaption>
+  <figcaption>图 1：启动引导的决策链。子命令、版本/导出、help/模型列表各带一条提前退出的旁路；信任与服务装配被整体推迟进工厂闭包。</figcaption>
 </figure>
 
-<p>几个关键节点值得展开。</p>
+<p>开头几行就有两个 v1.x 的新动作：</p>
 
-<p><strong>子命令提前退出。</strong> <code>pi install/remove/update/list</code>（包管理）和 <code>pi auth print-api-key</code>（凭证打印）这些子命令在引导早期就被处理并退出——它们不需要完整的 Agent 会话。这避免了"只想看个版本号却要等整个会话装配"的浪费。</p>
-
-<p><strong><code>createRuntime</code> 工厂闭包。</strong> <code>main</code> 不直接创建会话，而是构建一个<strong>工厂闭包</strong> <code>createRuntime</code>，传给 <code>createAgentSessionRuntime</code>：</p>
-
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/main.ts">const createRuntime: CreateAgentSessionRuntimeFactory = async ({ ... }) =&gt; {
-	// 在这里解析项目信任、构建 services、创建 AgentSession
-	const trusted = await resolveProjectTrusted({ cwd, trustStore, trustOverride, defaultProjectTrust, extensionsResult, ... });
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/main.ts">export async function main(cliArgs: string[], options?: MainOptions) {
+	resetTimings();
+	// First, before anything reads the agent dir, and before subcommands are recognized...
+	const agentDirArg = applyAgentDirArg(cliArgs);
 	// ...
-};
-const runtime = await createAgentSessionRuntime(createRuntime, { ... });</pre>
+	const args = agentDirArg.args;
+	// Taken in every mode, before anything starts a child process: pi reports its own resume command...
+	const programResumeToken = takeProgramResumeToken();
+	// Commands and startup selectors can load user-authored themes before runtime creation.
+	setThemeJsonValidator(validateThemeJson);
+	const extensionFactories = [...builtInExtensions, ...(options?.extensionFactories ?? [])];
+	const offlineMode = args.includes("--offline") || isTruthyEnvFlag(process.env.PI_OFFLINE);</pre>
 
-<p>为什么是工厂而非直接创建？因为会话可能需要被<strong>重新创建</strong>——<code>/reload</code> 命令、切换会话、fork 都会触发重建。<code>AgentSessionRuntime</code> 这个宿主持有工厂，需要时调用它重新装配一个全新的会话。第 9 章会看到这个 runtime 宿主。</p>
+<ul>
+<li><strong><code>applyAgentDirArg</code></strong>：<code>--agent-dir</code> 必须在<strong>任何东西读 agent 目录之前</strong>生效——连子命令识别之前。注释解释了原因：模块加载时缓存的 <code>getAgentDir()</code> 值会无视这个 flag。</li>
+<li><strong><code>takeProgramResumeToken()</code></strong>：来自 pi-tui，处理 OSC 7577——终端「程序恢复」协议的令牌。注释说得很清楚：pi 要报告自己的 resume 命令，它启动的 shell、编辑器和扩展进程<strong>不许替换或注册</strong>之后以用户权限运行的恢复命令。一个安全细节，藏在启动序列第三行。</li>
+<li><strong>内置扩展合并</strong>：<code>builtInExtensions</code>（llama.cpp、codemode、tool-search、mcp——第 14、15、16 章的主角）与调用方注入的内联扩展拼成一个数组。注意后三个标了 <code>replaceable: true</code>：第三方扩展注册同名工具时会<strong>顶替</strong>内置的，而不是并存。</li>
+<li><strong>offline</strong>：<code>--offline</code> 或 <code>PI_OFFLINE</code> 环境变量，置位后连版本检查都跳过。</li>
+</ul>
 
-<p><strong>项目信任在引导期决策。</strong> <code>resolveProjectTrusted</code>（第 1 章提到的信任模型）在引导期被调用，决定要不要加载这个项目的扩展/skills/AGENTS.md。这个决策影响后续装配——不信任就跳过项目资源。</p>
+<p>接下来是一串<strong>提前退出</strong>的子命令处理，顺序有讲究：<code>pi auth login/logout/check/print-api-key…</code>（凭证管理）最先处理——它们不需要任何运行时；然后是包管理（<code>pi install/remove/update/list</code>）、<code>pi config</code>、以及 <code>pi mcp</code>（注意它用的是 <code>loadMcpCommand()</code> 动态 import——MCP 子命令的代码不进主启动路径）。这些命令共享一个原则：<strong>不需要完整会话的，绝不装配会话</strong>。</p>
+
+<p>再往后是 <code>parseArgs</code>、<code>--version</code>、<code>--export</code>（导出会话为 HTML 后退出），然后是模式解析（下一节）。中间还夹着数据迁移（<code>runMigrations</code>）和仅交互模式的首次设置向导。</p>
+
+<p>启动序列里还有一个贯穿性的新设计：<strong>诊断收集而非立即打印</strong>。引导全程把警告和错误攒进 <code>diagnostics</code> 数组，最后统一决定怎么呈现。原因写在注释里：交互模式下 runtime 会因 <code>/reload</code>、<code>/new</code>、<code>/resume</code>、<code>/fork</code> 反复重建，而那时 TUI 正在终端上画图——git 和 npm 的输出会 corrupt 屏幕（issue #11264）。所以交互模式下包管理的输出被<strong>捕获</strong>（<code>packageCommandOutput = "capture"</code>），安装进度改走 stderr 悄悄播报。</p>
 
 <hr class="sep">
 
 <h2 id="appmode">模式解析：resolveAppMode</h2>
 
-<p>引导的核心决策是"进哪种模式"。这个决策出奇地简单（<code>packages/coding-agent/src/main.ts</code>）：</p>
+<p>引导的核心决策是「进哪种模式」。这个决策出奇地简单（<code>src/main.ts</code>）：</p>
 
 <pre class="code" data-lang="ts" data-file="packages/coding-agent/src/main.ts">function resolveAppMode(parsed: Args, stdinIsTTY: boolean, stdoutIsTTY: boolean): AppMode {
 	if (parsed.mode === "rpc") {
@@ -119,7 +125,7 @@ const runtime = await createAgentSessionRuntime(createRuntime, { ... });</pre>
 <table>
 <thead><tr><th>模式</th><th>触发条件</th><th>用途</th></tr></thead>
 <tbody>
-<tr><td><code>rpc</code></td><td><code>--mode rpc</code></td><td>JSON-RPC over stdin/stdout，给 IDE/守护进程</td></tr>
+<tr><td><code>rpc</code></td><td><code>--mode rpc</code></td><td>JSON-RPC over stdin/stdout，给 IDE/编辑器</td></tr>
 <tr><td><code>json</code></td><td><code>--mode json</code></td><td>headless，把所有事件流式输出为 JSON 行</td></tr>
 <tr><td><code>print</code></td><td><code>--print</code>/<code>-p</code>，或 stdin/stdout 不是 TTY</td><td>headless，只输出最终文本</td></tr>
 <tr><td><code>interactive</code></td><td>默认（两个 TTY 都在）</td><td>完整的 TUI REPL</td></tr>
@@ -127,172 +133,196 @@ const runtime = await createAgentSessionRuntime(createRuntime, { ... });</pre>
 </table>
 </div>
 
-<p>注意第三个分支的精妙：<code>!stdinIsTTY || !stdoutIsTTY</code>。这意味着 <code>echo "fix the bug" | pi</code> 会<strong>自动降级</strong>到 print 模式——因为 stdin 被管道占用，不是交互式终端。同样，<code>pi &gt; out.txt</code> 也会降级。这是 Unix 哲学的体现：程序应该根据自己是否连接到终端来调整行为，让管道组合自然工作。<code>--print</code> 是显式强制，TTY 检测是隐式推断。</p>
+<p>注意第三个分支的精妙：<code>!stdinIsTTY || !stdoutIsTTY</code>。这意味着 <code>echo "fix the bug" | pi</code> 会<strong>自动降级</strong>到 print 模式——stdin 被管道占用，不是交互式终端。同样，<code>pi &gt; out.txt</code> 也会降级。这是 Unix 哲学的体现：程序根据自己是否连接到终端调整行为，让管道组合自然工作。而且降级是<strong>二次确认</strong>的：引导后段读到管道 stdin 有内容时，如果当前判定是 interactive，会再切回 print（<code>if (stdinContent !== undefined &amp;&amp; appMode === "interactive") appMode = "print"</code>）。</p>
 
-<p><code>toPrintOutputMode</code> 把 <code>json</code> 和 <code>print</code> 都归到 print 路径，只是输出格式不同（<code>json</code> vs <code>text</code>）：</p>
+<p><code>toPrintOutputMode</code> 把 <code>json</code> 和 <code>print</code> 归到同一条路径，只是输出格式不同：</p>
 
 <pre class="code" data-lang="ts">function toPrintOutputMode(appMode: AppMode): Exclude&lt;Mode, "rpc"&gt; {
 	return appMode === "json" ? "json" : "text";
 }</pre>
 
-<p>于是 <code>json</code> 和 <code>print</code> 共享 <code>runPrintMode</code> 实现，只是输出模式参数不同。RPC 则走完全独立的 <code>runRpcMode</code>。</p>
+<p>于是 <code>json</code> 和 <code>print</code> 共享 <code>runPrintMode</code> 实现，只是输出模式参数不同。RPC 走完全独立的 <code>runRpcMode</code>。四种模式的实现在 <code>src/modes/</code>：<code>interactive/</code>、<code>print-mode.ts</code>、<code>json-event.ts</code>、<code>rpc/</code>。</p>
 
 <hr class="sep">
 
 <h2 id="parseargs">参数解析：parseArgs</h2>
 
-<p><code>parseArgs</code>（<code>packages/coding-agent/src/cli/args.ts</code>）把命令行参数解析成一个 <code>Args</code> 对象。它的字段覆盖了产品的全部可配置面：</p>
+<p><code>parseArgs</code>（<code>src/cli/args.ts</code>，532 行）把命令行参数解析成一个 <code>Args</code> 对象。v1.x 的字段比老版本多了不少资源与模式控制面：</p>
 
 <pre class="code" data-lang="ts" data-file="packages/coding-agent/src/cli/args.ts">export interface Args {
-	provider?; model?; apiKey?;           // 模型选择
-	systemPrompt?; appendSystemPrompt?;    // 提示词定制
-	thinking?;                             // off|minimal|low|medium|high|xhigh|max
-	continue?; resume?;                    // 会话续接
+	provider?; model?; apiKey?;              // 模型选择
+	systemPrompt?; appendSystemPrompt?;      // 提示词定制
+	thinking?;                               // off|minimal|low|medium|high|xhigh|max
+	continue?; resume?;                      // 会话续接
 	help?; version?; mode?; name?;
-	noSession?; session?; sessionId?; fork?; sessionDir?; // 会话管理
-	models?;                               // Ctrl+P 循环的模型集
-	tools?; excludeTools?; noTools?; noBuiltinTools?; // 工具控制
-	extensions?; noExtensions?;            // 扩展控制
-	print?; export?; noSkills?; skills?;
-	promptTemplates?; themes?; noContextFiles?;
-	listModels?; offline?; alt?; verbose?;
-	projectTrustOverride?;                 // --approve / --no-approve
-	messages: string[];                    // 位置参数（提示词）
-	fileArgs: string[];                    // @file 参数
-	unknownFlags: Map&lt;string, boolean | string&gt;; // 未知 flag，留给扩展
+	noSession?; session?; sessionId?; fork?; sessionDir?;
+	models?;                                 // Ctrl+P 循环的模型集
+	tools?; excludeTools?; noTools?; noBuiltinTools?;  // 工具控制
+	extensions?; noExtensions?; noMcp?;      // 扩展控制
+	print?; export?;
+	noSkills?; skills?;
+	promptTemplates?; noPromptTemplates?;    // 提示词模板资源
+	themes?; useTheme?; noThemes?; noContextFiles?;  // 主题与上下文文件
+	listModels?; offline?; tuiMode?; verbose?;
+	projectTrustOverride?;                   // --approve / --no-approve
+	messages: string[];                      // 位置参数（提示词）
+	fileArgs: string[];                      // @file 参数
+	unknownFlags: Map&lt;string, boolean | string&gt;;  // 未知 flag，留给扩展
+	resumeFlags: string[];                   // OSC 7577 恢复时要重放的 flag
 	diagnostics: ...;
 }</pre>
 
 <p>几个设计值得注意。</p>
 
-<p><strong>工具与扩展的精细控制。</strong> <code>--tools</code>/<code>--exclude-tools</code>/<code>--no-tools</code>/<code>--no-builtin-tools</code> 提供了对工具集的精确控制——这是 Pi Agent "工具允许/拒绝清单取代逐工具审批"安全模型（第 1 章）的 CLI 表面。<code>--extensions</code>/<code>--no-extensions</code> 同理控制扩展加载。</p>
+<p><strong>每类资源都有开关。</strong> skills、prompt templates、themes、context files、MCP——每一类资源都有「禁用」flag（<code>--no-skills</code>、<code>--no-prompt-templates</code>、<code>--no-themes</code>、<code>--no-context-files</code>、<code>--no-mcp</code>）和「追加路径」flag。这是第 10 章「资源装配」的 CLI 表面：资源是可选挂载的，不是焊死的。</p>
 
-<p><strong><code>@file</code> 参数。</strong> <code>fileArgs</code> 收集 <code>@path/to/file</code> 形式的参数，由 <code>file-processor.ts</code> 处理——把文件内容附加到提示词。这是"把文件喂给 agent"的便捷语法。</p>
+<p><strong><code>--alt</code> 没了，<code>--tui-mode</code> 来了。</strong> 老版本的 <code>--alt</code>（紧凑显示模式）被 <code>--tui-mode regular|fullscreen</code> 取代，默认 fullscreen——终端 UI 的能力开关从「备选形态」变成了「正式设置」。</p>
 
-<p><strong><code>unknownFlags</code> 留给扩展。</strong> 任何 pi 自己不认识的 <code>--flag</code> 不会被报错，而是收集进 <code>unknownFlags</code>，传给扩展系统。扩展可以注册自己的 CLI flag（第 14 章），然后通过这个机制接收参数。这是核心 CLI 对扩展开放的方式——核心不拒绝未知 flag，而是把它们转交给可能认识它们的人。</p>
+<p><strong><code>resumeFlags</code> 与 OSC 7577 闭环。</strong> 注释说明：所有限制与资源类 flag（工具、扩展、skills、模板、主题、系统提示词、上下文文件、项目信任、scoped models）会按原样记录下来，等终端用恢复命令重启 pi 时<strong>原样重放</strong>。启动时记下的决策，恢复时不丢。</p>
 
-<p><code>printHelp</code> 生成的帮助文本会列出内置工具名（<code>read</code>、<code>bash</code>、<code>edit</code>、<code>write</code>、<code>grep</code>、<code>find</code>、<code>ls</code>）和所有 flag，并动态加入扩展注册的 flag。</p>
+<p><strong><code>unknownFlags</code> 留给扩展。</strong> 任何 pi 不认识的 <code>--flag</code> 不报错，收集进 <code>unknownFlags</code>，随 runtime 创建传给扩展系统，由 <code>applyExtensionFlagValues</code>（<code>src/core/agent-session-services.ts</code>）对照扩展注册的 flag 表校验——认识的填值，不认识的报「Unknown option」。核心 CLI 不拒绝未知 flag，而是把它们转交给可能认识它们的人。</p>
+
+<p><strong><code>@file</code> 参数。</strong> <code>fileArgs</code> 收集 <code>@path/to/file</code>，由 <code>file-processor.ts</code> 处理成初始消息的一部分。RPC 模式明确拒绝 <code>@file</code>（stdin 是协议通道）。</p>
+
+<hr class="sep">
+
+<h2 id="factory">心脏：<code>createRuntime</code> 工厂闭包</h2>
+
+<p>v1.x 启动流水线的心脏是一个<strong>工厂闭包</strong>。<code>main</code> 不直接创建会话，而是构建 <code>createRuntime</code>，交给宿主 <code>createAgentSessionRuntime</code>。工厂的类型签名（<code>src/core/agent-session-runtime.ts</code>）：</p>
+
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/agent-session-runtime.ts">export type CreateAgentSessionRuntimeFactory = (options: {
+	cwd: string;
+	agentDir: string;
+	sessionManager: SessionManager;
+	sessionStartEvent?: SessionStartEvent;
+	projectTrustContext?: ProjectTrustContext;
+}) =&gt; Promise&lt;CreateAgentSessionRuntimeResult&gt;;</pre>
+
+<p>为什么是工厂而非直接创建？宿主类的注释说了：<strong>会话替换方法（switch / new / fork / import）先拆掉当前 runtime，再用工厂创建下一个</strong>。<code>/reload</code>、<code>/new</code>、<code>/resume</code>、<code>/fork</code> 都会触发重建。把「怎么装配一个会话」封装成工厂，重建就成了「再调一次工厂」。</p>
+
+<p>工厂内部是三段式装配。第一段，<strong>服务</strong>——<code>createAgentSessionServices</code>（<code>src/core/agent-session-services.ts</code>）创建一个 cwd 绑定的服务束：</p>
+
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/agent-session-services.ts">export interface AgentSessionServices {
+	cwd: string;
+	agentDir: string;
+	modelRuntime: ModelRuntime;      // pi-ai 的模型运行时
+	settingsManager: SettingsManager;
+	resourceLoader: ResourceLoader;  // 扩展/skills/模板/主题/上下文文件
+	diagnostics: AgentSessionRuntimeDiagnostic[];
+}</pre>
+
+<p><code>createAgentSessionServices</code> 做的事：创建 <code>ModelRuntime</code>（带 auth.json / models.json 路径）、<code>SettingsManager</code>、<code>DefaultResourceLoader</code> 并 <code>reload()</code>；然后处理扩展的<strong>待注册项</strong>——扩展在加载期不能直接碰 ModelRuntime，只能把 provider 注册、native provider、virtual model 登记为 pending，由这里统一落地；最后 <code>modelRuntime.refresh({ allowNetwork: false })</code> 离线刷新模型目录，并校验扩展 flag。</p>
+
+<p>第二段，<strong>项目信任</strong>——这是 v1.x 与老版本差异最大的地方。老版本的信任决策在引导期一次性完成；现在它被<strong>推迟进工厂</strong>，作为 <code>resourceLoaderReloadOptions.resolveProjectTrust</code> 回调传给资源加载器：</p>
+
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/main.ts">						resolveProjectTrust: async ({ extensionsResult }) =&gt; {
+							const trusted = await resolveProjectTrusted({
+								cwd,
+								trustStore,
+								trustOverride: parsed.projectTrustOverride,
+								defaultProjectTrust: startupSettingsManager.getDefaultProjectTrust(),
+								extensionsResult,
+								projectTrustContext: ...,
+								onExtensionError: (message) =&gt; projectTrustDiagnostics.push(...),
+							});
+							projectTrustByCwd.set(cwd, trusted);
+							return trusted;
+						},</pre>
+
+<p>三个原因。其一，<strong>时机</strong>：信任决策依赖「加载扩展之后」的信息（<code>extensionsResult</code>），而扩展列表本身要等资源加载器跑完才知道。其二，<strong>多 cwd</strong>：<code>--session</code>/<code>--resume</code> 可能选中别的项目的会话，信任要按 cwd 缓存（<code>projectTrustByCwd</code>），runtime 重建时不重复弹窗。其三，<strong>重建</strong>：<code>/reload</code> 之后信任要重新问一次——工厂每次被调用都重新走这条路径。不信任就跳过项目资源（extensions、skills、AGENTS.md），这条铁律没变，变的是决策的位置。</p>
+
+<p>第三段，<strong>会话选项与创建</strong>：解析模型范围（<code>--models</code> 或设置里的启用模型，供 Ctrl+P 循环）、构建会话选项（<code>buildSessionOptions</code>：CLI 模型解析、thinking 级别、工具集控制、<code>--api-key</code> 运行时覆盖），最后 <code>createAgentSessionFromServices</code> 用这些服务真正创建 <code>AgentSession</code>（<code>src/core/sdk.ts</code> 的 <code>createAgentSession</code>，第 9 章的主角）。</p>
+
+<p>宿主拿到首个 runtime 后：<code>setCapabilityOverrides</code>（终端能力覆盖）、再次应用 HTTP 代理设置（这次带 idle timeout）、合并去重启动诊断——然后才轮到那些「后置」的提前退出点：</p>
+
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/main.ts">	if (parsed.help) {
+		writeDiagnosticsToStderr(startupDiagnostics);
+		const extensionFlags = resourceLoader
+			.getExtensions()
+			.extensions.flatMap((extension) =&gt; Array.from(extension.flags.values()));
+		printHelp(extensionFlags);
+		process.exit(0);
+	}</pre>
+
+<p>注意 <code>--help</code> 现在在 runtime 创建<strong>之后</strong>才处理——因为帮助文本要动态列出<strong>扩展注册的 flag</strong>，而这要先加载扩展。老版本里 help 是早期退出的；v1.x 为了让帮助文本诚实，付出了完整装配的代价。这是一个值得玩味的取舍：帮助信息的完整性 &gt; 打印帮助的启动速度。</p>
 
 <hr class="sep">
 
 <h2 id="dispatch">分发：三条路径</h2>
 
-<p>引导的最后一步是按模式分发（<code>packages/coding-agent/src/main.ts</code>）：</p>
+<p>引导的最后一步是按模式分发（<code>src/main.ts</code> 末尾）。分发前还有两个收尾动作：读管道 stdin（interactive 判定被推翻就降级 print）、<code>prepareInitialMessage</code>（处理 <code>@file</code> 与位置参数，组装初始消息）、<code>initTheme</code>。然后：</p>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/main.ts">if (appMode === "rpc") {
-	printTimings();
-	await runRpcMode(runtime);
-} else if (appMode === "interactive") {
-	const interactiveMode = new InteractiveMode(runtime, {
-		migratedProviders,
-		modelFallbackMessage,
-		autoTrustOnReloadCwd,
-		initialMessage,
-		initialImages,
-		initialMessages: parsed.messages,
-		verbose: parsed.verbose,
-		alt: parsed.alt,
-	});
-	// ... startupBenchmark 特判 ...
-	printTimings();
-	await interactiveMode.run();
-} else {
-	printTimings();
-	const exitCode = await runPrintMode(runtime, {
-		mode: toPrintOutputMode(appMode),
-		messages: parsed.messages,
-		initialMessage,
-		initialImages,
-	});
-	stopThemeWatcher();
-	restoreStdout();
-	if (exitCode !== 0) process.exitCode = exitCode;
-	return;
-}</pre>
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/main.ts">	if (appMode === "rpc") {
+		printTimings();
+		await runRpcMode(runtime);
+	} else if (appMode === "interactive") {
+		announcePackageInstalls = false;
+		const interactiveMode = new InteractiveMode(runtime, {
+			migratedProviders,
+			startupDiagnostics,
+			modelFallbackMessage: session.model ? undefined : modelFallbackMessage,
+			autoTrustOnReloadCwd,
+			initialMessage,
+			initialImages,
+			initialMessages: parsed.messages,
+			verbose: parsed.verbose,
+			tuiMode: parsed.tuiMode,
+			initialThemeSetting: parsed.useTheme,
+			programResumeToken,
+			programResumeFlags: parsed.resumeFlags,
+		});
+		// ... startupBenchmark 特判 ...
+		printTimings();
+		await interactiveMode.run();
+	} else {
+		printTimings();
+		const exitCode = await runPrintMode(runtime, {
+			mode: toPrintOutputMode(appMode),
+			messages: parsed.messages,
+			initialMessage,
+			initialImages,
+		});
+		stopThemeWatcher();
+		restoreStdout();
+		if (exitCode !== 0) {
+			process.exitCode = exitCode;
+		}
+		return;
+	}</pre>
 
-<p>三条路径共享同一个 <code>runtime</code>（<code>AgentSessionRuntime</code>），但消费方式完全不同：</p>
+<p>三条路径共享同一个 <code>runtime</code>（<code>AgentSessionRuntime</code> 宿主），但消费方式完全不同：</p>
 
 <ul>
-<li><strong><code>runRpcMode(runtime)</code></strong>：进入一个 JSON-RPC 循环，从 stdin 读命令、往 stdout 写响应/事件，直到对端关闭。它不渲染任何 UI——它是给机器（IDE、守护进程）用的。</li>
-<li><strong><code>new InteractiveMode(runtime).run()</code></strong>：构建一个 <code>pi-tui</code> 的 TUI，进入交互式 REPL。这是给人用的。</li>
-<li><strong><code>runPrintMode(runtime, ...)</code></strong>：跑一轮（或几轮）对话，把最终文本或 JSON 事件流写到 stdout，然后退出，返回 exit code。这是给脚本和管道用的。</li>
+<li><strong><code>runRpcMode(runtime)</code></strong>：JSON-RPC 循环，从 stdin 读命令、往 stdout 写响应/事件，直到对端关闭。不渲染任何 UI——给机器用的。RPC 模式还在分发前后台刷新模型目录（15 秒超时的 fire-and-forget）。</li>
+<li><strong><code>new InteractiveMode(runtime, ...).run()</code></strong>：构建 pi-tui 的 TUI，进入交互式 REPL。注意它接手的东西变多了：启动诊断、OSC 7577 令牌与恢复 flag、主题设置、迁移提示——都是引导期攒下来、只有交互模式才消费的数据。</li>
+<li><strong><code>runPrintMode(runtime, ...)</code></strong>：跑完对话，把最终文本或 JSON 事件流写到 stdout，退出并返回 exit code。给脚本和管道用的。print 路径还有 <code>takeOverStdout</code>/<code>restoreStdout</code> 的输出守卫——headless 模式下 stdout 是协议通道，任何库往 stdout 乱写都会破坏输出。</li>
 </ul>
 
-<p>注意 <code>printTimings()</code> 在每条路径前都被调用——如果设置了 <code>PI_STARTUP_BENCHMARK</code>，它会打印启动各阶段的耗时。Pi Agent 对启动速度的重视，体现在这种随时可开的性能 instrumentation 上。</p>
-
-<p>还有一个 <code>startupBenchmark</code> 特判：交互模式下如果设置了启动基准测试，会 <code>init()</code> TUI、等 150ms 让 stdin 处理器消费终端查询的回复（Kitty 键盘协议、设备属性、cell size——第 13 章详述），然后立即 <code>stop()</code> 并退出。这是用来精确测量"从启动到 TUI 就绪"的耗时的。</p>
-
-<hr class="sep">
-
-<h2 id="assembly">装配的枢纽：createAgentSession</h2>
-
-<p>无论哪种模式，最终都需要一个 <code>AgentSession</code>。它的创建在 <code>packages/coding-agent/src/core/sdk.ts</code> 的 <code>createAgentSession</code>：</p>
-
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/sdk.ts">export interface CreateAgentSessionOptions {
-	model?; thinkingLevel?; tools?; excludeTools?; noTools?; customTools?;
-	cwd?; agentDir?; resourceLoader?; settingsManager?; sessionManager?; modelRuntime?;
-	// ...
-}
-export interface CreateAgentSessionResult {
-	session: AgentSession;
-	extensionsResult: LoadExtensionsResult;
-	modelFallbackMessage?: string;
-}
-export async function createAgentSession(options: CreateAgentSessionOptions = {}): Promise&lt;CreateAgentSessionResult&gt;</pre>
-
-<p>这个函数是三个包相遇的枢纽。它解析 cwd/agentDir，创建 <code>ModelRuntime</code>（来自 <code>pi-ai</code>）、<code>SettingsManager</code>、<code>SessionManager</code>、<code>DefaultResourceLoader</code>，解析初始模型和 thinking 级别，计算激活工具集，然后实例化核心 <code>Agent</code>：</p>
-
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/sdk.ts">agent = new Agent({
-	initialState: { systemPrompt: "", model, thinkingLevel, tools: [] },
-	convertToLlm: convertToLlmWithBlockImages,
-	streamFn: async (model, context, options) =&gt; {
-		const providerRetrySettings = settingsManager.getProviderRetrySettings();
-		// ... 解析超时、重试设置 ...
-		return modelRuntime.streamSimple(model, context, {
-			...options,
-			timeoutMs,
-			maxRetries: options?.maxRetries ?? providerRetrySettings.maxRetries,
-			maxRetryDelayMs: options?.maxRetryDelayMs ?? providerRetrySettings.maxRetryDelayMs,
-			transformHeaders: async (requestHeaders) =&gt; {
-				const headers = mergeProviderAttributionHeaders(model, settingsManager, options?.sessionId, requestHeaders);
-				return headerRunner?.hasHandlers("before_provider_headers")
-					? headerRunner.emitBeforeProviderHeaders(headers ?? {})
-					: (headers ?? {});
-			},
-		});
-	},
-	// onPayload / onResponse / transformContext / 扩展 hook ...
-});</pre>
-
-<p>看这个 <code>streamFn</code>：它是一个闭包，把核心 <code>Agent</code> 的 <code>StreamFn</code> 槽位接到 <code>pi-ai</code> 的 <code>modelRuntime.streamSimple</code>。但它不是简单转发——它在中间注入了<strong>设置</strong>（从 <code>SettingsManager</code> 读超时、重试策略）和<strong>扩展 hook</strong>（<code>transformHeaders</code> 触发扩展的 <code>before_provider_headers</code> 事件）。这就是产品层"坐在核心 Agent 上自建编排"（第 6 章）的具体体现：核心只认识一个 <code>streamFn</code>，产品层在这个槽位里塞进了设置管理和扩展系统。</p>
-
-<p><code>convertToLlmWithBlockImages</code> 则是消息桥的产品版——它在 <code>convertToLlm</code> 基础上，根据 <code>settingsManager.getBlockImages()</code> 动态决定是否把图片替换成 "Image reading is disabled." 占位文本。注意注释："Check setting dynamically so mid-session changes take effect"——设置是每次调用动态读的，所以运行中途改设置也能生效。</p>
-
-<p><code>Agent</code> 创建后，被包装进 <code>AgentSession</code>（第 9 章的主角）。<code>createAgentSession</code> 返回 <code>{ session, extensionsResult, modelFallbackMessage }</code>——<code>extensionsResult</code> 是扩展加载的结果，<code>modelFallbackMessage</code> 是"你请求的模型不可用，回退到了另一个"的提示。</p>
+<p><code>printTimings()</code> 在每条路径前都被调用——设置了 <code>PI_STARTUP_BENCHMARK</code> 时打印各阶段耗时。还有一个 benchmark 特判：交互模式下如果设置了该变量，会 <code>init()</code> TUI、等 150ms 让 stdin 处理器消费终端查询的回复（Kitty 键盘协议、设备属性、cell size——第 13 章详述），然后立即 <code>stop()</code> 退出。精确测量「从启动到 TUI 就绪」。</p>
 
 <hr class="sep">
 
 <h2 id="practice">实践应用</h2>
 
-<p>Pi Agent 的启动流水线为"如何设计一个 CLI 产品的启动"提供了四条可迁移的模式。</p>
+<p>Pi 的启动流水线为「如何设计一个 CLI 产品的启动」提供了四条可迁移的模式。</p>
 
-<p><strong>入口 shim 与引导逻辑分离。</strong> <code>cli.ts</code> 只做进程级设置（title、env、HTTP dispatcher）然后调 <code>main</code>；引导逻辑在 <code>main</code> 里，可被程序化调用。它解决的问题是：CLI 入口和可复用逻辑耦合，导致 SDK 用户和测试无法绕过 shim。分离后，同一个 <code>main</code>/<code>createAgentSession</code> 能服务 CLI、SDK、守护进程。</p>
+<p><strong>入口 shim 与引导逻辑分离。</strong> <code>cli.ts</code> 只做进程级设置（title、env、HTTP dispatcher）然后调 <code>main</code>；引导逻辑可被程序化调用。它解决的问题是：CLI 入口和可复用逻辑耦合，SDK 用户和测试无法绕过 shim。分离后，同一个 <code>main</code>/<code>createAgentSession</code> 能服务 CLI、SDK、嵌入场景。</p>
 
-<p><strong>用 TTY 检测让模式自动降级。</strong> <code>!stdinIsTTY || !stdoutIsTTY</code> 自动切到 headless 模式，让管道组合自然工作。它解决的问题是：用户必须记住加 <code>--print</code> 才能在脚本里用。当程序根据自己是否连接终端自动调整，<code>echo ... | pi</code> 和 <code>pi | grep ...</code> 就"刚好能用"——这是 Unix 可组合性的精髓。</p>
+<p><strong>用 TTY 检测让模式自动降级。</strong> <code>!stdinIsTTY || !stdoutIsTTY</code> 自动切到 headless 模式，且读到管道内容后二次确认降级。它解决的问题是：用户必须记住加 <code>--print</code> 才能在脚本里用。程序根据是否连接终端自动调整，<code>echo ... | pi</code> 就「刚好能用」——Unix 可组合性的精髓。</p>
 
-<p><strong>用工厂闭包延迟并支持重建。</strong> <code>main</code> 不直接建会话，而是传一个 <code>createRuntime</code> 工厂给 runtime 宿主，需要时重建。它解决的问题是：会话需要被重新创建（reload、切换、fork），但创建逻辑散落各处。把创建封装成工厂，重建就成了"再调一次工厂"。</p>
+<p><strong>用工厂闭包延迟并支持重建。</strong> <code>main</code> 不直接建会话，而是传 <code>createRuntime</code> 工厂给宿主；信任决策、服务创建、会话选项全部推迟进工厂。它解决的问题是：会话需要被反复重建（reload、切换、fork），信任决策又依赖加载结果。封装成工厂后，重建是「再调一次」，延迟决策是「回调注入」。</p>
 
-<p><strong>对未知输入开放，转交给能处理的人。</strong> 核心 CLI 不拒绝未知 <code>--flag</code>，而是收集进 <code>unknownFlags</code> 传给扩展。它解决的问题是：核心 CLI 被迫认识所有扩展的参数，或扩展无法拥有自己的参数。当核心把未知输入转交出去，扩展就能拥有自己的 CLI 表面，而核心保持稳定。</p>
+<p><strong>对未知输入开放，转交给能处理的人。</strong> 核心 CLI 不拒绝未知 <code>--flag</code>，收集进 <code>unknownFlags</code> 交给扩展校验。它解决的问题是：核心被迫认识所有扩展参数，或扩展无法拥有自己的 CLI 表面。转交之后，扩展拥有自己的 flag，核心保持稳定。</p>
 
 <hr class="sep">
 
 <h2 id="summary">总结</h2>
 
-<p><code>pi</code> 命令的启动是一条精心设计的流水线：<code>cli.ts</code> 做进程级设置后调用 <code>main</code>；<code>main</code> 合并扩展、解析参数、用 <code>resolveAppMode</code>（结合显式 flag 和 TTY 检测）决定进哪种模式、在引导期做项目信任决策、构建 <code>createRuntime</code> 工厂、创建 <code>AgentSessionRuntime</code> 宿主，最后分发到 <code>runRpcMode</code>/<code>InteractiveMode</code>/<code>runPrintMode</code> 三条路径。三条路径共享同一个 runtime，但消费方式各异——给机器、给人、给脚本。而 <code>createAgentSession</code> 是三个包相遇的枢纽，它把核心 <code>Agent</code> 的 <code>streamFn</code> 槽位接到 <code>pi-ai</code>，并在中间注入设置管理与扩展 hook。</p>
+<p><code>pi</code> 命令的启动是一条精心设计的流水线：六行的 <code>cli.ts</code> 调 <code>setupCli</code> 做进程级设置，然后进入 1,098 行的 <code>main</code>；<code>main</code> 处理 <code>--agent-dir</code> 与 OSC 7577、合并内置扩展、让 auth/package/config/mcp 等子命令提前退出、用 <code>resolveAppMode</code>（显式 flag + TTY 检测 + 管道二次确认）决定模式、通过 <code>createSessionManager</code> 解析会话、构建 <code>createRuntime</code> 工厂（服务装配与项目信任全部推迟其中）、创建 <code>AgentSessionRuntime</code> 宿主，最后分发到 <code>runRpcMode</code> / <code>InteractiveMode</code> / <code>runPrintMode</code> 三条路径——四种模式，三种入口。</p>
 
-<p>启动流水线的所有设计——子命令提前退出、惰性加载、TTY 自动降级、startup benchmark——都指向同一个执念：快，且不加载用不到的东西。</p>
+<p>整条流水线的设计动作可以压缩成一个词：<strong>推迟</strong>。子命令不装会话，信任决策等扩展加载完，help 文本等扩展 flag 注册完，诊断打印等 TUI 让出屏幕——每一步都把「现在还不需要的事」推到真正需要它的时刻。启动流水线的所有设计都指向同一个执念：快，且不加载用不到的东西。</p>
 
-<p>下一章，我们深入三条路径共享的那个枢纽对象 <code>AgentSession</code>——这个 3,333 行的中央编排器如何驱动一轮对话。</p>
+<p>分发出去的三条路径共享同一个宿主对象。下一章，我们打开这个宿主里最重要的一员——<code>AgentSession</code>，这个 4,616 行的中央编排器如何驱动一轮对话。</p>
 
 <div id="pb-nav-holder"></div>
 </article>
@@ -302,46 +332,40 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 <script src="common.js?v=__CACHE_BUST__"></script>
 <script>
 PB.fig("bootflow", function (d) {
-  d.box({ id: "A", x: 180, y: 40, w: 300, h: 50, title: "main(args)", tone: "accent", titleSize: 13 });
-  d.box({ id: "B", x: 180, y: 116, w: 300, h: 50, title: "合并 builtInExtensions + 内联扩展", tone: "teal", titleSize: 12.5 });
-  d.box({ id: "C", x: 180, y: 192, w: 300, h: 50, title: "检测 offline 模式", tone: "teal", titleSize: 12.5 });
-  d.box({ id: "D", x: 180, y: 268, w: 300, h: 50, title: "创建引导 SettingsManager", lines: ["应用 HTTP 代理"], tone: "teal", titleSize: 12.5 });
-  d.box({ id: "E", x: 180, y: 344, w: 300, h: 50, title: "包管理 / auth 子命令?", tone: "gold", titleSize: 12.5 });
-  d.box({ id: "E1", x: 560, y: 344, w: 230, h: 50, title: "处理后提前退出", tone: "slate", titleSize: 12.5 });
-  d.box({ id: "F", x: 180, y: 420, w: 300, h: 50, title: "parseArgs(args)", tone: "teal", titleSize: 12.5 });
-  d.box({ id: "G", x: 180, y: 496, w: 300, h: 50, title: "--version / --export?", tone: "gold", titleSize: 12.5 });
-  d.box({ id: "G1", x: 560, y: 496, w: 230, h: 50, title: "处理后退出", tone: "slate", titleSize: 12.5 });
-  d.box({ id: "H", x: 180, y: 572, w: 300, h: 50, title: "resolveAppMode", lines: ["决定运行模式"], tone: "teal", titleSize: 12.5 });
-  d.box({ id: "I", x: 180, y: 648, w: 300, h: 50, title: "运行迁移", tone: "teal", titleSize: 12.5 });
-  d.box({ id: "J", x: 180, y: 724, w: 300, h: 50, title: "首次设置（仅交互）", tone: "teal", titleSize: 12.5 });
-  d.box({ id: "K", x: 180, y: 800, w: 300, h: 50, title: "createSessionManager", tone: "teal", titleSize: 12.5 });
-  d.box({ id: "L", x: 180, y: 876, w: 300, h: 50, title: "resolveProjectTrusted", lines: ["项目信任决策"], tone: "teal", titleSize: 12.5 });
-  d.box({ id: "M", x: 180, y: 952, w: 300, h: 50, title: "构建 createRuntime 工厂闭包", tone: "teal", titleSize: 12.5 });
-  d.box({ id: "N", x: 180, y: 1028, w: 300, h: 50, title: "createAgentSessionRuntime", tone: "teal", titleSize: 12.5 });
-  d.box({ id: "O", x: 180, y: 1104, w: 300, h: 50, title: "--help / --list-models?", tone: "gold", titleSize: 12.5 });
-  d.box({ id: "O1", x: 560, y: 1104, w: 230, h: 50, title: "打印后退出", tone: "slate", titleSize: 12.5 });
-  d.box({ id: "P", x: 180, y: 1180, w: 300, h: 50, title: "读取管道 stdin", lines: ["准备初始消息 / initTheme"], tone: "violet", titleSize: 12.5 });
-  d.box({ id: "Q", x: 180, y: 1256, w: 300, h: 50, title: "按模式分发", tone: "accent", titleSize: 13 });
+  d.box({ id: "A", x: 150, y: 40, w: 330, h: 50, title: "main(cliArgs)", tone: "accent", titleSize: 13 });
+  d.box({ id: "B", x: 150, y: 130, w: 330, h: 50, title: "applyAgentDirArg + takeProgramResumeToken", tone: "teal", titleSize: 12 });
+  d.box({ id: "C", x: 150, y: 220, w: 330, h: 50, title: "合并 builtInExtensions + 内联扩展", lines: ["检测 --offline"], tone: "teal", titleSize: 12.5 });
+  d.box({ id: "D", x: 150, y: 310, w: 330, h: 50, title: "auth · package · config · mcp 子命令?", tone: "gold", titleSize: 12.5 });
+  d.box({ id: "D1", x: 560, y: 310, w: 230, h: 50, title: "处理后提前退出", tone: "slate", titleSize: 12.5 });
+  d.box({ id: "E", x: 150, y: 400, w: 330, h: 50, title: "parseArgs(args)", tone: "teal", titleSize: 12.5 });
+  d.box({ id: "F", x: 150, y: 490, w: 330, h: 50, title: "--version / --export?", tone: "gold", titleSize: 12.5 });
+  d.box({ id: "F1", x: 560, y: 490, w: 230, h: 50, title: "处理后退出", tone: "slate", titleSize: 12.5 });
+  d.box({ id: "G", x: 150, y: 580, w: 330, h: 50, title: "resolveAppMode", lines: ["决定运行模式 + takeOverStdout"], tone: "teal", titleSize: 12.5 });
+  d.box({ id: "H", x: 150, y: 670, w: 330, h: 50, title: "runMigrations · 首次设置（仅交互）", tone: "teal", titleSize: 12.5 });
+  d.box({ id: "I", x: 150, y: 760, w: 330, h: 50, title: "createSessionManager", lines: ["会话解析：--fork / --resume / --continue"], tone: "teal", titleSize: 12.5 });
+  d.box({ id: "J", x: 150, y: 850, w: 330, h: 50, title: "构建 createRuntime 工厂闭包", lines: ["信任与服务装配推迟其中"], tone: "violet", titleSize: 12.5 });
+  d.box({ id: "K", x: 150, y: 940, w: 330, h: 50, title: "createAgentSessionRuntime", tone: "teal", titleSize: 12.5 });
+  d.box({ id: "L", x: 150, y: 1030, w: 330, h: 50, title: "--help / --list-models?", tone: "gold", titleSize: 12.5 });
+  d.box({ id: "L1", x: 560, y: 1030, w: 230, h: 50, title: "打印后退出", tone: "slate", titleSize: 12.5 });
+  d.box({ id: "M", x: 150, y: 1120, w: 330, h: 50, title: "读管道 stdin · 初始消息 · initTheme", tone: "teal", titleSize: 12 });
+  d.box({ id: "N", x: 150, y: 1210, w: 330, h: 50, title: "按模式分发", tone: "accent", titleSize: 13 });
 
   d.arrow("A", "B", { from: "bottom", to: "top" });
   d.arrow("B", "C", { from: "bottom", to: "top" });
   d.arrow("C", "D", { from: "bottom", to: "top" });
-  d.arrow("D", "E", { from: "bottom", to: "top" });
-  d.arrow("E", "E1", { from: "right", to: "left", label: "是" });
-  d.arrow("E", "F", { from: "bottom", to: "top", label: "否", labelDy: 0 });
-  d.arrow("F", "G", { from: "bottom", to: "top" });
-  d.arrow("G", "G1", { from: "right", to: "left", label: "是" });
-  d.arrow("G", "H", { from: "bottom", to: "top", label: "否", labelDy: 0 });
+  d.arrow("D", "D1", { from: "right", to: "left", label: "是" });
+  d.arrow("D", "E", { from: "bottom", to: "top", label: "否", labelDy: 0 });
+  d.arrow("E", "F", { from: "bottom", to: "top" });
+  d.arrow("F", "F1", { from: "right", to: "left", label: "是" });
+  d.arrow("F", "G", { from: "bottom", to: "top", label: "否", labelDy: 0 });
+  d.arrow("G", "H", { from: "bottom", to: "top" });
   d.arrow("H", "I", { from: "bottom", to: "top" });
   d.arrow("I", "J", { from: "bottom", to: "top" });
   d.arrow("J", "K", { from: "bottom", to: "top" });
   d.arrow("K", "L", { from: "bottom", to: "top" });
-  d.arrow("L", "M", { from: "bottom", to: "top" });
+  d.arrow("L", "L1", { from: "right", to: "left", label: "是" });
+  d.arrow("L", "M", { from: "bottom", to: "top", label: "否", labelDy: 0 });
   d.arrow("M", "N", { from: "bottom", to: "top" });
-  d.arrow("N", "O", { from: "bottom", to: "top" });
-  d.arrow("O", "O1", { from: "right", to: "left", label: "是" });
-  d.arrow("O", "P", { from: "bottom", to: "top", label: "否", labelDy: 0 });
-  d.arrow("P", "Q", { from: "bottom", to: "top" });
 });
 </script>
 </body>

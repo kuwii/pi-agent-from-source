@@ -15,56 +15,93 @@
 <header class="chapter-head">
   <p class="chapter-kicker">第四部分 · 编码 Agent 产品</p>
   <h1>第 9 章：AgentSession——中央编排器</h1>
-  <p class="chapter-sub">产品层的心脏：一行输入如何经过扩展拦截、skill 展开、排队与校验，才被交给核心循环</p>
+  <p class="chapter-sub">产品层的心脏：一行输入如何经过扩展拦截、skill 展开、排队与校验，才被交给核心循环；一轮失败又如何被重试、压缩、续跑接力救回</p>
 </header>
 
 <h2 id="heart">产品层的心脏</h2>
 
-<p>第 8 章我们看到，三种运行模式共享同一个 <code>runtime</code>。这个 runtime 的核心是一个对象：<code>AgentSession</code>（<code>packages/coding-agent/src/core/agent-session.ts</code>，3,333 行）。它是产品层的心脏——所有模式都通过它驱动对话，所有产品级的关注点都在它这里汇聚。</p>
+<p>第 8 章我们看到，四种运行模式共享同一个 <code>runtime</code>。这个 runtime 的核心是一个对象：<code>AgentSession</code>（<code>packages/coding-agent/src/core/agent-session.ts</code>，<strong>4,616 行</strong>）。它是产品层的心脏——文件头注释自报家门：这个类被所有运行模式共享，封装了 agent 状态访问、带自动持久化的事件订阅、模型与 thinking 管理、压缩、bash 执行、会话切换与分支。「模式使用这个类，并在上面加自己的 I/O 层。」</p>
 
-<p>回忆第 6 章的关键结论：产品层没有用 <code>pi-agent-core</code> 的 <code>AgentHarness</code>，而是自建了编排。<code>AgentSession</code> 就是那个自建的编排器。它坐在核心 <code>Agent</code> 之上，把第 3 章那条纯净的 <code>AgentEvent</code> 流，翻译成一个丰富得多的产品级事件流；把"用户敲了一行字"这个动作，展开成一连串产品逻辑——扩展拦截、skill 展开、模板替换、模型校验、认证检查、压缩判断。</p>
+<p>回忆第 6 章的关键结论：产品层没有用 <code>pi-agent-core</code> 的 <code>AgentHarness</code>（它已被删除），而是自建了编排。<code>AgentSession</code> 就是那个自建的编排器。它坐在核心 <code>Agent</code> 之上，把第 3 章那条纯净的 <code>AgentEvent</code> 流翻译成一个丰富得多的产品级事件流；把「用户敲了一行字」展开成一连串产品逻辑——扩展拦截、skill 展开、模板替换、模型校验、认证检查、压缩判断。</p>
 
-<p>本章拆解这个编排器。读完你会理解：为什么说"最小化核心"不等于"产品也简单"——核心可以很小，但一个完整的 CLI 产品该处理的事情一件不少，只是它们都被放在了核心之外。</p>
+<p>而且 v1.x 的 <code>AgentSession</code> 比老版本多了一重身份：它不再只是「翻译器 + 漏斗」，还是<strong>外层循环的宿主</strong>。核心 <code>Agent</code> 跑完一轮就交还控制权；重试、压缩恢复、队列续跑这些「一轮之后怎么办」的决策，全在 <code>AgentSession</code> 手里。本章就沿着这条线拆解它。</p>
 
 <hr class="sep">
 
 <h2 id="wraps">它包裹了什么</h2>
 
-<p><code>AgentSession</code> 由一个 <code>AgentSessionConfig</code> 构建（<code>packages/coding-agent/src/core/agent-session.ts</code>）：</p>
+<p><code>AgentSession</code> 由 <code>AgentSessionConfig</code> 构建。v1.x 的配置清单比老版本长了一截，多出来的字段几乎每个都是新故事：</p>
 
 <pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/agent-session.ts">export interface AgentSessionConfig {
-	agent: Agent;                  // 核心 Agent（第 5 章）
-	sessionManager: SessionManager; // JSONL 会话持久化（第 5 章）
-	settingsManager: SettingsManager; // 设置
+	agent: Agent;                    // 核心 Agent（第 3 章）
+	sessionManager: SessionManager;  // 会话树持久化（第 5 章）
+	settingsManager: SettingsManager;
 	cwd: string;
-	scopedModels?: Array&lt;{ model: Model&lt;any&gt;; thinkingLevel?: ThinkingLevel }&gt;; // Ctrl+P 循环的模型
-	resourceLoader: ResourceLoader; // 扩展/skills/模板/主题/上下文文件
-	customTools?: ToolDefinition[]; // SDK 注册的自定义工具
-	modelRuntime: ModelRuntime;     // pi-ai 的模型运行时
-	// ...
+	scopedModels?: Array&lt;{ model: Model&lt;any&gt;; thinkingLevel?: ThinkingLevel }&gt;; // Ctrl+P 循环
+	resourceLoader: ResourceLoader;  // 扩展/skills/模板/主题/上下文文件
+	customTools?: ToolDefinition[];
+	modelRuntime: ModelRuntime;      // pi-ai 的模型运行时
+	cacheWarmer?: ...;               // 保持上一个请求的 prompt cache 温热（第 2 章）
+	initialActiveToolNames?: string[];
+	usesDefaultTools?: boolean;
+	defaultToolModifiers?: string[]; // --tools 的 +name/-name 修饰
+	allowedToolNames?: string[];     // 工具曝光白名单（含 MCP 曝光模型，第 15 章）
+	excludedToolNames?: string[];
+	baseToolsOverride?: Record&lt;string, AgentTool&gt;;
+	extensionRunnerRef?: { current?: ExtensionRunner };
+	sessionStartEvent?: SessionStartEvent;
 }</pre>
 
-<p>看这个配置清单，就能看出 <code>AgentSession</code> 的"汇聚"角色：它持有核心 <code>Agent</code>、会话管理、设置、模型运行时、资源加载器、自定义工具。这些来自不同包、不同子系统的组件，在 <code>AgentSession</code> 这里被组装成一个可用的产品。</p>
+<p>注意 <code>allowedToolNames</code> 的注释：一个非空且不含 <code>mcp__</code> 条目的白名单，依然会让 MCP 工具为 codemode 和 tool_search 保持注册——「只有 tool_search 能声明它们」。工具曝光模型（第 4 章、第 15 章）在配置层面就留了口子。</p>
 
-<p>构造时，<code>AgentSession</code> 订阅核心 <code>Agent</code> 的事件流：</p>
+<p>核心的 <code>Agent</code> 在哪创建？<code>src/core/sdk.ts</code> 的 <code>createAgentSession</code>。看它给 <code>Agent</code> 塞了哪些槽位：</p>
 
-<pre class="code" data-lang="ts">this._unsubscribeAgent = this.agent.subscribe(this._handleAgentEvent);</pre>
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/sdk.ts">	const agent = new Agent({
+		initialState: {
+			systemPrompt: "",
+			model,
+			thinkingLevel,
+			tools: [],
+			messages: existingSession.messages,
+		},
+		convertToLlm: convertToLlmWithBlockImages,
+		streamFn: async (model, context, options) =&gt; {
+			const requestOptions = buildRequestOptions(options);
+			// 只有会话请求才替换缓存条目，压缩/摘要用自己的路由 id
+			if (options?.sessionId === sessionManager.getSessionId()) {
+				cacheWarmer.start({ model, context, options: requestOptions }, cacheContextIsCurrent(model));
+			}
+			return modelRuntime.streamSimple(model, context, requestOptions);
+		},
+		onPayload: transformProviderPayload,
+		onResponse: handleProviderResponse,
+		onProviderStreamEvent: handleProviderStreamEvent,
+		sessionId: sessionManager.getSessionId(),
+		transformContext: async (messages) =&gt; {
+			const runner = extensionRunnerRef.current;
+			if (!runner) return messages;
+			return runner.emitContext(messages);
+		},
+		steeringMode: settingsManager.getSteeringMode(),
+		followUpMode: settingsManager.getFollowUpMode(),
+		// ... transport、thinkingBudgets、maxRetryDelayMs ...
+	});</pre>
 
-<p>这是两层事件系统的连接点。核心 <code>Agent</code> 发出 <code>AgentEvent</code>（第 3 章的 10 种），<code>AgentSession._handleAgentEvent</code> 接收它们、做产品级处理（持久化、状态更新），再翻译成 <code>AgentSessionEvent</code> 分发给模式的订阅者。</p>
+<p>这就是第 6 章说的「产品坐在核心之上」的具体形态：核心 <code>Agent</code> 只认识几个函数槽位，产品层在每个槽位里塞进了自己的世界——<code>streamFn</code> 槽位里是 pi-ai 的 <code>modelRuntime</code> 加缓存预热；<code>transformContext</code> 槽位里是扩展系统的 <code>context</code> 钩子；steering/followUp 模式从设置里读。<strong>核心不知道缓存预热存在，不知道扩展存在</strong>——它只是调用被注入的函数。</p>
 
 <hr class="sep">
 
 <h2 id="events"><code>AgentSessionEvent</code>：更丰富的词汇</h2>
 
-<p>核心 <code>AgentEvent</code> 只有 10 种事件，足够描述"循环在做什么"。但产品需要更多——压缩开始了、重试调度了、会话改名了、thinking 级别变了。<code>AgentSessionEvent</code>（<code>packages/coding-agent/src/core/agent-session.ts</code>）在 <code>AgentEvent</code> 基础上扩展出这些产品级事件：</p>
+<p>核心 <code>AgentEvent</code> 只有 10 种事件，足够描述「循环在做什么」。产品需要更多——压缩开始了、重试调度了、会话改名了、thinking 级别变了。<code>AgentSessionEvent</code> 在 <code>AgentEvent</code> 基础上扩展：</p>
 
 <pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/agent-session.ts">export type AgentSessionEvent =
-	// 继承核心的大部分事件
-	| Exclude&lt;AgentEvent, { type: "agent_end" }&gt;
+	// 核心事件透传；工具执行事件额外携带 parentToolCallId（codemode 嵌套调用，第 16 章）
+	| WithParentToolCallId&lt;Exclude&lt;AgentEvent, { type: "agent_end" }&gt;&gt;
 	// agent_end 被增强：多了 willRetry
 	| { type: "agent_end"; messages: AgentMessage[]; willRetry: boolean }
 	// 产品级事件：
-	| { type: "agent_settled" }
+	| { type: "agent_settled"; aborted: boolean }
 	| { type: "queue_update"; steering: readonly string[]; followUp: readonly string[] }
 	| { type: "compaction_start"; reason: "manual" | "threshold" | "overflow" }
 	| { type: "compaction_end"; reason: ...; result: CompactionResult | undefined; aborted: boolean; willRetry: boolean; errorMessage?: string }
@@ -73,189 +110,164 @@
 	| { type: "thinking_level_changed"; level: ThinkingLevel }
 	| { type: "auto_retry_start"; attempt: number; maxAttempts: number; delayMs: number; errorMessage: string }
 	| { type: "auto_retry_end"; success: boolean; attempt: number; finalError?: string }
-	| { type: "summarization_retry_scheduled"; ... }
+	| { type: "summarization_retry_scheduled"; attempt: number; maxAttempts: number; delayMs: number; errorMessage: string }
+	| { type: "summarization_retry_attempt_start"; source: "branchSummary" | "compaction"; ... }
+	| { type: "summarization_retry_finished" }
 	| { type: "bash_execution_update"; id?: string; delta: string };</pre>
 
 <p>注意几个设计。</p>
 
-<p><strong><code>agent_end</code> 被增强。</strong> 核心的 <code>agent_end</code> 只带 <code>messages</code>。产品版的多了 <code>willRetry</code>——告诉 UI"这一轮结束了，但即将自动重试"。于是 UI 可以显示"出错，3 秒后重试"而不是"完成"。</p>
+<p><strong><code>agent_end</code> 被增强。</strong> 核心的 <code>agent_end</code> 只带 <code>messages</code>；产品版的多了 <code>willRetry</code>——由 <code>_willRetryAfterAgentEnd</code> 现场判断「这个错误值不值得重试、重试预算还有没有」。UI 于是能显示「出错，3 秒后重试」而不是「完成」。</p>
 
-<p><strong>压缩有完整的事件对。</strong> <code>compaction_start</code>/<code>compaction_end</code> 带 <code>reason</code>（<code>manual</code>/<code>threshold</code>/<code>overflow</code>——手动、达到阈值、溢出恢复），让 UI 能区分"用户主动压缩"和"系统自动压缩"，并显示进度。</p>
+<p><strong>重试是可见的，而且有两套。</strong> <code>auto_retry_start</code>/<code>auto_retry_end</code> 暴露 agent 轮次的重试；<code>summarization_retry_*</code> 三件套暴露压缩与分支摘要的重试（第 7 章的 <code>completeSummarization</code>）——两者共享 <code>settings.retry</code> 的预算与退避，但事件分开，TUI 才能分别渲染指示器。</p>
 
-<p><strong>重试是可见的。</strong> <code>auto_retry_start</code>/<code>auto_retry_end</code> 把第 2 章 <code>pi-ai</code> 的双层重试暴露给 UI。用户能看到"请求失败，正在第 2/3 次重试"。</p>
+<p><strong><code>WithParentToolCallId</code> 是个精细的类型把戏。</strong> 条件类型：<code>tool_execution_start/update/end</code> 三个事件额外携带 <code>parentToolCallId</code>。当 codemode 脚本经 <code>ctx.executeTool()</code> 调用工具（第 16 章）时，内层工具的执行事件带着外层脚本调用的 id——UI 能把嵌套调用画成一棵树，而不是一堆平铺的事件。</p>
 
-<p><strong><code>queue_update</code> 暴露队列状态。</strong> steering/followUp 队列的内容变化时发出，让 UI 显示"已排队 2 条消息"。</p>
+<p><strong><code>agent_settled</code> 是「一切尘埃落定」。</strong> 带 <code>aborted</code> 标志。它是外层循环的最后一步（下面细讲），print/RPC 模式靠它决定何时退出。</p>
 
-<p>这是一个清晰的"事件翻译"模式：核心提供细粒度的循环事件，产品把它们聚合成对用户有意义的高层事件。模式（TUI/print/RPC）订阅的是 <code>AgentSessionEvent</code>，不需要关心核心 <code>AgentEvent</code> 的细节。</p>
+<hr class="sep">
+
+<h2 id="handle">事件回流：<code>_handleAgentEvent</code></h2>
+
+<p>构造时，<code>AgentSession</code> 订阅核心事件流：<code>this._unsubscribeAgent = this.agent.subscribe(this._handleAgentEvent)</code>。这个处理器是「核心事件 → 产品行为」的翻译中枢，每个分支都有讲究：</p>
+
+<ul>
+<li><strong><code>agent_start</code> 时补一刀中止</strong>：如果在 run 启动过程中（比如 <code>before_agent_start</code> 钩子期间）用户按了中止，这里立即 <code>agent.abort()</code>。</li>
+<li><strong>嵌套调用记账</strong>：codemode 脚本经 <code>ctx.executeTool()</code> 发起的调用被记在 <code>_nestedToolCalls</code> 里；对应的 <code>toolResult</code> 消息 <code>message_start</code> 时，把调用记录和用量合并进消息的 <code>nestedCalls</code>/<code>usage</code> 字段。第 7 章的文件足迹提取认的就是这个字段。</li>
+<li><strong>用户消息出场即消队</strong>：<code>message_start</code> 且 role 为 user 时，先到 steering 队列、再到 followUp 队列里找这条消息并删除，然后才发事件——「这保证 UI 看到的队列状态是更新过的」。排队图片在此时按当前模型的限制归一化（issue #11738）。</li>
+<li><strong>扩展先于监听者</strong>：<code>await this._emitExtensionEvent(event)</code> 在所有公共监听者之前跑——扩展永远先看到原始事件。</li>
+<li><strong><code>message_end</code> 触发持久化</strong>：普通消息进 <code>sessionManager.appendMessage</code>，扩展的自定义消息进 <code>appendCustomMessageEntry</code>；助手消息成功（非 error 且非 length）时，重试计数器归零并发 <code>auto_retry_end</code>。</li>
+<li><strong><code>turn_end</code> 冲刷自定义消息</strong>：注释解释了这个时机——一轮的助手消息和所有工具结果都已落盘之后，是插入「仅上下文」自定义消息的唯一安全点，不会落在工具调用和它的结果之间。</li>
+</ul>
 
 <hr class="sep">
 
 <h2 id="prompt"><code>prompt()</code>：一轮对话的生命周期</h2>
 
-<p><code>AgentSession.prompt()</code>（<code>packages/coding-agent/src/core/agent-session.ts:1114</code>）是产品层最核心的方法。用户敲一行字回车，最终就调到这里。它把"一行文本"展开成一连串产品逻辑：</p>
+<p><code>AgentSession.prompt()</code> 是产品层最核心的方法。用户敲一行字回车，最终就调到这里。v1.x 的版本比老版本多了几道「并发防护」，但也更清晰了：</p>
 
 <figure class="fig">
-  <div class="fig-box"><canvas data-fig="prompt-flow" data-w="960" data-h="920"></canvas></div>
-  <figcaption>图 1：<code>prompt()</code> 的产品逻辑漏斗。用户的输入经过扩展命令分流、扩展拦截、skill/模板展开与 streaming 排队后，再经模型/认证校验与压缩检查，才驱动核心循环。</figcaption>
+  <div class="fig-box"><canvas data-fig="prompt-flow" data-w="960" data-h="820"></canvas></div>
+  <figcaption>图 1：<code>prompt()</code> 的产品逻辑漏斗。输入经过扩展命令分流、扩展拦截、skill/模板展开、排队决策与模型/认证校验，最后由 <code>_startRun</code> 驱动核心循环与它的后运行恢复环。</figcaption>
 </figure>
 
-<p>逐步看（节选关键代码）：</p>
+<p><strong>1. 扩展命令优先。</strong> 文本以 <code>/</code> 开头就先试扩展命令（第 14 章）——它自己管理 LLM 交互（经 <code>pi.sendMessage()</code>），即使正在 streaming 也立即执行，不排队。另外，压缩或分支摘要进行中时直接抛错：「等压缩完成再试。」</p>
 
-<p><strong>1. 扩展命令优先。</strong> 如果文本以 <code>/</code> 开头，先尝试当作扩展命令执行：</p>
+<p><strong>2. 预约式 preflight。</strong> v1.x 的新花样：<code>this._promptPreflightCount++</code>。注释说明意图——「通过异步的 input 钩子和认证检查预约上下文，使树导航不能趁虚而入（#9154）」。异步钩子会 yield 控制权，如果没有这个计数，用户在这期间触发 <code>/tree</code> 导航就会和 prompt 准备交叉。计数在 <code>finally</code> 里释放。</p>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/agent-session.ts">if (expandPromptTemplates &amp;&amp; text.startsWith("/")) {
-	const handled = await this._tryExecuteExtensionCommand(text);
-	if (handled) {
-		preflightResult?.(true);
-		return; // 扩展命令已执行，没有提示词要发
-	}
-}</pre>
+<p><strong>3. 输入处理漏斗（<code>_preparePrompt</code>）。</strong> 先触发扩展的 <code>input</code> 事件——扩展可以「处理掉」（handled，prompt 终止）或「变换」（transform，替换文本/图片）；然后展开 <code>/skill:name</code> 与 prompt 模板（第 10 章）：</p>
 
-<p>扩展命令（第 14 章）自己管理 LLM 交互，不走正常 prompt 路径。注意"即使在 streaming 期间也立即执行"——扩展命令是控制指令，不该排队。</p>
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/agent-session.ts">		const processedInput = await this._runInputHandlers(
+			text, options?.images, options?.source ?? "interactive",
+			this.isStreaming ? options?.streamingBehavior : undefined,
+		);
+		if (!processedInput) { preflightResult?.("handled"); return undefined; }
+		const { text: currentText, images: currentImages } = processedInput;
 
-<p><strong>2. 扩展拦截 input。</strong> 触发扩展的 <code>input</code> 事件，扩展可以"处理掉"（handled）或"变换"（transform）这条输入：</p>
+		let expandedText = currentText;
+		if (expandPromptTemplates) {
+			expandedText = this._expandSkillCommand(expandedText);
+			expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
+		}</pre>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/agent-session.ts">if (this._extensionRunner.hasHandlers("input")) {
-	const inputResult = await this._extensionRunner.emitInput(currentText, currentImages, options?.source ?? "interactive", ...);
-	if (inputResult.action === "handled") { preflightResult?.(true); return; }
-	if (inputResult.action === "transform") {
-		currentText = inputResult.text;
-		currentImages = inputResult.images ?? currentImages;
-	}
-}</pre>
+<p><strong>4. streaming 排队。</strong> 正在工作时新消息进队列——<code>streamingBehavior</code> 必须显式指定（<code>steer</code> 或 <code>followUp</code>），否则抛错。排队后 <code>preflightResult?.("queued")</code> 并返回。</p>
 
-<p>这是扩展介入用户输入的主要钩子——比如一个扩展可以把 <code>!ls</code> 这样的输入拦截并自己处理，或者把输入文本做某种预处理。</p>
+<p><strong>5. 校验。</strong> <code>_validateModelAndAuth</code>：模型必须已选；provider 必须有可用认证——OAuth 过期会给出 <code>/login</code> 指引，缺 API key 给出配置指引。</p>
 
-<p><strong>3. 展开 skill 与模板。</strong> 把 <code>/skill:name args</code> 和 <code>/template args</code> 展开成实际文本：</p>
+<p><strong>6. 二次确认。</strong> 校验的 await 会 yield，同一个 tick 里可能有另一个 prompt 抢先启动了 run（#12186）。所以校验后再查一次 <code>isStreaming</code>——「没有任何 await 分隔这个检查和 <code>_startRun</code> 标记 run 激活，所以只有一个 prompt 能启动」。注释把竞态窗口描述到了指令级别。</p>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/agent-session.ts">let expandedText = currentText;
-if (expandPromptTemplates) {
-	expandedText = this._expandSkillCommand(expandedText);
-	expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
-}</pre>
+<p><strong>7. 启动。</strong> <code>_startRun({ messageType: "user", prompt, images })</code>。</p>
 
-<p>skill 和 prompt 模板（第 10 章）是"可复用的提示词片段"。用户输入 <code>/review</code> 可能被展开成一段完整的代码审查提示词。</p>
-
-<p><strong>4. streaming 期间排队。</strong> 如果 agent 正在工作（<code>isStreaming</code>），新消息不能直接发，要排队：</p>
-
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/agent-session.ts">if (this.isStreaming) {
-	if (!options?.streamingBehavior) {
-		throw new Error("Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.");
-	}
-	if (options.streamingBehavior === "followUp") await this._queueFollowUp(expandedText, currentImages);
-	else await this._queueSteer(expandedText, currentImages);
-	preflightResult?.(true);
-	return;
-}</pre>
-
-<p>回忆第 3 章和第 5 章：steering 是"工作时插话"，followUp 是"忙完再说"。<code>streamingBehavior</code> 让调用方明确选择。如果不指定就抛错——这是一个"强制明确意图"的设计，避免用户消息被静默丢弃或误排。<code>_queueSteer</code>/<code>_queueFollowUp</code> 最终调到核心 <code>Agent</code> 的 <code>steer()</code>/<code>followUp()</code>（第 5 章的两个队列）。</p>
-
-<p><strong>5–7. flush、校验、压缩。</strong> 刷新待处理的 bash 消息，校验模型已选择、认证有效（OAuth 过期会提示 <code>/login</code>），然后 <code>_checkCompaction</code> 检查上一轮响应是否触发了压缩条件：</p>
-
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/agent-session.ts">const lastAssistant = this._findLastAssistantMessage();
-if (lastAssistant) {
-	await this._checkCompaction(lastAssistant, false);
-}</pre>
-
-<p><code>_checkCompaction</code>（<code>:1953</code>）用第 7 章的 <code>shouldCompact</code> 判断，必要时触发压缩。它在 prompt 前检查，是为了捕获"上一轮被中止的响应"——如果上次响应中途 abort 了，token 计数可能不准，这里重新评估。</p>
-
-<p><strong>8. 构建消息，驱动核心。</strong> 最后构建 <code>messages</code> 数组（用户消息 + 可选图片），调用 <code>this.agent.prompt(messages)</code>——把控制权交回核心 <code>Agent</code>，进入第 3 章的循环。</p>
-
-<p>整个 <code>prompt()</code> 是一个"产品逻辑漏斗"：用户的原始输入，经过扩展拦截、skill 展开、模板替换、队列决策、模型校验、认证检查、压缩判断，最终变成一条干净的用户消息喂给核心循环。核心循环对这些产品逻辑一无所知——它只收到一条消息。</p>
+<p>整个方法还有一个入口处的细节：如果当前正在派发 <code>agent_settled</code>，新的 prompt 不执行、而是<strong>压入延迟队列</strong>（<code>_deferredSettledActions</code>）——settle 监听者（比如 print 模式的退出逻辑）还没跑完，新的 run 不能抢跑。</p>
 
 <hr class="sep">
 
-<h2 id="models">模型与 thinking 管理</h2>
+<h2 id="run">外层循环：<code>_startRun</code> 与后运行恢复</h2>
 
-<p><code>AgentSession</code> 还管理"用哪个模型、多深的思考"。这是产品级关注点——核心 <code>Agent</code> 只有一个 <code>model</code> 字段，但产品要支持运行时切换、循环切换、UI 选择器。</p>
+<p>这是 v1.x <code>AgentSession</code> 最值得看的一段。核心 <code>Agent</code> 的 <code>prompt()</code> 跑完一轮循环就返回；「然后呢？」由 <code>AgentSession</code> 接管：</p>
 
-<pre class="code" data-lang="ts">get model();
-get thinkingLevel();
-async setModel(model: Model&lt;any&gt;): Promise&lt;void&gt;;       // :1578
-async cycleModel(direction): Promise&lt;void&gt;;
-setThinkingLevel(level): void;
-cycleThinkingLevel(): void;</pre>
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/agent-session.ts">		try {
+			await this.agent.prompt(messages);
+			while (!this._agentRunAbortRequested) {
+				if (await this._handlePostAgentRun()) {
+					if (this._agentRunAbortRequested) break;
+					await this.agent.continue();
+					continue;
+				}
+				if (this._agentRunAbortRequested || !(await this._runBeforeSettleBoundary())) break;
+				if (this._agentRunAbortRequested) break;
+				await this.agent.continue();
+			}
+		} finally {
+			// ... flush bash/custom messages ...
+			await this._emitAgentSettled();
+		}</pre>
 
-<p><code>scopedModels</code>（来自 <code>--models</code> flag）定义了一组可以循环的模型。交互模式下按 Ctrl+P 会调 <code>cycleModel</code>，在这组模型间轮换——每次切换都通过 <code>prepareNextTurn</code>（第 3 章）在轮次边界生效，并触发 <code>thinking_level_changed</code>/模型变更事件，持久化成会话树里的 <code>ModelChangeEntry</code>（第 5 章）。于是"我在第 5 轮切到了更强的模型"成为会话历史的一部分。</p>
+<p>读法：<code>agent.prompt()</code> 是第一次起跑。<code>_handlePostAgentRun()</code> 判断「值不值得再来一轮」——可重试错误（<code>_prepareRetry</code> 排好退避）或需要压缩恢复（第 7 章的 <code>_checkCompaction</code> 返回 true），就 <code>agent.continue()</code> 续跑。否则走 <code>_runBeforeSettleBoundary()</code>：触发 <code>agent_before_settle</code> 扩展钩子（扩展可以最后再插话、改上下文），然后如果队列里还有消息（<code>agent_end</code> 处理者排进来的），再 <code>continue()</code> 一轮。队列空了，循环结束，发 <code>agent_settled</code>。</p>
 
-<p><code>setModel</code> 不只是改一个字段——它要更新核心 <code>Agent</code> 的状态、持久化模型变更、通知订阅者、可能重新解析认证。这些编排逻辑都在 <code>AgentSession</code> 里，核心 <code>Agent</code> 依然只知道"我的 model 变了"。</p>
+<p>所以完整的分层是：<strong>核心 agent loop 管「一轮之内」，AgentSession 管「一轮之外」</strong>。第 3 章讲的两层嵌套循环在核心里；而产品层还有第三层——恢复环。它处理的全是核心不该管的事：错误要不要重试、上下文满了怎么办、队列里还有没有话。</p>
 
-<hr class="sep">
+<h3 id="prepare-run">起跑前：<code>_prepareRun</code></h3>
 
-<h2 id="compaction">压缩与会话树操作</h2>
+<p>run 启动前还有一串编排：先 <code>_checkCompaction</code>（捕获被中止响应的过期账本）；然后触发 <code>before_agent_start</code> 钩子——这是扩展影响系统提示词与<strong>工具装载</strong>（tool loadout）的时机，钩子可以编辑 <code>selectedTools</code> 或直接调 <code>setActiveTools()</code>；图片在钩子之后归一化（「扩展驱动模型选择决定了 resize 配置」）；再注入待发的 nextTurn 消息和钩子返回的自定义消息；如果提示词变了，unshift 一条系统补丁消息。</p>
 
-<p><code>AgentSession</code> 把第 7 章的压缩和第 5 章的会话树操作暴露为产品方法：</p>
+<h3 id="retry">自动重试</h3>
 
-<pre class="code" data-lang="ts">async compact(customInstructions?: string): Promise&lt;CompactionResult&gt;; // :1783 手动压缩
-get isCompacting(): boolean;
-setAutoCompactionEnabled(enabled: boolean): void;
-async navigateTree(...): Promise&lt;...&gt;;   // 分支导航
-getUserMessagesForForking(): ...;
-createReplacedSessionContext(): ...;</pre>
-
-<p><code>compact()</code> 是手动压缩（<code>/compact</code> 命令），<code>_checkCompaction</code> 是自动压缩（达到阈值或溢出恢复）。两者都触发 <code>compaction_start</code>/<code>compaction_end</code> 事件，让 UI 显示进度。</p>
-
-<p><code>navigateTree</code> 在会话树上导航——<code>/tree</code>、<code>/fork</code>、<code>/clone</code> 命令的底层。它可能生成分支摘要（第 7 章），然后移动 leaf。fork 一个会话时，<code>getUserMessagesForForking</code> 提取用户消息，<code>createReplacedSessionContext</code> 构建新会话的上下文。</p>
-
-<p>这些操作都建立在第 5 章的树结构上。<code>AgentSession</code> 只是把它们包装成带事件、带 UI 反馈的产品方法。</p>
-
-<hr class="sep">
-
-<h2 id="bash">bash 执行与导出</h2>
-
-<p><code>AgentSession</code> 还处理一些产品特有的功能：</p>
-
-<pre class="code" data-lang="ts">async executeBash(...): Promise&lt;...&gt;;   // 直接执行 bash（! 命令）
-recordBashResult(...): void;
-abortBash(): void;
-getSessionStats(): SessionStats;
-getContextUsage(): ...;
-async exportToHtml(): Promise&lt;...&gt;;     // HTML 导出
-exportToJsonl(): ...;
-getLastAssistantText(): string;</pre>
-
-<p><code>executeBash</code> 支持 <code>!command</code> 语法——用户可以直接在输入框跑 shell 命令而不经过模型。<code>bash_execution_update</code> 事件流式输出命令的 stdout。</p>
-
-<p><code>exportToHtml</code>/<code>exportToJsonl</code> 把会话导出——<code>/export</code> 命令。<code>getSessionStats</code>/<code>getContextUsage</code> 给 UI 提供 token 用量、成本统计（来自第 2 章的 <code>Usage</code>）。<code>getLastAssistantText</code> 提取最后一条助手文本——print 模式用它输出最终结果。</p>
+<p><code>_isRetryableError</code> 的注释划清了边界：<strong>context overflow 不算可重试错误——它归压缩管</strong>（第 7 章）；其余的（overload、限流、服务端错误）由 <code>isRetryableAssistantError</code> 判断。<code>_prepareRetry</code> 用 <code>settings.retry</code> 的预算做指数退避（<code>retryDelayMs</code>），发 <code>auto_retry_start</code> 事件；超过 <code>maxRetries</code> 就发 <code>auto_retry_end</code>（success: false）收场。这套重试和 pi-ai 内部的传输层重试（第 2 章）是两回事：那是「单个请求的网络抖动」，这是「助手级错误的整轮重来」。</p>
 
 <hr class="sep">
 
-<h2 id="walkthrough">实例演练：一次 <code>/model</code> 切换 + 提问</h2>
+<h2 id="surface">对外表面：模型、树、bash、导出</h2>
 
-<p>把 <code>AgentSession</code> 串起来。你在交互模式下按 Ctrl+P 切换模型，然后提问。</p>
+<p><code>AgentSession</code> 的产品表面还剩几块，都是「核心不知道、模式离不开」的东西：</p>
+
+<ul>
+<li><strong>模型与 thinking</strong>：<code>setModel</code> / <code>cycleModel</code>（Ctrl+P 在 <code>scopedModels</code> 里轮换）/ <code>setThinkingLevel</code> / <code>cycleThinkingLevel</code>。每次变更都持久化成会话树里的 <code>ModelChangeEntry</code> / <code>ThinkingLevelChangeEntry</code>（第 5 章）——「我在第 5 轮切到了更强的模型」是会话历史的一部分。</li>
+<li><strong>工具装载</strong>：<code>getActiveToolNames()</code> / <code>setActiveToolsByName()</code>。激活集在 run 期间可被扩展改（<code>before_agent_start</code>），变更后经 <code>_setActiveTools</code> 生效并持久化。</li>
+<li><strong>压缩与树导航</strong>：<code>compact()</code>（<code>/compact</code>）、<code>abortCompaction()</code>、树导航（<code>/tree</code>、fork——可能触发第 7 章的分支摘要）。压缩和导航互斥：一个进行中时另一个会被拒绝。</li>
+<li><strong>bash 执行</strong>：<code>executeBash()</code> 支持 <code>!command</code>——不经过模型直接跑 shell；<code>bash_execution_update</code> 事件流式输出。</li>
+<li><strong>导出与统计</strong>：<code>exportToHtml</code> / <code>exportToJsonl</code>、<code>getSessionStats</code> / <code>getContextUsage</code>（token 用量与成本）、<code>getLastAssistantText</code>（print 模式的最终输出）。</li>
+</ul>
+
+<hr class="sep">
+
+<h2 id="walkthrough">实例演练：一次模型切换 + 提问</h2>
+
+<p>把这条链串起来。你在交互模式下按 Ctrl+P 切换模型，然后输入「继续修复」。</p>
 
 <ol>
-<li><strong>Ctrl+P</strong>：<code>InteractiveMode</code> 捕获快捷键，调 <code>session.cycleModel("next")</code>。<code>AgentSession</code> 在 <code>scopedModels</code> 里取下一个模型，调 <code>setModel</code>。<code>setModel</code> 更新核心 <code>Agent</code> 状态、<code>sessionManager.appendModelChange(provider, modelId)</code> 持久化一个 <code>ModelChangeEntry</code>、发出模型变更事件。TUI 收到事件，更新 footer 的模型显示。</li>
-<li><strong>输入"继续修复"</strong>：<code>prompt("继续修复")</code>。不以 <code>/</code> 开头，跳过扩展命令。<code>emitInput</code>——没有扩展拦截。展开 skill/模板——无变化。不在 streaming。flush bash。校验模型（刚切换的）和认证。<code>_checkCompaction</code>——未达阈值。构建用户消息，<code>agent.prompt(messages)</code>。</li>
-<li><strong>核心循环</strong>：进入第 3 章的循环。<code>prepareNextTurn</code> 在轮间从会话树重建上下文，拾取刚才的模型变更——下一轮用新模型。</li>
-<li><strong>事件回流</strong>：核心发出 <code>AgentEvent</code>，<code>_handleAgentEvent</code> 翻译成 <code>AgentSessionEvent</code>，TUI 增量渲染。</li>
+<li><strong>Ctrl+P</strong>：<code>InteractiveMode</code> 捕获快捷键，调 <code>session.cycleModel("next")</code>。<code>AgentSession</code> 在 <code>scopedModels</code> 里取下一个，<code>setModel</code> 更新核心状态、持久化 <code>ModelChangeEntry</code>、发事件；TUI 更新 footer。</li>
+<li><strong>输入</strong>：<code>prompt("继续修复")</code>。不以 <code>/</code> 开头，跳过扩展命令。preflight 计数 +1。<code>emitInput</code>——无扩展拦截。展开 skill/模板——无变化。不在 streaming。<code>_validateModelAndAuth</code> 通过（刚切过的模型，认证有效）。再查一次 streaming——否。计数 -1。</li>
+<li><strong>起跑</strong>：<code>_startRun</code> → <code>_prepareRun</code>：<code>_checkCompaction</code> 未达阈值；<code>before_agent_start</code> 钩子跑完（工具装载不变）；图片归一化；构建用户消息。<code>agent.prompt(messages)</code> 进入第 3 章的核心循环。</li>
+<li><strong>事件回流</strong>：核心发 <code>AgentEvent</code>，<code>_handleAgentEvent</code> 先给扩展、再翻译持久化、再发 <code>AgentSessionEvent</code>；TUI 增量渲染。工具执行事件若来自 codemode 脚本，带 <code>parentToolCallId</code>。</li>
+<li><strong>尘埃落定</strong>：助手响应完成 → <code>_handlePostAgentRun</code>：无错误、无压缩需要、队列空 → <code>agent_before_settle</code> → <code>agent_settled</code>。</li>
 </ol>
 
-<p>整个过程中，<code>AgentSession</code> 是枢纽：它接收用户动作，编排产品逻辑，驱动核心循环，翻译事件回流，持久化状态。核心 <code>Agent</code> 始终只看到干净的消息和配置。</p>
+<p>全程核心 <code>Agent</code> 只看到干净的消息和被注入的函数。所有产品智能都在它周围。</p>
 
 <hr class="sep">
 
 <h2 id="practice">实践应用</h2>
 
-<p><code>AgentSession</code> 为"如何在最小核心之上构建产品"提供了四条可迁移的模式。</p>
+<p><code>AgentSession</code> 为「如何在最小核心之上构建产品」提供了四条可迁移的模式。</p>
 
-<p><strong>用事件翻译隔离核心与产品。</strong> 核心发细粒度事件，产品聚合成对用户有意义的高层事件；模式订阅产品事件，不碰核心事件。它解决的问题是：UI 被迫理解核心的内部事件，或核心被迫迁就 UI 的需求。当 <code>AgentSession</code> 做翻译，核心保持纯净，UI 拿到的是"压缩开始了"而不是几个底层事件的组合。</p>
+<p><strong>用事件翻译隔离核心与产品。</strong> 核心发细粒度事件，产品聚合成对用户有意义的高层事件（<code>willRetry</code>、重试对、队列更新）；模式订阅产品事件，不碰核心事件。它解决的问题是：UI 被迫理解核心内部，或核心被迫迁就 UI。翻译层让两边各自纯净。</p>
 
-<p><strong>把用户输入做成一个处理漏斗。</strong> 扩展拦截 → skill 展开 → 模板替换 → 队列决策 → 校验 → 压缩 → 驱动核心，每一步都可以短路或变换。它解决的问题是：产品逻辑散落在各处，或硬塞进核心循环。当 <code>prompt()</code> 是一个清晰的漏斗，每个产品关注点都有明确的位置，核心循环只在漏斗末端收到干净输入。</p>
+<p><strong>把「一轮之外」的决策收进一个宿主。</strong> 重试、压缩恢复、队列续跑、settle 边界全在 <code>_startRun</code> 的外层循环里，核心 loop 只管一轮。它解决的问题是：恢复逻辑散落在各模式里，print 和 TUI 各写一套重试。收进宿主后，三种模式共享同一套恢复语义。</p>
 
-<p><strong>强制明确意图，而非静默猜测。</strong> streaming 期间发消息必须指定 <code>streamingBehavior</code>，否则抛错。它解决的问题是：用户消息被静默丢弃或误排，造成"我说了但 agent 没反应"的困惑。在歧义处要求明确，比猜测用户意图更安全。</p>
+<p><strong>在异步缝隙处预约资源。</strong> preflight 计数（#9154）、settle 派发期的延迟队列、校验后的二次 streaming 检查（#12186）——每个 issue 编号都是一次真实的竞态事故。它解决的问题是：await 造成的 yield 窗口里，两个用户动作交叉执行。答案是：在注释里把竞态窗口写到指令级，然后用计数器/双查封死。</p>
 
-<p><strong>配置变更在轮次边界生效并持久化。</strong> <code>setModel</code> 更新状态、持久化变更条目、通过 <code>prepareNextTurn</code> 在轮间生效。它解决的问题是：运行中途的配置变更要么不生效、要么与进行中的工作冲突。当变更有明确的生效时机并被持久化，一致性和可回溯性都有了保障。</p>
+<p><strong>配置变更在轮次边界生效并持久化。</strong> <code>setModel</code> 更新状态、持久化变更条目、由 <code>prepareNextTurn</code> 在轮间生效。它解决的问题是：运行中途的配置变更要么不生效、要么与进行中的工作冲突。变更有明确的生效时机并被持久化，一致性和可回溯性就都有了。</p>
 
 <hr class="sep">
 
 <h2 id="summary">总结</h2>
 
-<p><code>AgentSession</code> 是产品层的心脏，3,333 行的中央编排器。它包裹核心 <code>Agent</code>，订阅其 <code>AgentEvent</code> 并翻译成更丰富的 <code>AgentSessionEvent</code>（带 <code>willRetry</code> 的 <code>agent_end</code>、压缩事件对、重试事件、队列更新）；它的 <code>prompt()</code> 是一个产品逻辑漏斗（扩展拦截、skill/模板展开、streaming 排队、模型/认证校验、压缩检查），末端才把干净消息交给核心循环；它还管理模型切换、thinking 级别、压缩、会话树导航、bash 执行、导出。</p>
+<p><code>AgentSession</code> 是产品层的心脏，4,616 行的中央编排器。它包裹核心 <code>Agent</code>：构造时订阅其事件流，<code>_handleAgentEvent</code> 做队列消减、嵌套调用记账、扩展优先分发与持久化；<code>prompt()</code> 是一个带并发防护的产品漏斗（扩展命令、input 钩子、skill/模板展开、排队、校验、双查）；<code>_startRun</code> 把它升级为三层结构的第三层——核心 loop 跑一轮之内，它跑「一轮之外」：自动重试、压缩恢复、队列续跑、settle 边界；对外它还供给模型切换、工具装载、树导航、bash 执行与导出。</p>
 
-<p>它完美诠释了第 6 章的结论：核心提供机制（循环 + 事件流），产品自建策略（<code>AgentSession</code>）。核心因为小，才能被这样一个庞大的产品编排器干净地包裹——所有产品复杂性都在 <code>AgentSession</code> 里，核心循环依然纯净。</p>
+<p><strong>核心只会跑一轮；是 AgentSession 把无数轮缝成了一个产品。</strong> 它完美诠释了第 6 章的结论：核心提供机制，产品自建策略。核心因为小，才能被这样一个编排器干净地包裹——所有产品复杂性都在 <code>AgentSession</code> 里，核心循环依然纯净。</p>
 
-<p>下一章，我们看 <code>prompt()</code> 漏斗里那个被一笔带过的关键环节：系统提示词是如何从工具、skills、模板、项目上下文文件装配出来的。</p>
+<p>下一章，我们看这个编排器驱动循环时递进去的那份开场白——系统提示词，以及 skills、模板、主题、上下文文件这些资源是如何被装配成一个「有身份」的 agent 的。</p>
 
 <div id="pb-nav-holder"></div>
 </article>
@@ -265,20 +277,17 @@ getLastAssistantText(): string;</pre>
 <script src="common.js?v=__CACHE_BUST__"></script>
 <script>
 PB.fig("prompt-flow", function (d) {
-  d.box({ id: "A", x: 200, y: 40, w: 200, h: 50, title: "prompt(text)", tone: "accent", titleSize: 13 });
+  d.box({ id: "A", x: 200, y: 40, w: 200, h: 50, title: "prompt(text, options)", tone: "accent", titleSize: 12.5 });
   d.box({ id: "B", x: 200, y: 130, w: 200, h: 60, title: "以 / 开头?", tone: "gold", titleSize: 13 });
   d.box({ id: "C", x: 620, y: 120, w: 300, h: 64, title: "_tryExecuteExtensionCommand", lines: ["扩展命令立即执行"], tone: "teal", titleSize: 13 });
   d.box({ id: "Z", x: 620, y: 240, w: 300, h: 50, title: "返回", tone: "slate", titleSize: 13 });
   d.box({ id: "D", x: 200, y: 230, w: 200, h: 60, title: "emitInput", lines: ["扩展拦截 input 事件"], tone: "teal", titleSize: 13 });
-  d.box({ id: "E", x: 200, y: 330, w: 200, h: 50, title: "替换 text/images", tone: "teal", titleSize: 13 });
-  d.box({ id: "F", x: 200, y: 420, w: 200, h: 60, title: "展开 skill 命令", lines: ["+ prompt 模板"], tone: "teal", titleSize: 13 });
-  d.box({ id: "G", x: 200, y: 520, w: 200, h: 60, title: "正在 streaming?", tone: "gold", titleSize: 13 });
-  d.box({ id: "H", x: 620, y: 360, w: 300, h: 60, title: "按 streamingBehavior", lines: ["queue 到 steer / followUp"], tone: "teal", titleSize: 13 });
-  d.box({ id: "I", x: 200, y: 620, w: 200, h: 50, title: "flush 待处理 bash 消息", tone: "teal", titleSize: 13 });
-  d.box({ id: "J", x: 80, y: 720, w: 170, h: 56, title: "校验 model", tone: "teal", titleSize: 13 });
-  d.box({ id: "K", x: 320, y: 720, w: 170, h: 56, title: "校验 auth", tone: "teal", titleSize: 13 });
-  d.box({ id: "L", x: 560, y: 720, w: 210, h: 56, title: "_checkCompaction", lines: ["检查是否需压缩"], tone: "gold", titleSize: 13 });
-  d.box({ id: "M", x: 560, y: 816, w: 210, h: 56, title: "构建 messages", lines: ["驱动 agent.prompt()"], tone: "accent", titleSize: 13 });
+  d.box({ id: "E", x: 200, y: 330, w: 200, h: 50, title: "展开 skill / 模板", tone: "teal", titleSize: 13 });
+  d.box({ id: "F", x: 200, y: 420, w: 200, h: 60, title: "正在 streaming?", tone: "gold", titleSize: 13 });
+  d.box({ id: "H", x: 620, y: 410, w: 300, h: 64, title: "_queuePrompt", lines: ["steer / followUp 排队"], tone: "teal", titleSize: 13 });
+  d.box({ id: "I", x: 200, y: 520, w: 200, h: 56, title: "_validateModelAndAuth", lines: ["模型 + 认证校验"], tone: "teal", titleSize: 12.5 });
+  d.box({ id: "J", x: 200, y: 616, w: 200, h: 64, title: "_prepareRun", lines: ["压缩检查 · before_agent_start"], tone: "teal", titleSize: 12.5 });
+  d.box({ id: "M", x: 200, y: 720, w: 560, h: 56, title: "_startRun → agent.prompt() + 后运行恢复环", lines: ["重试 · 压缩恢复 · agent.continue()"], tone: "accent", titleSize: 13 });
 
   d.arrow("A", "B", { from: "bottom", to: "top" });
   d.arrow("B", "C", { from: "right", to: "left", label: "是" });
@@ -288,15 +297,14 @@ PB.fig("prompt-flow", function (d) {
   d.path([[320, 292], [320, 330]]);
   d.text("transform", 258, 311, { size: 11.5, color: d.theme.muted, align: "right" });
   d.text("pass", 342, 311, { size: 11.5, color: d.theme.muted, align: "left" });
+  d.arrow("D", "Z", { bend: -60 });
+  d.text("handled", 560, 300, { size: 11.5, color: d.theme.muted });
   d.arrow("E", "F", { from: "bottom", to: "top" });
-  d.arrow("F", "G", { from: "bottom", to: "top" });
-  d.arrow("G", "H", { from: "right", to: "left", label: "是" });
-  d.arrow("G", "I", { from: "bottom", to: "top", label: "否" });
+  d.arrow("F", "H", { from: "right", to: "left", label: "是" });
   d.arrow("H", "Z", { from: "right", to: "right" });
+  d.arrow("F", "I", { from: "bottom", to: "top", label: "否" });
   d.arrow("I", "J", { from: "bottom", to: "top" });
-  d.arrow("J", "K", { from: "right", to: "left" });
-  d.arrow("K", "L", { from: "right", to: "left" });
-  d.arrow("L", "M", { from: "bottom", to: "top" });
+  d.arrow("J", "M", { from: "bottom", to: "top" });
 });
 </script>
 </body>

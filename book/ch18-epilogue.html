@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 18 章 · 结语：最小化的赌注 | Pi Agent 源码解析</title>
+<link rel="stylesheet" href="style.css?v=__CACHE_BUST__">
+</head>
+<body data-chapter="ch18">
+
+<div id="pb-main">
+<div class="pb-content-col">
+<article class="chapter">
+
+<header class="chapter-head">
+  <p class="chapter-kicker">第七部分 · 质量与结语</p>
+  <h1>第 18 章：结语——最小化的赌注</h1>
+  <p class="chapter-sub">旧版押下的六个注，v1.8.0 给出了答卷；新增的两个注，则押向未来</p>
+</header>
+
+<h2 id="hook">我们走过了哪里</h2>
+
+<p>这一版书是对旧版的重写。旧版写于 v0.83.0 时代；从这里到 v1.8.0，上游仓库走了五千多个 commit。所以这一章多了一件旧版没有的事：回望。旧版押下的六个架构赌注，隔着一次大版本更新，哪些赢了，哪些变了，哪些差点输了——v1.8.0 的源码就是答卷。</p>
+
+<p>先把路重走一遍。我们从 <code>pi-ai</code> 的地基开始（第 2 章），看它如何把四十余个 LLM 提供商统一到一套流式 API 之后；爬上 <code>pi-agent-core</code> 的核心循环（第 3 章）——现在它小得惊人，只剩循环、代理流与类型；拆开工具系统（第 4 章），看工具如何声明自己、如何被曝光给模型；理解状态与会话树（第 5 章），那个把转录建模为可分支树的设计。然后我们目送实验性编排器 AgentHarness 退出核心、持久化编排迁徙到独立的 pi-durable（第 6 章），看了压缩如何不删历史地控制上下文（第 7 章）。</p>
+
+<p>产品层一侧：<code>pi</code> 命令的启动流水线（第 8 章）、4,600 余行的中央编排器 AgentSession（第 9 章）、装配出来的系统提示词与资源（第 10 章）、共享一条事件流的四种运行模式（第 11 章）。终端界面两章（第 12、13 章）之后，我们来到扩展与连接：扩展系统如何把产品自己的一部分也做成可替换的扩展（第 14 章），曾经「不做」的 MCP 如何以客户端包加曝光策略住进来（第 15 章），以及模型写的脚本如何在一个唯一能力是调用工具的沙箱里运行（第 16 章）。最后，pi-evals（第 17 章）把「变好了吗」变成一个数字。</p>
+
+<p>八个赌注，两条主线。先重申主线，再逐个算账。</p>
+
+<hr class="sep">
+
+<h2 id="conservation">复杂性守恒，换了形状</h2>
+
+<p>先重申那个核心观察。一个生产级 Agent 必须处理的复杂性是守恒的——多提供商、流式、工具、并发、上下文膨胀、持久化、错误恢复、渲染、扩展、安全，这些难题不会因为你不写就消失。</p>
+
+<p>旧版对这条定律的表述是：综合体路线把复杂性吸进核心，最小化路线把复杂性推到边缘。v1.8.0 给出了更精确的表述：<strong>守恒的不是「做与不做」，而是「复杂性永远住在核心之外」这个形状。</strong>MCP 从「不做」走到「做」，但客户端住进独立包、集成住进内置扩展、曝光策略挡住声明污染——三次搬家，一次都没有搬回核心。连自家实验性的 AgentHarness 被请出核心，也只是把同一个形状又执行了一遍。</p>
+
+<hr class="sep">
+
+<h2 id="bet1">赌注一：分层即防火墙</h2>
+
+<p><strong>旧版赌注</strong>：把系统拆成严格单向依赖的包（<code>ai → agent → coding-agent</code>，<code>tui</code> 独立），每层只依赖下一层的抽象。</p>
+
+<p><strong>v1.8.0 的变化</strong>：包从九个变成十二个，但三个核心层的依赖方向一个都没变。新增的包全部是横向生长：<code>pi-mcp</code> 与 <code>pi-codemode</code> 不依赖任何 pi 包，<code>pi-schema</code>、<code>pi-telemetry</code> 是基础设施旁支，<code>pi-durable</code>、<code>chord</code>、<code>pi-env</code> 是实验性运行时。没有新增一层，没有打破一条依赖。</p>
+
+<p><strong>判定</strong>：赢了，而且是以最难的方式赢的——城市变大了，但规划没有变。增长以「新城区」（独立包）的方式添加，而不是给核心「加盖楼层」。防火墙不仅还在，还证明了它在规模扩张下仍然够用。</p>
+
+<hr class="sep">
+
+<h2 id="bet2">赌注二：核心与编排分离</h2>
+
+<p><strong>旧版赌注</strong>：核心循环只发事件；持久化编排（AgentHarness）与产品编排（AgentSession）都是核心的消费者，核心不知道它们存在。</p>
+
+<p><strong>v1.8.0 的变化</strong>：全书最激进的一个变化。AgentHarness 被从 <code>pi-agent-core</code> 整体删除——上游的 commit 信息写得直白：pi-agent-core 现在只包含 Agent、agent loop、proxy stream 和它们的类型。harness、会话、会话存储、压缩、skills、prompt templates 全部移出；持久化会话的新家是独立的实验性包 <code>pi-durable</code>。旧版曾经担心的「核心太小、编排者负担太重」，Pi 的回应是把官方编排者整个请了出去。</p>
+
+<p><strong>判定</strong>：这个赌注不是赢了，是赢得过分了。旧版的理想是「核心不偏袒任何策略」；v1.8.0 把它执行成了「核心没有任何官方策略」。编排彻底成为策略层的事，核心只保留机制。赌注没有被证伪，它被升级成了更强的命题：<strong>机制与策略之间，连「官方参考实现」都不必留在核心里。</strong></p>
+
+<hr class="sep">
+
+<h2 id="bet3">赌注三：失败是数据，不是异常</h2>
+
+<p><strong>旧版赌注</strong>：<code>StreamFn</code> 永不抛出，失败编码进流的终止事件；所有 IO 返回 <code>Result</code>；循环的协作者回调约定 must not throw。</p>
+
+<p><strong>v1.8.0 的变化</strong>：循环层的契约原样保留；pi-durable 把这条赌注推到了它从未到过的地方——<strong>进程死亡本身也成了数据</strong>。durable 的 README 这样承诺：轮次进行中进程死亡，重新打开存储就从停下的地方继续；死在其中的那次模型请求被记为一次失败的尝试，按失败重试处理。崩溃被纳入了「失败是数据」的数据结构。</p>
+
+<p><strong>判定</strong>：成立，且被强化。从「流不抛异常」到「进程死了也能当一条可重试的记录」，这条赌注的边界被一路推到了系统崩溃的最深处。旧版问「失败能不能都是数据」，v1.8.0 的回答是：连死亡都行。</p>
+
+<hr class="sep">
+
+<h2 id="bet4">赌注四：会话是一棵树</h2>
+
+<p><strong>旧版赌注</strong>：转录是可追加、可分支、可压缩的不可变条目树；压缩是插入摘要节点而非删除历史。</p>
+
+<p><strong>v1.8.0 的变化</strong>：树模型留在产品层——<code>session-manager.ts</code> 继续维护会话树，分支、回溯、压缩摘要（<code>branch-summarization.ts</code>）都在。但旧版为树配套的基础设施被裁剪了：独立的 storage 包（一度改名 session-backends）连同 SQLite 后端一起删除，存储不再是官方叙事的一部分。另一个新证据来自 codemode：<code>store</code>/<code>load</code> 的写入以 <code>codemode-store</code> 条目追加进会话，<strong>每个分支只看得到自己路径上写的值</strong>——树模型甚至渗透进了工具的状态层。</p>
+
+<p><strong>判定</strong>：成立，但赌注的形状被修正了。树是产品层的概念，不是存储层的承诺；「可插拔存储后端」从官方故事里退役了。这是一次最小化方向的自我修正：能用一个 JSONL 文件说清的事，不再养一个数据库包。</p>
+
+<hr class="sep">
+
+<h2 id="bet5">赌注五：扩展是类型化的</h2>
+
+<p><strong>旧版赌注</strong>：扩展性靠强类型的 <code>ExtensionAPI</code>，不靠运行时钩子字符串；MCP 这类可选生态能力不进核心，交给扩展。<strong>旧版标注的风险</strong>：没有内置 MCP，开箱即用地接入 MCP 生态不如内置方案方便。</p>
+
+<p><strong>v1.8.0 的变化</strong>：事件面增长到 41 种；更重要的是，「内置扩展」成了正式机制——<code>builtInExtensions</code> 清单里的 llama.cpp、codemode、tool-search、mcp，后三者 <code>replaceable: true</code>，第三方同名扩展可以整体接管。官方 MCP 集成自己就是一个内置扩展：它走工具管线、受权限扩展管辖、可被替换。</p>
+
+<p><strong>判定</strong>：旧版最大的风险以最具 Pi 风格的方式化解了——不是把 MCP 搬进核心，而是把「官方扩展」扶正为一等公民。风险没有兑现，而是被架构吸收了：当内置与扩展之间没有地位差，「官方不提供」和「官方提供」可以是同一个东西。</p>
+
+<hr class="sep">
+
+<h2 id="bet6">赌注六：安全在边界，而非每个动作前</h2>
+
+<p><strong>旧版赌注</strong>：不内置逐工具审批；隔离交给容器；安全决策收窄为一次性的项目信任。</p>
+
+<p><strong>v1.8.0 的变化</strong>：项目信任还在，而且权重更大了——项目级 <code>mcp.json</code> 只在信任授予后读取，因为 stdio 服务器的 <code>command</code> 就是要在你机器上启动的程序。同时，codemode 给出了边界安全的最纯粹形态：<strong>能力清单就是边界</strong>。沙箱里没有门，脚本能做的只有注入它的那几件事；而每一次工具调用——无论来自模型还是脚本——都走同一条校验、钩子、权限管线。</p>
+
+<p><strong>判定</strong>：成立，且边界变得更精细了。旧版的边界是空间性的（容器内外），v1.8.0 增加了一条能力性的边界（注入清单内外）。两条边界互为备份：容器挡住环境渗透，能力清单挡住脚本越权。</p>
+
+<hr class="sep">
+
+<h2 id="bet7">新赌注七：协议生态值得等</h2>
+
+<p>这是 v1.8.0 新押的注，旧版甚至押了反方向（「不提供 MCP」）。</p>
+
+<p><strong>赌注</strong>：面对快速演进的外部协议，正确的姿势不是吸收它，而是做一个自持的瘦客户端、把它的副作用（工具声明污染、连接时机、认证流程）隔离在策略层，然后等生态收敛。</p>
+
+<p><strong>证据</strong>：<code>pi-mcp</code> 连官方 SDK 都不用，协议层完全自持；它认真对待协议修订（无状态修订版的协商、拒绝 <code>initialize</code> 后的进程重启兜底）；曝光策略把 MCP 最大的副作用挡在默认值之外。协议复杂性被封存在一个包里，而那个包不依赖任何 pi 包——标准怎么变，损失都被限制在一个包以内。</p>
+
+<p><strong>风险</strong>：协议还年轻（SSE 被放弃，无状态修订版刚落地），自持协议层意味着自己承担演进成本；如果生态最终统一回官方 SDK，自持反而成了维护负担。</p>
+
+<p><strong>可迁移</strong>：接入外部标准时，「瘦客户端 + 受控曝光」是低后悔策略。你买的不只是代码的隔离，还有「标准变化时的退出权」。</p>
+
+<hr class="sep">
+
+<h2 id="bet8">新赌注八：模型值得一门编程语言</h2>
+
+<p><strong>赌注</strong>：随着模型变强，「模型写代码调工具」会逐步取代「逐个声明工具」；框架的职责收缩为三样东西——沙箱、管线、目录。</p>
+
+<p><strong>证据</strong>：codemode 沙箱里，模型写的 JavaScript 并行调用工具、过滤大结果，只有输出进入上下文（嵌套结果连 1 MiB 的 <code>bash</code> 全文都装不下，而脚本装得下）；工具声明有 3000 token 预算，MCP 工具默认根本不声明；<code>searchTools()</code> 把「模型该看见什么工具」从声明问题变成了检索问题。</p>
+
+<p><strong>风险</strong>：脚本调试多了一层；一次失败的脚本可能浪费一轮已完成的工具调用；对提示词工程的要求更高。Pi 的应对是把默认值外推——codemode 默认不激活，用不用、怎么用，交给会话的主人。</p>
+
+<p><strong>可迁移</strong>：给模型表达力，而不是权限。语言放大智能，能力仍然攥在注入者手里——表达力与权限分离，是这条赌注的核心句法。</p>
+
+<hr class="sep">
+
+<h2 id="costs">最小化的代价：一个诚实的审视</h2>
+
+<p>这本书不想把最小化浪漫化。隔着一次大版本更新重看代价，有几条变了，有几条更清楚了。</p>
+
+<p><strong>第一，核心最小 ≠ 产品最小——这条更悬殊了。</strong><code>agent-loop.ts</code> 不到一千行，但 <code>agent-session.ts</code> 4,616 行，<code>InteractiveMode</code> 7,453 行，<code>pi-tui</code> 的源码两万行出头。最小化的是核心运行时，不是整个产品；产品该处理的事——四种模式、扩展系统、项目信任、MCP、codemode、TUI、输入——一件不少。Pi 的成就不在于代码少，而在于复杂性放对了地方。</p>
+
+<p><strong>第二，外推的复杂性有人要承担——承担的方式变了。</strong>旧版说：MCP 外推给扩展，用户要自己找/写扩展。v1.8.0 里这句话部分过时了——官方客户端与官方集成让 MCP 的开箱成本大幅下降。新的门槛出现在别处：codemode 的学习曲线、durable 的实验性（README 自己声明 API 随时会变）。「谁来承担」的答案从「自己写扩展」变成了「自己选策略」——门槛没有消失，只是换了形态。</p>
+
+<p><strong>第三，契约纪律是隐性成本——原样保留。</strong>「失败是数据」「must not throw」「工具自描述」靠纪律维持，不全靠编译器强制。一个偷偷抛异常的回调依然能破坏循环的假设。</p>
+
+<p><strong>第四条是新的：实验性的维护边界。</strong>旧版的第四条代价（两套远程协议并存需要收敛）已经用删除解决了——server 栈整个移除。但 durable/chord/env 这批实验包提出了新问题：它们站在官方叙事之外，API 不承诺稳定，文档也自认实验。书可以写它们，但叙事不能压在它们上面——这是本书处理它们的方式，也是维护者给自己划的边界。</p>
+
+<p>这些代价不是反对最小化的理由，而是理解它的必要部分。最小化用「使用者的门槛」和「纪律的维护」换取「核心的简洁」和「扩展的自由」。是否值得，取决于你的用户是谁、你的核心需要活多久。</p>
+
+<hr class="sep">
+
+<h2 id="practice">可迁移的经验</h2>
+
+<p>如果你只从这本书带走十条经验，让它们是这些：</p>
+
+<ol>
+<li><strong>复杂性守恒</strong>：复杂性不会消失，只会转移。决定系统品质的不是复杂性多少，而是它被放在哪里——以及转移之后，核心是否还认得出自己的边界。</li>
+<li><strong>分层即防火墙</strong>：严格单向依赖的层让复杂性被接口挡住；增长以新包的方式添加，而不是给核心加盖楼层。</li>
+<li><strong>机制与策略分离</strong>：核心提供小而稳定的机制，编排策略自由演进——甚至可以连官方策略都不留在核心里。</li>
+<li><strong>失败是数据</strong>：在流式系统里让失败成为事件/<code>Result</code>；推到极致，连进程死亡都能成为一条可重试的记录。</li>
+<li><strong>自描述组件</strong>：工具声明自己的 schema、并发、渲染、提示词；编排器无知，于是线性扩展。</li>
+<li><strong>会话是树</strong>：当历史需要回溯、分支、可逆压缩，把它建模为不可变树 + 位置指针——树也可以只是产品层的概念，不必是存储层的承诺。</li>
+<li><strong>能力清单优于边界检查</strong>：与其建一个「检查危险动作」的沙箱，不如建一个「除了注入的能力什么都没有」的沙箱。前者的安全取决于检查的完备，后者的安全取决于注入的克制。</li>
+<li><strong>事件流即契约</strong>：系统进展表达成事件流，每种使用方式只是它的一个投影；新增消费方式 = 新增订阅者。</li>
+<li><strong>类型化扩展，可替换的默认值</strong>：扩展面用强类型 API；内置功能做成可被第三方接管的扩展——「内置」与「核心」之间留一道门。</li>
+<li><strong>用评估驱动取舍</strong>：把「变好了吗」变成 baseline × candidate 的对照实验；让架构取舍成为可验证的假设，而非信仰。</li>
+</ol>
+
+<p>这十条里没有一条是 Pi Agent 独创的。它的价值在于把这套模式一以贯之地应用到五次大版本演进里，并用一次「删除自家实验代码」证明：这些原则连维护者自己也受约束。</p>
+
+<hr class="sep">
+
+<h2 id="golden">黄金路径，再看一眼</h2>
+
+<p>第 1 章我们建立了黄金路径。现在你知道了它的每一段底下是什么——以及两条 optional 支线如何汇入同一条管线：</p>
+
+<figure class="fig">
+  <div class="fig-box"><canvas data-fig="golden" data-w="1100" data-h="680"></canvas></div>
+  <figcaption>图 1：黄金路径，再看一眼——每个参与者都标注了章节出处；MCP 与 codemode 是两条可选支线，但走的是同一条工具管线。</figcaption>
+</figure>
+
+<p>这条路径上的每一段，都是一个独立可复用的层、一个被推到边缘的复杂性、一个刻意的取舍。当你理解了每一段为什么是这样，你就理解了 Pi Agent——不是记住它的 API，而是理解它的品味。</p>
+
+<hr class="sep">
+
+<h2 id="future">Agent 的未来，与最小化的位置</h2>
+
+<p>最后，谈谈未来。</p>
+
+<p>AI 编程 Agent 还在快速演进。模型越来越强，上下文窗口越来越大，工具生态（MCP 等）越来越丰富。在这样的趋势下，「最小化核心」会过时吗？</p>
+
+<p>v1.8.0 给了这个老问题两个新的论据。其一，codemode 是「智能在模型里」这条判断的实证：当模型强到可以写编排代码，框架最值钱的资产不再是「替模型决定怎么编排」，而是「给模型的编排一个安全、可治理的运行环境」——沙箱、管线、目录。其二，durable、chord、env 这批实验包说明最小化路线正在长出编码 Agent 之外的东西：一个可以承载「先落盘再展示」的会话运行时、一个跨进程对象模型、一个远程执行环境。它们都还实验，但方向一致——<strong>机制留在包里，策略交给使用者</strong>。</p>
+
+<p>更深的洞见不变：<strong>当模型本身承担了越来越多的「智能」，Agent 框架的核心价值就越倾向于「机制」而非「策略」。</strong>核心保持最小，才能跟上模型的进化；策略保持可插拔，才能容纳还没被发明的用法。v0.83.0 时代这是一个假设；v1.8.0 时代，MCP 客户端包与 codemode 沙箱让它看起来像一个正在兑现的承诺。</p>
+
+<p>这个赌注会赢吗？没人知道。但理解它为什么是一个<em>连贯的、自洽的、被认真执行的</em>赌注，本身就是这本书想给你的东西。</p>
+
+<hr class="sep">
+
+<h2 id="summary">最后一句话</h2>
+
+<p>Pi Agent 不是一个「功能更少」的 Claude Code。它是另一个问题的另一个答案。</p>
+
+<p>Claude Code 回答的是：「如何把尽可能多的能力，安全地内置给尽可能多的用户？」答案是综合体——庞大的单体、精密的权限、内置的一切。</p>
+
+<p>Pi Agent 回答的是：「如何让核心保持最小，同时让能力可以无限延伸？」答案是不断重申的那几件事：最小化核心、类型化扩展、容器隔离、独立的 MCP 客户端包、能力式沙箱、可插拔的策略。而在 v1.8.0，这份答案清单上最响的一行是：<strong>连自家实验，也有请出去的那一天。</strong></p>
+
+<p>两条路线都通向生产级 Agent。它们之间的选择，取决于你相信复杂性该由谁承担——框架的作者，还是框架的使用者。</p>
+
+<p>读完这本书，你未必会同意 Pi Agent 的每一个取舍。但你应该能看清：每一个取舍背后，都有一条连贯的逻辑，和一份对「复杂性该放在哪里」的明确回答。</p>
+
+<p>而这，正是架构最本质的工作。</p>
+
+<div id="pb-nav-holder"></div>
+</article>
+</div>
+</div>
+
+<script src="common.js?v=__CACHE_BUST__"></script>
+<script>
+PB.fig("golden", function (d) {
+  d.sequence({
+    x: 30, y: 16, w: 1040, rowH: 38, tailPad: 8,
+    participants: [
+      { id: "U", label: "用户 / TUI", tone: "accent" },
+      { id: "IM", label: "InteractiveMode", sub: "ch11", tone: "slate" },
+      { id: "AS", label: "AgentSession", sub: "ch9", tone: "teal" },
+      { id: "A", label: "Agent runLoop", sub: "ch3", tone: "gold" },
+      { id: "AI", label: "pi-ai", sub: "ch2", tone: "violet" },
+      { id: "T", label: "工具", sub: "ch4", tone: "slate" },
+      { id: "S", label: "会话树", sub: "ch5", tone: "violet" }
+    ],
+    steps: [
+      { from: "U", to: "IM", label: "输入并回车" },
+      { from: "IM", to: "AS", label: "prompt(text)" },
+      { from: "AS", to: "AS", kind: "self", label: "扩展拦截/skill展开/模板 (ch10,14)" },
+      { from: "AS", to: "A", label: "agent.prompt(messages)" },
+      { from: "A", to: "A", kind: "self", label: "convertToLlm (ch5)" },
+      { from: "A", to: "AI", label: "streamFn → streamSimple" },
+      { from: "AI", to: "A", kind: "return", label: "流式事件（失败也是事件）" },
+      { from: "A", to: "T", label: "executeToolCalls (并行/互斥)" },
+      { from: "T", to: "A", kind: "return", label: "ToolResultMessage" },
+      { kind: "note", label: "可选支线：MCP 工具 (ch15) 与 codemode 脚本 (ch16) 走同一条工具管线" },
+      { from: "A", to: "AS", kind: "return", label: "AgentEvent" },
+      { from: "AS", to: "IM", kind: "return", label: "AgentSessionEvent" },
+      { from: "IM", to: "U", kind: "return", label: "差分渲染 (ch12)" },
+      { from: "AS", to: "S", label: "持久化进会话树" },
+      { kind: "note", label: "太长则压缩 (ch7)" }
+    ]
+  });
+});
+</script>
+</body>
+</html>

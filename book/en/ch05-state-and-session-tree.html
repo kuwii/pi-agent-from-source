@@ -15,41 +15,53 @@
 <header class="chapter-head">
   <p class="chapter-kicker">Part II · Agent Core</p>
   <h1>Chapter 5: State, Messages, and the Session Tree</h1>
-  <p class="chapter-sub">Defensive copying in memory, the bridge at the message layer, the immutable session tree, and pluggable storage backends — Pi Agent splits "memory" into four layers</p>
+  <p class="chapter-sub">Defensive copying in memory, the bridge at the message layer, and the immutable session tree that retreated to the product layer — in v1.8.0 "memory" has fewer layers, and each one is thinner</p>
 </header>
 
-<h2 id="memory">What an Agent Needs to Remember</h2>
+<h2 id="memory">What Does the Agent Need to Remember</h2>
 
-<p>The previous chapters were about "actions": how the model gets called, how tools get executed. But an agent is more than its actions — it also has memory. It has to remember how far the conversation has gotten, which tools it has used, and which model it is currently using. An agent without state will keep repeating the same mistakes forever.</p>
+<p>The previous chapters were about <em>action</em>: how the model gets called, how tools get executed. But an agent is not only action — it has memory too. It must remember where the conversation stands, which tools were used, which model is active. An agent without state repeats its mistakes forever.</p>
 
-<p>Pi Agent's state is organized in two levels, matching two very different needs:</p>
+<p>Pi Agent's state comes in two layers, serving two utterly different sets of needs:</p>
 
 <ul>
-<li><strong>In-memory state</strong>: the current transcript and runtime flags held by the core <code>Agent</code> class. It has a short lifetime (one run), is read and written frequently, and needs no persistence.</li>
-<li><strong>Persistent state</strong>: the session tree. It has a long lifetime (across runs and restarts), needs to be forkable and compactable, and must be able to land on disk.</li>
+<li><strong>In-memory state</strong>: the current transcript and runtime flags held by the core <code>Agent</code> class. Short-lived (one run), read and written constantly, no persistence required.</li>
+<li><strong>Persistent state</strong>: the session tree. Long-lived (across runs, across restarts), branchable and compressible, and it has to land on disk.</li>
 </ul>
 
-<p>The relationship between these two levels — and Pi Agent's distinctive choice to model the persistent transcript as <strong>a tree</strong> rather than an array — is the subject of this chapter. The latter is the design that sets Pi Agent apart from most agents: it makes "fork a session", "go back three steps and try a different angle", and "compact without losing history" all first-class citizens.</p>
+<p>But the v1.8.0 map differs from the one the earlier edition drew, and two big changes deserve to be stated up front:</p>
+
+<ul>
+<li><strong>The session tree retreated to the product layer.</strong> In the earlier edition the session tree lived in <code>pi-agent-core</code>'s Harness layer, backed by a standalone <code>storage</code> package (later renamed <code>session-backends</code>) offering JSONL / SQLite / in-memory backends. Now: the Harness was asked out of the core (Chapter 6 tells the story), the <code>storage</code> / <code>session-backends</code> packages were deleted, and the session tree has exactly one home left — <code>SessionManager</code> in <code>pi-coding-agent</code>, with JSONL as the only backend.</li>
+<li><strong>Persistent orchestration got a new home.</strong> The durable harness — "commit to storage before anything is shown; survive a dead process" — moved into the experimental <code>@earendil-works/pi-durable</code> package, with sessions in <code>packages/durable/src/session/</code>. It and the product's <code>SessionManager</code> are two independent implementations. Chapter 6 tells the migration story; this chapter covers only the product-side one.</li>
+</ul>
+
+<p>In other words: the session tree didn't disappear — it was "downgraded" to private property of the product; cross-environment persistent orchestration was outsourced to a package still in its experimental phase. This chapter covers the former and acknowledges the latter's existence.</p>
 
 <hr class="sep">
 
 <h2 id="memory-state">Layer One: In-Memory State</h2>
 
-<p>The core <code>Agent</code> class (<code>packages/agent/src/agent.ts</code>) is a "stateful wrapper around the loop". Its doc comment is blunt:</p>
+<p>The core <code>Agent</code> class (<code>packages/agent/src/agent.ts</code>, 623 lines) is a "stateful wrapper around the loop". Its documentation says it plainly:</p>
 
 <blockquote>
 <p>Stateful wrapper around the low-level agent loop. <code>Agent</code> owns the current transcript, emits lifecycle events, executes tools, and exposes queueing APIs for steering and follow-up messages.</p>
 </blockquote>
 
-<h3>Copying Arrays with Accessor Properties</h3>
+<h3 id="accessors">Array-Copying Accessor Properties</h3>
 
-<p><code>Agent</code>'s state is created by <code>createMutableAgentState</code>. This function has a detail worth noting — <code>tools</code> and <code>messages</code> are not plain fields but getter/setter accessor properties, and the setters <strong>copy the array passed in</strong>:</p>
+<p><code>Agent</code>'s state is created by <code>createMutableAgentState</code>. This function has a detail worth noticing — <code>tools</code> and <code>messages</code> are not plain fields but getter/setter accessor properties, and the setter <strong>copies the incoming array</strong>:</p>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/agent.ts">function createMutableAgentState(initialState?) {
+<pre class="code" data-lang="ts" data-file="packages/agent/src/agent.ts">function createMutableAgentState(initialState?: AgentInitialState): MutableAgentState {
 	let tools = initialState?.tools?.slice() ?? [];
 	let messages = initialState?.messages?.slice() ?? [];
+	const initialMessage = createInitialSystemMessage(initialState?.systemPrompt, tools.map(toToolDeclaration));
+	if (messages[0]?.role !== "system" &amp;&amp; initialMessage) messages.unshift(initialMessage);
+
 	return {
-		systemPrompt: initialState?.systemPrompt ?? "",
+		get systemPrompt() {
+			return getCurrentSystemPrompt(messages);
+		},
 		model: initialState?.model ?? DEFAULT_MODEL,
 		thinkingLevel: initialState?.thinkingLevel ?? "off",
 		get tools() {
@@ -71,13 +83,33 @@
 	};
 }</pre>
 
-<p>The state fields fall into two groups. One group is <strong>configuration</strong> (<code>systemPrompt</code>, <code>model</code>, <code>thinkingLevel</code>, <code>tools</code>, <code>messages</code>), set by the caller; the other is <strong>runtime</strong> (<code>isStreaming</code>, <code>streamingMessage</code>, <code>pendingToolCalls</code>, <code>errorMessage</code>), maintained by <code>Agent</code> itself during a run and read-only from the outside.</p>
+<p>The copying setter is lightweight defensive immutability: after the caller assigns, mutating the original array no longer affects the <code>Agent</code>'s internal copy. Only the top level is copied, message objects are not deep-copied — a balance between "preventing accidental mutation of external arrays" and "copy cost".</p>
 
-<p>Why do the setters copy with <code>slice()</code>? It is a lightweight form of defensive immutability: after the caller writes <code>agent.state.messages = someArray</code>, later mutations of <code>someArray</code> do not affect the copy <code>Agent</code> holds internally. It only copies the top-level array (no deep copy of the message objects), striking a balance between "keeping the external array from being accidentally mutated" and "copy cost". Note that the <em>appends</em> to messages inside the loop (<code>context.messages.push(...)</code>) operate on the snapshot copied by <code>createContextSnapshot()</code>, not on this state array itself — as seen in Chapter 3, the loop receives <code>messages.slice()</code>.</p>
+<p>One v1.x change deserves a pause: <code>systemPrompt</code> is no longer a stored field but a <strong>getter derived from the transcript</strong> (<code>getCurrentSystemPrompt(messages)</code>). Why? Look at <code>pi-ai</code>'s <code>SystemMessage</code> type (<code>packages/ai/src/types.ts</code>):</p>
 
-<h3><code>processEvents</code>: The Event Reducer</h3>
+<pre class="code" data-lang="ts" data-file="packages/ai/src/types.ts">export interface SystemMessage {
+	role: "system";
+	/** Instruction text. On the leading message this is the base prompt; later, additional instructions. */
+	content: string | TextContent[];
+	/**
+	 * Named, ordered prompt sections rendered verbatim after `content`. The leading message
+	 * declares them; later messages replace sections by name, and `null` removes one. ...
+	 */
+	sections?: Record&lt;string, string | null&gt;;
+	/** Complete definitions of tools that become available at this point. */
+	toolsAdded?: Tool[];
+	/** Tools that stop being available at this point. */
+	toolsRemoved?: ToolReference[];
+	timestamp: number; // Unix timestamp in milliseconds
+}</pre>
 
-<p>Chapter 3 said the loop emits <code>AgentEvent</code>s via <code>emit</code>. The <code>Agent</code> class <strong>reduces</strong> those events into its own state. <code>processEvents</code> is that reducer:</p>
+<p>System messages now carry more than prompt text: <strong>named, ordered prompt sections</strong> (later messages replace a section by name; <code>null</code> removes one) and <strong>tool declaration changes</strong> (<code>toolsAdded</code> / <code>toolsRemoved</code> — exactly where Chapter 3's <code>declareToolChanges</code> broadcasts land, and where Chapter 4's exposure changes land too). The <code>AgentState</code> documentation states the idea plainly: the system prompt is "replayed from the transcript's system messages" — <strong>the transcript is the single source of truth for state</strong>; fields are just views of it.</p>
+
+<p>This design pays off when resuming a session: <code>AgentSession</code> restores one by simply replaying the system messages on the branch to rebuild "which tools were declared at the time" (<code>_restoreToolsFromTranscript</code>, <code>packages/coding-agent/src/core/agent-session.ts</code>). The old session tree's <code>ActiveToolsChangeEntry</code> entry therefore disappeared — the active tool set doesn't need to be stored separately; the transcript's system messages already keep the books.</p>
+
+<h3 id="reducer"><code>processEvents</code>: the Event Reducer</h3>
+
+<p>Chapter 3 said the loop emits <code>AgentEvent</code>s through <code>emit</code>. The <code>Agent</code> class <strong>reduces</strong> these events into its state. <code>processEvents</code> is that reducer:</p>
 
 <pre class="code" data-lang="ts" data-file="packages/agent/src/agent.ts">private async processEvents(event: AgentEvent): Promise&lt;void&gt; {
 	switch (event.type) {
@@ -114,18 +146,21 @@
 	}
 
 	const signal = this.activeRun?.abortController.signal;
+	if (!signal) {
+		throw new Error("Agent listener invoked outside active run");
+	}
 	for (const listener of this.listeners) {
 		await listener(event, signal);
 	}
 }</pre>
 
-<p>Two things are worth noting. First, a message is formally pushed into the <code>messages</code> array only at <code>message_end</code> — during <code>message_start</code>/<code>message_update</code> it exists solely in <code>streamingMessage</code>, the temporary "being generated" field. This way <code>state.messages</code> always holds "finished messages" while <code>streamingMessage</code> holds "the one in progress", and the UI can render them separately. Second, <code>pendingToolCalls</code> is updated by <strong>copying the entire Set and reassigning</strong> (<code>new Set(...)</code> then <code>add</code>/<code>delete</code>) rather than mutating in place — so any logic watching <code>pendingToolCalls</code> can detect updates through reference comparison.</p>
+<p>Two things are worth noticing. First, only <code>message_end</code> pushes a message into the <code>messages</code> array — during streaming the message exists only in the "being generated" temporary field <code>streamingMessage</code>, so <code>state.messages</code> always holds "finished messages". Second, <code>pendingToolCalls</code> updates <strong>copy the whole Set and reassign</strong> rather than mutating in place — logic watching for reference changes always detects the update. At the end there's a guard new in v1.x: listeners may only be invoked during an active run, or it throws — the time boundary of the event stream is now explicit.</p>
 
-<p>After reducing the state, <code>processEvents</code> <code>await</code>s each listener in subscription order. The listeners are where the product layer (<code>AgentSession</code>) hooks in — it translates <code>AgentEvent</code>s into the higher-level <code>AgentSessionEvent</code>s. Chapter 9 covers this in detail.</p>
+<p>After reducing state, <code>processEvents</code> <code>await</code>s each listener in subscription order. Listeners are where the product layer plugs in — <code>AgentSession</code> writes messages into the session tree here (details below).</p>
 
-<h3>Failure Is Also a Normal Event Sequence</h3>
+<h3 id="failure">Failure Is a Normal Event Sequence Too</h3>
 
-<p><code>Agent.prompt()</code> wraps each run with <code>runWithLifecycle</code>. If the executor throws unexpectedly (note: normally the loop does not throw, because every collaborator promises "never to throw" — this is the safety net), <code>handleRunFailure</code> converts the error <strong>into a normal event sequence</strong>:</p>
+<p>When <code>Agent.prompt()</code> starts a run, if the executor unexpectedly throws (normally the loop never throws — all collaborators promise "never throw"; this is the backstop), <code>handleRunFailure</code> <strong>converts it into a normal event sequence</strong>:</p>
 
 <pre class="code" data-lang="ts" data-file="packages/agent/src/agent.ts">private async handleRunFailure(error: unknown, aborted: boolean): Promise&lt;void&gt; {
 	const failureMessage = {
@@ -145,275 +180,272 @@
 	await this.processEvents({ type: "agent_end", messages: [failureMessage] });
 }</pre>
 
-<p>Even when an unexpected exception occurs, listeners still see a complete, well-formed event sequence (<code>message_start</code> → <code>message_end</code> → <code>turn_end</code> → <code>agent_end</code>), not a half-aborted mess with inconsistent state. This is the last line of defense for the "event stream contract": consumers can always receive <code>agent_end</code> and always reduce their state to a consistent point.</p>
+<p>Even when an unexpected exception happens, listeners still see a complete, legal event sequence (<code>message_start</code> → <code>message_end</code> → <code>turn_end</code> → <code>agent_end</code>), not a half-interrupted mess. This is the last guardian of the "event stream contract": consumers always receive <code>agent_end</code> and can always reduce state to a consistent point.</p>
 
-<h3>Reentrancy Guard and Two Queues</h3>
+<h3 id="queues">Reentrancy Protection and Two Queues</h3>
 
-<p><code>Agent.prompt()</code> begins with a reentrancy guard:</p>
-
-<pre class="code" data-lang="ts" data-file="packages/agent/src/agent.ts">async prompt(input, images?) {
-	if (this.activeRun) {
-		throw new Error(
-			"Agent is already processing a prompt. Use steer() or followUp() to queue messages, or wait for completion.",
-		);
-	}
-	// ...
-}</pre>
-
-<p>There can only be one active run at a time. Want to inject messages during a run? Use <code>steer()</code> or <code>followUp()</code> — they place messages into two <code>PendingMessageQueue</code>s:</p>
+<p><code>Agent.prompt()</code> opens with a reentrancy guard: only one active run at a time; to inject messages during a run, use <code>steer()</code> or <code>followUp()</code>. Both put messages into one of two <code>PendingMessageQueue</code>s:</p>
 
 <pre class="code" data-lang="ts" data-file="packages/agent/src/agent.ts">class PendingMessageQueue {
 	private messages: AgentMessage[] = [];
 	public mode: QueueMode; // "all" | "one-at-a-time"
 
-	drain(): AgentMessage[] {
-		if (this.mode === "all") {
-			const drained = this.messages.slice();
-			this.messages = [];
-			return drained;
-		}
+	peek(): AgentMessage[] {
+		if (this.mode === "all") return this.messages.slice();
 		const first = this.messages[0];
-		if (!first) return [];
-		this.messages = this.messages.slice(1);
-		return [first];
+		return first ? [first] : [];
+	}
+
+	drain(): AgentMessage[] {
+		const drained = this.peek();
+		this.messages = this.messages.slice(drained.length);
+		return drained;
 	}
 }</pre>
 
-<p><code>QueueMode</code> controls what <code>drain()</code> does: <code>"all"</code> drains every queued message in one go, <code>"one-at-a-time"</code> takes exactly one per call (the default). Recall from Chapter 3: <code>createLoopConfig</code> wires <code>steeringQueue.drain</code> to <code>getSteeringMessages</code> and <code>followUpQueue.drain</code> to <code>getFollowUpMessages</code>. So the two experiences — "the user interjecting while the agent works" and "queuing the next task" — are implemented through these two queues plus two callback slots. <code>one-at-a-time</code> mode gives each interjection its own independent turn instead of piling them together.</p>
+<p><code>QueueMode</code> controls the draining behavior: <code>"all"</code> takes everything at once, <code>"one-at-a-time"</code> (the default) takes only the oldest message each time. Recall Chapter 3: <code>drain</code> is wired into the loop's <code>getSteeringMessages</code> / <code>getFollowUpMessages</code> slots. The two experiences — "the user interrupts while the agent is working" and "the user queues the next task" — are implemented with these two queues and two slots.</p>
 
 <hr class="sep">
 
 <h2 id="messages">Layer Two: Messages and the Bridge</h2>
 
-<h3>The Extensible Message Union</h3>
+<h3 id="union">The Extensible Message Union</h3>
 
-<p>The message type flowing through the loop is <code>AgentMessage</code> (<code>packages/agent/src/types.ts</code>), a union type that <strong>can be extended via declaration merging</strong>:</p>
+<p>The message type flowing inside the loop is <code>AgentMessage</code> (<code>packages/agent/src/types.ts</code>), a union <strong>extendable via declaration merging</strong>:</p>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/types.ts">export interface CustomAgentMessages {} // 通过声明合并扩展
+<pre class="code" data-lang="ts" data-file="packages/agent/src/types.ts">export interface CustomAgentMessages {
+	// Empty by default - apps extend via declaration merging
+}
+
+/**
+ * AgentMessage: Union of LLM messages + custom messages.
+ * This abstraction allows apps to add custom message types while maintaining
+ * type safety and compatibility with the base LLM messages.
+ */
 export type AgentMessage = Message | CustomAgentMessages[keyof CustomAgentMessages];</pre>
 
-<p><code>Message</code> (from <code>pi-ai</code>) covers the standard <code>user | assistant | toolResult</code>. But a product can stuff its own message types into the <code>CustomAgentMessages</code> interface — the Harness layer extends it with types such as <code>bashExecution</code>, <code>custom</code>, <code>branchSummary</code>, and <code>compactionSummary</code>. These custom messages matter for the UI and for persistence (say, showing a compaction summary in the terminal), but the model neither needs nor understands them.</p>
+<p><code>Message</code> (from <code>pi-ai</code>) covers the standard <code>system | user | assistant | toolResult</code>. The product layer pushes its own message types into this interface via TypeScript's declaration merging (<code>packages/coding-agent/src/core/messages.ts</code>):</p>
 
-<h3><code>convertToLlm</code>: Internal Representation ≠ Wire Representation</h3>
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/messages.ts">// Extend CustomAgentMessages via declaration merging
+declare module "@earendil-works/pi-agent-core" {
+	interface CustomAgentMessages {
+		bashExecution: BashExecutionMessage;
+		custom: CustomMessage;
+		branchSummary: BranchSummaryMessage;
+		compactionSummary: CompactionSummaryMessage;
+	}
+}</pre>
+
+<p>Four custom messages, each with a job: <code>bashExecution</code> (a record of bash run directly in the session by an extension), <code>custom</code> (a generic message extensions inject into context), <code>branchSummary</code> (branch summaries), <code>compactionSummary</code> (compaction summaries). They matter for the UI and persistence, but the model doesn't need them and doesn't understand them.</p>
+
+<h3 id="bridge"><code>convertToLlm</code>: Internal Representation ≠ Wire Representation</h3>
 
 <p>This brings us to the bridge mentioned in Chapter 3. The default converter does exactly one thing — filtering:</p>
 
-<pre class="code" data-lang="ts">function defaultConvertToLlm(messages: AgentMessage[]): Message[] {
+<pre class="code" data-lang="ts" data-file="packages/agent/src/agent.ts">function defaultConvertToLlm(messages: AgentMessage[]): Message[] {
 	return messages.filter(
-		(message) =&gt; message.role === "user" || message.role === "assistant" || message.role === "toolResult",
+		(message) =&gt;
+			message.role === "system" ||
+			message.role === "user" ||
+			message.role === "assistant" ||
+			message.role === "toolResult",
 	);
 }</pre>
 
-<p>It filters out every custom message (whose <code>role</code> is not one of those three), keeping only what the provider understands. The product layer uses a <code>convertToLlmWithBlockImages</code> variant (in <code>packages/coding-agent/src/core/messages.ts</code>) that additionally handles image blocking.</p>
+<p>It filters out all custom messages, leaving only the four roles providers understand. The product layer uses a <code>convertToLlmWithBlockImages</code> variant (<code>packages/coding-agent/src/core/sdk.ts</code>) that, after filtering, additionally blocks images: when the <code>blockImages</code> setting is on, every <code>ImageContent</code> is replaced with a placeholder text (with consecutive placeholders deduplicated) — and the setting is checked <strong>dynamically</strong>, so mid-session changes take effect immediately.</p>
 
-<p>The elegance of this design: <strong>the transcript may hold any kind of message, but what is sent to the model is always a clean subset.</strong> UI messages, compaction summaries, branch summaries, bash execution records — they all live in the transcript, get persisted, get rendered, but are filtered or converted away by the <code>convertToLlm</code> bridge before every model call. Separating the internal representation from the wire representation lets Pi Agent extend message types freely without polluting the provider protocol. The <code>AgentLoopConfig</code> docs even give an example: converting <code>custom</code> messages into <code>user</code> messages and filtering out <code>notification</code> messages.</p>
-
-<p><code>convertToLlm</code> also carries a "must not throw" contract — it must return a safe fallback, because throwing would "interrupt the underlying loop without producing a normal event sequence". Once again, contract discipline guards the loop's simplicity.</p>
+<p>The elegance of this design: <strong>the transcript can hold any kind of message, but what goes to the model is always a clean subset.</strong> Separating internal representation from wire representation lets Pi Agent freely extend message types without polluting the provider protocol.</p>
 
 <hr class="sep">
 
-<h2 id="session-tree">Layer Three: The Session Tree</h2>
+<h2 id="session-tree">Layer Three: the Session Tree (Product Layer)</h2>
 
-<p>Now for the centerpiece of this chapter. In-memory state handles "this one run", but the agent also needs memory that spans runs — session persistence. Most agents store the transcript as a flat array of messages. Pi Agent does not. It models the transcript as <strong>an appendable, forkable tree of immutable entries</strong>.</p>
+<p>In-memory state solves "this one run", but the agent also needs memory "across runs". Most agents store the transcript as a flat message array. Pi Agent doesn't — it models the transcript as <strong>a tree of immutable, appendable, branchable entries</strong>, living in <code>SessionManager</code> (<code>packages/coding-agent/src/core/session-manager.ts</code>, 2,055 lines). The class's doc comment is worth reading word for word:</p>
 
-<h3>Why Not an Array</h3>
+<blockquote>
+<p>Manages conversation sessions as append-only trees stored in JSONL files.<br>
+Each session entry has an id and parentId forming a tree structure. The "leaf" pointer tracks the current position. Appending creates a child of the current leaf. Branching moves the leaf to an earlier entry, allowing new branches without modifying history.</p>
+</blockquote>
+
+<h3 id="why-tree">Why Not an Array</h3>
 
 <p>Consider a few real needs:</p>
 
 <ul>
-<li>The user wants to "go back three steps and ask again from a different angle" — an array cannot do this short of copying the whole array.</li>
-<li>The user wants to "fork this session so two branches explore independently" — an array requires a full copy.</li>
-<li>The context is too long and needs compaction, but "compaction" should not actually delete history (the user may want to look back) — in an array, deletion is deletion.</li>
+<li>The user wants to "go back three steps and try a different angle" — an array can't do that without copying the whole array.</li>
+<li>The user wants to "fork this session and let two branches explore separately" — an array needs a full copy.</li>
+<li>The context is getting too long and needs compaction, but compaction shouldn't actually delete history — in an array, deletion is deletion.</li>
 </ul>
 
-<p>The tree structure makes all of these natural: history is a set of immutable nodes, and the "current position" is just a pointer to some node (the <code>leaf</code>). Going back = moving the pointer; forking = growing a new branch from some node; compacting = inserting a summary node rather than deleting old ones.</p>
+<p>A tree makes all of these natural: history is immutable nodes, and "current position" is just a pointer to one of them (the leaf). Going back = moving the pointer; forking = growing a new branch from a node; compacting = inserting a summary node instead of deleting old ones.</p>
 
-<h3>Entries: The Nodes of the Tree</h3>
+<h3 id="entries">Entries: Eleven Types</h3>
 
-<p>The nodes of the session tree are <code>SessionTreeEntry</code> (<code>packages/agent/src/harness/types.ts</code>), a union of 11 types:</p>
+<p>The tree's nodes are <code>SessionEntry</code> (same file); in v1.8.0 it is a union of eleven types:</p>
 
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/types.ts">export type SessionTreeEntry =
-	| MessageEntry            // 一条消息（user/assistant/toolResult/自定义）
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/session-manager.ts">export type SessionEntry =
+	| SessionMessageEntry     // 一条消息（system/user/assistant/toolResult/自定义）
 	| ThinkingLevelChangeEntry // thinking 级别变更
 	| ModelChangeEntry         // 模型变更
-	| ActiveToolsChangeEntry   // 激活工具集变更
+	| UsageEntry               // 用量记录（如 cache warming 的 token 花费）
 	| CompactionEntry          // 压缩摘要
 	| BranchSummaryEntry       // 分支摘要
-	| CustomEntry              // 自定义条目
-	| CustomMessageEntry       // 自定义消息条目
-	| LabelEntry               // 标签
-	| SessionInfoEntry         // 会话信息（如名称）
-	| LeafEntry;               // 叶指针：记录当前活跃叶</pre>
+	| CustomEntry              // 自定义条目（扩展状态，不进上下文）
+	| CustomMessageEntry       // 自定义消息条目（进上下文）
+	| ContextEditEntry         // 对早期条目的追加式改写
+	| LabelEntry               // 标签/书签
+	| SessionInfoEntry;        // 会话信息（如用户起的名字）</pre>
 
-<p>Every entry has an <code>id</code>, a <code>parentId</code> (the edge of the tree), a <code>timestamp</code>, and a <code>type</code>. Note that this stores more than messages — model switches, thinking-level changes, and tool-set changes are all entries. That means the "complete history of a session" includes <em>configuration changes</em>, not just conversation content. Looking back at a session, you can see things like "the user switched to a stronger model at turn 5".</p>
+<p>Every entry has an <code>id</code>, a <code>parentId</code> (the tree's edge), a <code>timestamp</code>, and a <code>type</code>. Note that it's not only messages — model switches, thinking-level changes, and usage records are all entries. "The complete history of a session" includes <em>configuration and cost changes</em>, not just conversation content.</p>
 
-<p><code>LeafEntry</code> is special: it carries no content — it is just a <strong>navigation marker</strong> recording "which entry is the currently active leaf". The session's "current position" is wherever the leaf points.</p>
-
-<h3>Branching: Moving the Leaf</h3>
-
-<p>The <code>Session</code> class (<code>packages/agent/src/harness/session/session.ts</code>) wraps operations on the storage. <code>appendMessage</code> appends a message entry (returning the new entry's id); <code>moveTo(entryId, summary?)</code> repoints the leaf:</p>
-
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/session/session.ts">async moveTo(entryId, summary?): Promise&lt;...&gt; {
-	// 把 leaf 重新指向 entryId，实现分支/回溯
-}</pre>
-
-<p><code>moveTo</code> deletes nothing — it simply moves the leaf pointer to another entry. If that entry is a node on some old branch, subsequent <code>appendMessage</code> calls grow a new branch from there. That is how "go back three steps and try a different angle" works: <code>moveTo</code> the node from three steps ago, then keep appending. The old branch still lives in the tree, ready to be <code>moveTo</code>'d back to at any time.</p>
-
-<p><code>getBranch(fromId?)</code> returns the path from the leaf (or a given node) to the root — that is, every entry on "the current branch":</p>
-
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/session/session.ts">async getBranch(fromId?: string): Promise&lt;SessionTreeEntry[]&gt; {
-	// 返回 getPathToRootOrCompaction(leafId)
-}</pre>
-
-<h3>From Tree to Context: <code>buildSessionContext</code></h3>
-
-<p>The model does not need a tree — it needs a linear sequence of messages. <code>buildSessionContext</code> folds "the path of the current branch" into a <code>SessionContext</code>:</p>
-
-<pre class="code" data-lang="ts">export interface SessionContext {
-	messages: AgentMessage[];
-	thinkingLevel: string;
-	model: { provider: string; modelId: string } | null;
-	activeToolNames: string[] | null;
-}</pre>
-
-<p>The folding does two things: first, it derives the current model, thinking level, and active tools from the <code>ModelChangeEntry</code>/<code>ThinkingLevelChangeEntry</code>/<code>ActiveToolsChangeEntry</code> entries in the path (configuration "accumulates along the path"); second, it projects <code>MessageEntry</code>s and friends into an <code>AgentMessage[]</code>.</p>
-
-<h3>Compaction Takes Effect at Context-Build Time</h3>
-
-<p>The most crucial part is how compaction is handled. Recall from Chapter 1: Pi Agent's compaction does not delete history. So how does compaction reduce the tokens sent to the model? The answer is in <code>defaultContextEntryTransform</code> (<code>packages/agent/src/harness/session/session.ts</code>):</p>
-
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/session/session.ts">export function defaultContextEntryTransform(pathEntries: readonly SessionTreeEntry[]): SessionTreeEntry[] {
-	// 找到路径里最后一个 compaction 条目
-	let compaction: CompactionEntry | null = null;
-	for (const entry of pathEntries) {
-		if (entry.type === "compaction") compaction = entry;
-	}
-	if (!compaction) return [...pathEntries]; // 没有压缩，原样返回
-
-	// 有压缩：上下文 = [压缩摘要] + 保留的尾部
-	const entries: SessionTreeEntry[] = [compaction];
-	const compactionIdx = pathEntries.findIndex((e) =&gt; e.type === "compaction" &amp;&amp; e.id === compaction.id);
-	if (compaction.retainedTail) {
-		for (let i = compactionIdx + 1; i &lt; pathEntries.length; i++) entries.push(pathEntries[i]!);
-		return entries;
-	}
-	if (compaction.firstKeptEntryId) {
-		// 从 firstKeptEntryId 开始保留压缩点之前的部分
-		// ...
-	}
-	for (let i = compactionIdx + 1; i &lt; pathEntries.length; i++) entries.push(pathEntries[i]!);
-	return entries;
-}</pre>
-
-<p>The logic: if a <code>compaction</code> entry exists in the path, the context sent to the model becomes "<strong>compaction summary + the retained tail after the compaction point</strong>". The raw history before the compaction point is not deleted — it is still in the tree — it is simply replaced by the summary when the context is built.</p>
-
-<p>This is an elegant separation: <strong>the storage layer keeps the full history, and the context-building layer decides what goes to the model.</strong> Compaction is a property of the "context view", not of "storage". So a user can <code>moveTo</code> back before the compaction point and re-expand that history — compaction is a reversible view transformation, not irreversible data deletion. Chapter 7 details how compaction summaries are generated.</p>
-
-<h3>The Storage Interface: <code>SessionStorage</code></h3>
-
-<p>Persistence of the session tree is abstracted behind the <code>SessionStorage</code> interface (<code>packages/agent/src/harness/types.ts</code>):</p>
-
-<pre class="code" data-lang="ts" data-file="packages/agent/src/harness/types.ts">export interface SessionStorage&lt;TMetadata extends SessionMetadata = SessionMetadata&gt; {
-	getMetadata(): Promise&lt;TMetadata&gt;;
-	getLeafId(): Promise&lt;string | null&gt;;
-	setLeafId(leafId: string | null): Promise&lt;LeafEntry&gt;;
-	createEntryId(): Promise&lt;string&gt;;
-	appendEntry(entry: SessionTreeEntry): Promise&lt;void&gt;;
-	getEntry(id: string): Promise&lt;SessionTreeEntry | undefined&gt;;
-	findEntries&lt;TType extends SessionTreeEntry["type"]&gt;(type: TType): Promise&lt;Array&lt;Extract&lt;SessionTreeEntry, { type: TType }&gt;&gt;&gt;;
-	getLabel(id: string): Promise&lt;string | undefined&gt;;
-	getSessionName(): Promise&lt;string | undefined&gt;;
-	getSessionStats(): Promise&lt;SessionStats&gt;;
-	getPathToRootOrCompaction(leafId: string | null): Promise&lt;SessionTreeEntry[]&gt;;
-	getEntries(options?: SessionEntryCursorOptions): Promise&lt;SessionTreeEntry[]&gt;;
-}</pre>
-
-<p>The core operations are <code>appendEntry</code> (append an immutable entry), <code>setLeafId</code> (move the leaf, i.e., branch), and <code>getPathToRootOrCompaction</code> (get the current branch path, stopping at the compaction point or the root). This interface is the key to pluggable storage backends — the core defines "what operations the session tree needs", and how they are actually stored is the backend's business.</p>
-
-<hr class="sep">
-
-<h2 id="storage">Layer Four: Storage Backends</h2>
-
-<p><code>SessionStorage</code> has three implementations, showing a progression "from simple to powerful".</p>
-
-<h3>JSONL: The Default Lightweight Backend</h3>
-
-<p>The default backend is JSONL (one JSON object per line). The Harness layer of <code>pi-agent-core</code> provides <code>JsonlSessionStorage</code> (<code>packages/agent/src/harness/session/jsonl-storage.ts</code>), and the product layer <code>pi-coding-agent</code> has its own <code>SessionManager</code> (<code>packages/coding-agent/src/core/session-manager.ts</code>) built on JSONL:</p>
-
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/session-manager.ts">export class SessionManager {
-	static create(cwd, sessionDir?, options?);
-	static forkFrom(sourcePath, cwd, sessionDir?, options?);
-	appendMessage(message): string;
-	appendModelChange(provider, modelId);
-	appendThinkingLevelChange(level);
-	getBranch(fromId?): SessionEntry[];
-	buildSessionContext(): SessionContext;
-	// ...
-}</pre>
-
-<p>A session is a JSONL file: one <code>SessionHeader</code> plus a series of typed entries. Appending is appending a line — simple, append-only, human-readable, easy to back up and version-control. Forking a session (<code>forkFrom</code>) means copying the file and setting <code>parentSessionPath</code>. For a single-user local CLI, JSONL is exactly the right choice — no database dependency, no migration burden.</p>
-
-<h3>SQLite: The Optional Power Backend</h3>
-
-<p>When sessions multiply and full-text search and fast opening are needed, JSONL's "replay the whole file on every open" becomes a bottleneck. <code>pi-storage-sqlite-node</code> (<code>packages/storage/sqlite-node</code>) offers a SQLite backend, <code>SqliteSessionStorage</code>, implementing the same <code>SessionStorage</code> interface.</p>
-
-<p>Its database schema (<code>packages/storage/sqlite-node/src/sqlite/migrations/001_initial.sql</code>) stores the session tree as relational tables:</p>
+<p>Compared to the earlier edition, this list has three changes, each worth a word:</p>
 
 <ul>
-<li><code>sessions</code>: session metadata + <code>active_leaf_id</code></li>
-<li><code>session_entries</code>: primary key <code>(session_id, id)</code>, with <code>entry_seq</code> (monotonically increasing), <code>parent_id</code> (the tree edge), <code>type</code>, <code>payload</code> (JSON)</li>
-<li><code>branch_entries</code>: materialized branch membership</li>
-<li><code>session_materialized</code> / <code>entry_materialized</code>: precomputed aggregate state</li>
+<li><strong><code>LeafEntry</code> is gone.</strong> The leaf is no longer a kind of entry in the tree but an in-memory field of <code>SessionManager</code> (<code>private leafId: string | null</code>). The file is a purely append-only JSONL; "current position" is an inference read from the file, not a record written into it.</li>
+<li><strong><code>ActiveToolsChangeEntry</code> is gone.</strong> The active tool set is carried by the transcript's system messages (<code>toolsAdded</code> / <code>toolsRemoved</code>) — as noted above, resuming a session just replays them. One piece of state, one place stored; no duplicates.</li>
+<li><strong>Two new members: <code>UsageEntry</code> and <code>ContextEditEntry</code>.</strong> The former makes "where this session's tokens went" a first-class citizen of the tree (for example, tokens burned by cache warming); the latter is the most interesting new member of this chapter, covered separately below.</li>
 </ul>
 
-<p>Two optimizations are worth noting. First, <strong>materialized aggregates</strong>: <code>SessionMaterializedState</code> caches <code>messageCount</code>, token counts, total cost, the current model, and so on. Each <code>appendEntry</code> updates these aggregates incrementally (<code>applyEntryToMaterializedState</code>), so opening a session does not require replaying every entry — just read the materialized state. Second, <strong>FTS5 full-text search</strong>: <code>createSqliteSessionSearch</code> builds a search index with SQLite's FTS5 (trigram tokenizer), and <code>search()</code> runs a <code>MATCH</code> query ranked by <code>bm25()</code>. This makes "search for that auth bug across all my sessions" possible.</p>
+<h3 id="context-edit"><code>ContextEditEntry</code>: Append-Only "Editing History"</h3>
 
-<p>The key point: the SQLite backend and the JSONL backend implement <strong>the same interface</strong>. The core code (the <code>Session</code> class, <code>buildSessionContext</code>) has no idea whether the backing store is a file or a database. That is the value of interface abstraction — storage backends are genuinely pluggable.</p>
+<p>The tree is append-only and entries are immutable — so what if the user wants to fix a sentence they got wrong earlier? The answer is a seemingly contradictory entry type:</p>
 
-<h3>InMemory: Testing and Throwaway Use</h3>
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/session-manager.ts">/** Content that an append-only context edit may replace without changing message metadata. */
+export type ContextEditableContent =
+	| UserMessage["content"]
+	| AssistantMessage["content"]
+	| ToolResultMessage["content"]
+	| CustomMessage["content"];
 
-<p>There is also <code>InMemorySessionStorage</code> (<code>packages/agent/src/harness/session/memory-storage.ts</code>), which keeps entries in memory. It serves testing (evals use <code>SettingsManager.inMemory()</code> and throwaway sessions) and temporary scenarios that need no persistence.</p>
+/** Append-only change to one earlier entry's contribution to model context. */
+export interface ContextEditEntry extends SessionEntryBase {
+	type: "context_edit";
+	targetId: string;
+	/** Null omits the target from model context. A value replaces only its content. */
+	replacement: { content: ContextEditableContent } | null;
+}</pre>
 
-<hr class="sep">
+<p>Read the keywords in the comment: <strong>"an earlier entry's contribution to model context"</strong>. A context edit does not modify the historical entry itself — the targeted entry stays exactly as it was in the tree — it only changes that entry's <em>contribution to the model's context</em>: a <code>null</code> <code>replacement</code> removes the target from the model context; a value replaces only its content. History immutable, view mutable. Chapter 7 shows how compaction works together with it.</p>
 
-<h2 id="walkthrough">Walkthrough: The Lifecycle of a Session</h2>
+<h3 id="branching">Branching: Moving the Leaf</h3>
 
-<p>Let's tie the layers together. You run <code>pi</code>, type a few prompts, switch models midway, and then fork the session.</p>
+<p><code>SessionManager</code>'s branching operations are as clean as pointer games:</p>
+
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/session-manager.ts">branch(branchFromId: string): void {
+	if (!this.byId.has(branchFromId)) {
+		throw new Error(`Entry ${branchFromId} not found`);
+	}
+	this.leafId = branchFromId;
+}
+
+/**
+ * Reset the leaf pointer to null (before any entries).
+ * The next appendXXX() call will create a new root entry (parentId = null).
+ */
+resetLeaf(): void {
+	this.leafId = null;
+}</pre>
+
+<p><code>branch(id)</code> only moves the leaf pointer — it deletes nothing. The next <code>appendXXX()</code> grows a new branch from there; the old branch stays intact and can be moved back to at any time. There's also <code>branchWithSummary()</code>: moving while appending a <code>BranchSummaryEntry</code> that captures "what happened on the abandoned path" and carries it into the new branch.</p>
+
+<p>On the append path there's a consistency guard new in v1.x worth quoting (from <code>_appendEntry</code>):</p>
+
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/session-manager.ts">private _appendEntry(entry: SessionEntry): void {
+	const previousLeafId = this.leafId;
+	this.fileEntries.push(entry);
+	this.byId.set(entry.id, entry);
+	this.leafId = entry.id;
+	try {
+		this._persist(entry);
+	} catch (error) {
+		// Keep memory in line with the file: an entry that was not written must not become the
+		// parent of later entries, or the file would hold entries pointing to a missing parent.
+		this.fileEntries.pop();
+		this.byId.delete(entry.id);
+		this.leafId = previousLeafId;
+		throw error;
+	}
+}</pre>
+
+<p>On a write failure, memory is rolled back to its pre-append state — the comment explains why: an entry that wasn't written must never become the parent of later entries, or the file would hold dangling edges pointing at missing parents. Disk and memory, always in agreement.</p>
+
+<figure class="fig">
+  <div class="fig-box"><canvas data-fig="session-tree" data-w="880" data-h="470"></canvas></div>
+  <figcaption>Figure 1: A session tree. The top row is the current branch (the leaf is at the right end), the middle row is the shelved old branch, and the bottom is the context the model actually sees — a compaction summary plus the kept tail. All history lives in the tree; the view is just one projection of it.</figcaption>
+</figure>
+
+<h3 id="projection">From Tree to Context: a Three-Stage Projection</h3>
+
+<p>What the model needs is not a tree but a linear message sequence. v1.8.0 splits "tree → context" into three pure functions, layered one on another:</p>
 
 <ol>
-<li><strong>Startup</strong>: <code>SessionManager.create(cwd)</code> creates a JSONL file and writes a <code>SessionHeader</code>. The leaf is empty.</li>
-<li><strong>First message</strong>: <code>appendMessage(userMessage)</code> appends a <code>MessageEntry</code> (its <code>parentId</code> points at the root), and the leaf moves to it.</li>
-<li><strong>Assistant reply + tools</strong>: the assistant and <code>toolResult</code> messages produced by the loop are <code>appendMessage</code>'d one after another, each entry's <code>parentId</code> pointing at the previous one, forming a chain.</li>
-<li><strong>Model switch</strong>: you switch to a stronger model with <code>/model</code>. <code>appendModelChange(provider, modelId)</code> appends a <code>ModelChangeEntry</code>. From then on, <code>buildSessionContext</code> derives "the current model has changed" from it.</li>
-<li><strong>Compaction</strong>: the context is nearly full. The compaction logic generates a summary, and <code>appendCompaction(...)</code> appends a <code>CompactionEntry</code>. History is not deleted — but from now on, <code>defaultContextEntryTransform</code> replaces everything before the compaction point with "summary + tail".</li>
-<li><strong>Fork</strong>: you want a different angle. <code>moveTo(the entryId from three steps ago)</code> moves the leaf back (appending a <code>LeafEntry</code> to record the new position), then <code>appendMessage(new user message)</code> grows a new branch from there. The old branch is intact, and the <code>/tree</code> command shows the whole tree.</li>
+<li><strong><code>buildSessionPath</code></strong>: walk from the leaf (or a given node) back to the root along <code>parentId</code>, then reverse to get the current branch path.</li>
+<li><strong><code>buildContextEntries</code></strong>: apply compaction on the path — find the last <code>compaction</code> entry, and the context becomes "<strong>the compaction entry + the older entries kept from <code>firstKeptEntryId</code> onward (skipping system messages) + every entry after the compaction</strong>". The original history before the compaction point is replaced by the summary — but only in this view.</li>
+<li><strong><code>buildSessionProjection</code></strong>: apply context edits on the compaction-aware entry list (collect <code>context_edit</code> entries on the path, rewrite the targeted entries' contributions by <code>targetId</code>), then project each entry into messages — <code>sessionEntryToContextMessages</code> does the concrete mapping: message entries pass through as-is, <code>custom_message</code> becomes a custom message, <code>branch_summary</code> becomes a branch summary message, <code>compaction</code> becomes "(the snapshot's system message) + a compaction summary message".</li>
 </ol>
 
-<p>Throughout, the in-memory <code>Agent.state.messages</code> holds "the linear transcript of the current run", while the persistent session tree holds "the complete, forkable history". The two are projected into each other via <code>buildSessionContext</code> (tree → linear context) and <code>appendMessage</code> (linear messages → tree entries).</p>
+<p>Finally <code>buildSessionContext()</code> extracts <code>{ messages, thinkingLevel, model }</code> from the projection. The derivation of model and thinking level has one update too: besides accumulating <code>ModelChangeEntry</code>s along the path, <strong>the <code>provider</code>/<code>model</code> fields carried by assistant messages also count</strong> — the most recently speaking model is the current model; no explicit change entry is required.</p>
+
+<p>This is an elegant separation: <strong>the storage layer keeps the complete history; the context-building layer decides what goes to the model.</strong> Compaction and context edits are properties of the "view", not of "storage". The user can <code>branch()</code> back before a compaction point and unfold that history again — a reversible view transformation, not an irreversible data deletion. How compaction summaries are generated is Chapter 7's protagonist.</p>
 
 <hr class="sep">
 
-<h2 id="practice">Practical Takeaways</h2>
+<h2 id="storage">Layer Four: Storage — JSONL Only, and Lazier Than Ever</h2>
+
+<p>The earlier edition showed three pluggable backends here: JSONL, SQLite (with FTS5 full-text search), and in-memory. In v1.8.0 the product layer has exactly one: <strong>JSONL, one JSON object per line</strong>. A session is one file: a <code>SessionHeader</code> plus a series of typed entries. The standalone <code>storage</code> / <code>session-backends</code> packages were deleted together with the SQLite backend.</p>
+
+<p>Why cut it? The author's arithmetic was probably this: for a single-user local CLI with a bounded number of sessions, JSONL's "append a line" is enough; the indexing, migration, and search complexity SQLite brings doesn't pay for itself in a single-user scenario. And needs like "search across many sessions" can be solved by the model itself — just grep the session directory. <strong>This is how complexity conservation shows up here: delete the infrastructure and hand the problem back to the role best suited to handle it.</strong></p>
+
+<p>The remaining JSONL implementation has two refined details.</p>
+
+<p><strong>First, file creation is deliberately deferred.</strong> Opening a session does not create the file — the file is created only when the first <em>conversation</em> message (user or assistant) lands; pure setup entries (model, thinking level, system prompt) stay in memory only. The comment cites issue #10000: counting from "the user message" rather than "the first assistant reply" guarantees the prompt is already on disk even if the first turn never completes. Opening pi and closing it without chatting leaves no file behind.</p>
+
+<p><strong>Second, writes are synchronous and atomic.</strong> The first flush uses <code>openSync(path, "wx")</code> (exclusive creation) to write all entries at once; afterwards each entry appends one line. Together with the rollback guard from the previous section, the file's invariant always holds: no entry ever points at a missing parent.</p>
+
+<p>As for "stronger" persistence — transactions, cursors, multi-document, surviving a dead process — v1.8.0 gave it a new home: <code>@earendil-works/pi-durable</code> carries its own full storage layer (<code>jsonl</code> / <code>sqlite</code> / <code>indexeddb</code> / <code>memory</code> under <code>packages/durable/src/storage/</code>), built on chord's document and delta abstractions. That is a separate system designed for "persistent orchestration", existing in parallel with the product's <code>SessionManager</code>. Chapter 6 covers why it exists and its blood relation to the old AgentHarness.</p>
+
+<hr class="sep">
+
+<h2 id="walkthrough">Walkthrough: the Lifecycle of a Session</h2>
+
+<p>Let's string the layers together. You run <code>pi</code>, type a few prompts, switch models midway, and open a branch.</p>
+
+<ol>
+<li><strong>Startup</strong>: <code>SessionManager.create(cwd)</code> is ready — but <em>writes no file</em>. The leaf is empty.</li>
+<li><strong>First message</strong>: the user message goes through <code>appendMessage()</code> — triggering the first flush, creating the file, and writing the header plus all in-memory entries. The leaf moves to it.</li>
+<li><strong>Assistant replies + tools</strong>: <code>AgentSession</code> listens to the <code>Agent</code>'s event stream; every <code>message_end</code> carrying a system/user/assistant/toolResult message is written into the tree via <code>appendMessage()</code>; <code>custom</code> messages go through <code>appendCustomMessageEntry()</code>. Each entry's parentId points at the previous one, forming a chain.</li>
+<li><strong>Switching models</strong>: you <code>/model</code> into a stronger model. <code>appendModelChange(provider, modelId)</code> appends a <code>ModelChangeEntry</code>; meanwhile the provider/model fields carried by assistant messages start recording the new model too.</li>
+<li><strong>Compaction</strong>: the context is nearly full. Compaction generates a summary and <code>appendCompaction(...)</code> appends a <code>CompactionEntry</code> (carrying the summary, <code>firstKeptEntryId</code>, and a snapshot of the system message at the compaction boundary). History isn't deleted — but from now on <code>buildContextEntries</code> replaces everything before the compaction point with "summary + kept tail".</li>
+<li><strong>Branching</strong>: you want to try a different angle. <code>branch(the entry id from three steps ago)</code> moves the leaf back, then <code>appendMessage(new user message)</code> grows a new branch from there. The old branch stays intact, the <code>/tree</code> command shows the whole tree; when the session is resumed, the active tool set is rebuilt by replaying the system messages on the branch.</li>
+</ol>
+
+<p>Throughout, the in-memory layer's <code>Agent.state.messages</code> holds "the linear transcript of the current run", while the persistent layer's session tree holds "the complete, branchable history". The two project into each other via <code>buildSessionContext()</code> (tree → linear context) and event-driven <code>appendMessage()</code> (linear messages → tree entries).</p>
+
+<hr class="sep">
+
+<h2 id="practice">Practice</h2>
 
 <p>Pi Agent's state design offers four transferable patterns for "how to manage an agent's state and history".</p>
 
-<p><strong>Separate in-memory state from persistent state.</strong> In-memory state (the current transcript, runtime flags) uses mutable objects with accessor properties, favoring lightweight reads/writes and defensive copying; persistent state (session history) uses an immutable entry tree, favoring forkability and compaction. The problem it solves: one mechanism serving two access patterns ends up uncomfortable for both. Two layers of state correspond to two lifecycles and two needs.</p>
+<p><strong>Separate in-memory state from persistent state.</strong> In-memory state uses mutable objects with accessor properties for lightweight reads/writes and defensive copying; persistent state uses an immutable entry tree for branching and compaction. The problem it solves: one mechanism serving two access patterns at once, leaving both sides uncomfortable.</p>
 
-<p><strong>Reduce events rather than mutating state directly.</strong> The loop emits events, <code>Agent</code> reduces them into state, and listeners consume the events. The problem it solves: state mutations scattered everywhere and UI coupled to logic. When every state change flows through the same event stream, you get "any consumer can rebuild the state" for free — TUI, print, and RPC are all different projections of the same reduction.</p>
+<p><strong>Make the transcript the single source of truth.</strong> The system prompt is a derived view of the transcript; the active tool set is rebuilt by replaying system messages; the model identity is read from the last assistant message. The problem it solves: storing the same state in two places guarantees eventual inconsistency. When "storing" happens in exactly one place and everything else is "computing", resume and branching are just replays.</p>
 
-<p><strong>Internal representation ≠ wire representation; connect them with a bridge.</strong> The transcript may hold arbitrary custom message types, but what goes to the model is always the clean filtered/converted subset. The problem it solves: stuffing things into messages for the UI or persistence ends up polluting the provider protocol. When <code>convertToLlm</code> is the only exit, the internals can extend freely without affecting the outside.</p>
+<p><strong>Internal representation ≠ wire representation; connect them with a bridge.</strong> The transcript can hold any custom message type, but what goes to the model is always a filtered/transformed clean subset. The problem it solves: stuffing things into messages for the UI or persistence, then polluting the provider protocol. When <code>convertToLlm</code> is the only exit, the inside can extend freely without affecting the outside.</p>
 
-<p><strong>Model history as an immutable tree and the "current position" as a pointer.</strong> Going back = moving the pointer, forking = growing a new branch, compacting = inserting a summary node instead of deleting. The problem it solves: under a flat array, "going back", "branch exploration", and "reversible compaction" all require full copies or irreversible deletion. When history is immutable and the position is a pointer, these operations all degrade into pointer operations. The cost is somewhat more complex storage and context building — but for an interactive agent where users constantly experiment, backtrack, and fork, that cost is well worth it.</p>
+<p><strong>History immutable, views mutable.</strong> Going back = moving a pointer; forking = growing a branch; compacting = inserting a summary node; correcting = appending a context edit. The problem it solves: in a flat array, "going back", "branch exploration", "reversible compaction", and "fixing history" all require full copies or irreversible deletion. The cost is slightly more complex context building — but for an interactive agent whose users keep trying and backtracking, that cost is worth paying.</p>
 
 <hr class="sep">
 
 <h2 id="summary">Summary</h2>
 
-<p>Pi Agent's state is organized in four layers. In memory, <code>Agent</code> holds the current transcript in accessor properties with defensive copying, reduces <code>AgentEvent</code>s into state via <code>processEvents</code>, and even converts failures into normal event sequences. At the message layer, the extensible <code>AgentMessage</code> union lets the transcript hold arbitrary custom types, and <code>convertToLlm</code> filters out a clean subset at the model boundary. At the persistence layer, a session is modeled as an appendable, forkable tree of 11 kinds of immutable entries, the leaf pointer marks the current position, and compaction takes effect at context-build time instead of deleting history. At the storage layer, the <code>SessionStorage</code> interface makes three backends — JSONL, SQLite, and InMemory — pluggable.</p>
+<p>Pi Agent's state has four layers, and they are thinner than in the earlier edition: in memory, <code>Agent</code> holds the current transcript with defensive-copying accessor properties, the system prompt and tool declarations live in the transcript's system messages, <code>processEvents</code> reduces events into state, and even failures are converted into normal event sequences; at the message layer, the extensible <code>AgentMessage</code> union lets the transcript hold custom types while <code>convertToLlm</code> filters out a clean subset at the model boundary; at the persistent layer, the session is an append-only branching tree of eleven immutable entry types, the leaf is an in-memory pointer, and compaction and context edits are view transformations; at the storage layer, only JSONL remains — lazily created, synchronously appended, rolled back on failure, with the SQLite backend and the entire storage package retired.</p>
 
-<p>The deepest insight is the tree structure. It is not "another way to store messages" but a redefinition of "what a session is": a session is not a line but a tree of exploration, where the user can fork, go back, and compact at any node. Understand that, and you understand why Pi Agent supports fork, <code>/tree</code>, and reversible compaction so gracefully — features that are extremely awkward in the flat-array model.</p>
+<p>The map changes are themselves the narrative: the session tree retreating to the product layer says the "tree" serves product experience (forking, backtracking, reversible compaction), not the needs of a general core; persistent orchestration moving to durable says "commit before showing" serves a different class of applications. One piece of state, many consumers, each with its thinnest representation — this is still "minimization" as a view of state.</p>
 
-<p>Next chapter, we leave the core runtime and enter the Harness layer of <code>pi-agent-core</code> — to see how it builds an out-of-the-box persistent orchestrator on top of the minimal core.</p>
+<p><strong>In one sentence: what gets stored is history; what gets computed is the view.</strong></p>
+
+<p>But what exactly is durable? Why could it take up the banner of "persistent orchestration", while the earlier edition's 1,186-line AgentHarness was deleted instead? The next chapter tells this migration.</p>
 
 <div id="pb-nav-holder"></div>
 </article>
@@ -421,5 +453,40 @@ export type AgentMessage = Message | CustomAgentMessages[keyof CustomAgentMessag
 </div>
 
 <script src="../common.js?v=__CACHE_BUST__"></script>
+<script>
+PB.fig("session-tree", function (d) {
+  var Y1 = 40, H = 50, W = 118;
+  d.box({ id: "R", x: 24, y: Y1, w: W, h: H, title: "root · user", lines: ["first entry after the header"], tone: "slate", titleSize: 11.5, size: 10 });
+  d.box({ id: "A1", x: 168, y: Y1, w: W, h: H, title: "assistant", lines: ["+ toolResult chain"], tone: "slate", titleSize: 11.5, size: 10 });
+  d.box({ id: "A2", x: 312, y: Y1, w: W, h: H, title: "user", lines: ["third prompt"], tone: "slate", titleSize: 11.5, size: 10 });
+  d.box({ id: "C", x: 456, y: Y1, w: W, h: H, title: "compaction", lines: ["summary + firstKept"], tone: "gold", titleSize: 11.5, size: 10 });
+  d.box({ id: "K", x: 600, y: Y1, w: W, h: H, title: "kept tail", lines: ["from firstKeptEntryId"], tone: "violet", titleSize: 11.5, size: 10 });
+  d.box({ id: "L", x: 744, y: Y1, w: W, h: H, title: "leaf ★", lines: ["the pointer is here"], tone: "teal", titleSize: 11.5, size: 10 });
+
+  d.arrow("R", "A1", { from: "right", to: "left" });
+  d.arrow("A1", "A2", { from: "right", to: "left" });
+  d.arrow("A2", "C", { from: "right", to: "left" });
+  d.arrow("C", "K", { from: "right", to: "left" });
+  d.arrow("K", "L", { from: "right", to: "left" });
+
+  d.box({ id: "B1", x: 340, y: 140, w: W, h: H, title: "old branch · assistant", tone: "slate", titleSize: 11.5 });
+  d.box({ id: "B2", x: 500, y: 140, w: W, h: H, title: "old branch · user", tone: "slate", titleSize: 11.5 });
+  d.arrow("A2", "B1", { from: "bottom", to: "top", dashed: true });
+  d.arrow("B1", "B2", { from: "right", to: "left", dashed: true });
+  d.text("branch(id) moves back to the old node and grows a new branch; the old branch stays as-is", 660, 165, { size: 11, color: d.theme.muted, halo: true });
+
+  d.group({ x: 24, y: 240, w: 832, h: 120, label: "buildSessionContext() · the context the model sees", tone: "accent" });
+  d.box({ id: "vC", x: 48, y: 286, w: 240, h: 56, title: "compaction summary message", lines: ["(may carry the system snapshot)"], tone: "gold", titleSize: 12, size: 10.5 });
+  d.box({ id: "vK", x: 316, y: 286, w: 240, h: 56, title: "kept tail entries", lines: ["after firstKeptEntryId"], tone: "violet", titleSize: 12, size: 10.5 });
+  d.box({ id: "vL", x: 584, y: 286, w: 248, h: 56, title: "entries after compaction", lines: ["contributions fixed by context_edit"], tone: "teal", titleSize: 12, size: 10.5 });
+
+  d.arrow("C", "vC", { from: "bottom", to: "top", dashed: true });
+  d.arrow("K", "vK", { from: "bottom", to: "top", dashed: true });
+  d.arrow("L", "vL", { from: "bottom", to: "top", dashed: true });
+
+  d.text("All history lives in the tree: compaction doesn't delete, edits don't rewrite — they only change the point of view", 440, 400, { size: 12, color: d.theme.muted, halo: true });
+  d.text("LeafEntry and ActiveToolsChangeEntry are retired: the leaf is an in-memory pointer; tool declarations live in system messages", 440, 428, { size: 12, color: d.theme.muted, halo: true });
+});
+</script>
 </body>
 </html>

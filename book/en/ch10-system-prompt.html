@@ -15,152 +15,163 @@
 <header class="chapter-head">
   <p class="chapter-kicker">Part IV · Coding Agent Product</p>
   <h1>Chapter 10: System Prompts and Resource Assembly</h1>
-  <p class="chapter-sub">The system prompt isn't a hardcoded string — it's assembled from tools' self-descriptions, project context files, and two-phase skill loading</p>
+  <p class="chapter-sub">The system prompt is not a hardcoded string but a stack of named, independently replaceable sections — assembled from tool self-description, project context files, and two-phase skill loading</p>
 </header>
 
-<h2 id="job">The Agent's "Job Description"</h2>
+<h2 id="job">The Agent's Job Description</h2>
 
-<p>The model itself doesn't know who it is, what tools it can use, or what conventions to follow. All of that lives in the system prompt — the Agent's "job description." Chapter 9's <code>prompt()</code> funnel cleans up user input, but before that ever runs, <code>AgentSession</code> has already assembled a system prompt as the backdrop for every model call.</p>
+<p>The model itself does not know who it is, which tools it can use, or which conventions to follow. All of that is written in the system prompt — the agent's "job description." In Chapter 9, the <code>prompt()</code> funnel cleaned up user input; before that, <code>AgentSession</code> had already assembled a system prompt to serve as the background of every model call.</p>
 
-<p>This prompt is not a hardcoded string. It is <strong>assembled</strong>: dynamically pieced together from the active tools, the loaded skills, the project's context files, and the user's customizations. This chapter dissects that assembly process and the resource system behind it — skills, prompt templates, project context files, and slash commands.</p>
+<p>This prompt is not a hardcoded string. It is <strong>assembled</strong>: built dynamically from the active tools, the loaded skills, the project's context files, and the user's customizations. v1.x takes the assembly one level further: the prompt is no longer "one blob of text" but <strong>a stack of named sections</strong>, each independently replaceable. This chapter dissects the assembly process and the resource system behind it — skills, prompt templates, project context files, slash commands.</p>
 
-<p>Here lies a signature Pi Agent pattern: <strong>two-phase skill loading</strong>. The system prompt carries only each skill's name and description; the model reads the full content on demand. This seemingly simple decision resolves the fundamental tension between "more capabilities" and "bloated prompts."</p>
+<p>There is also one of Pi's signature patterns hiding here: <strong>two-phase skill loading</strong>. The system prompt carries only skill names and descriptions; the full content is read on demand.</p>
 
 <hr class="sep">
 
-<h2 id="assembly"><code>buildSystemPrompt</code>: The Assembly Pipeline</h2>
+<h2 id="sections">The Sectioned System Prompt</h2>
 
-<p>The system prompt is assembled by <code>buildSystemPrompt</code> (<code>packages/coding-agent/src/core/system-prompt.ts</code>). Its input is an options object:</p>
+<p>The most important v1.x change: <code>buildSystemPromptSections</code> (<code>packages/coding-agent/src/core/system-prompt.ts</code>) no longer returns a string but an <strong>ordered map of sections</strong>. The comment says it plainly:</p>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/system-prompt.ts">export interface BuildSystemPromptOptions {
-	customPrompt?: string;        // --system-prompt，替换默认提示词
-	selectedTools?: string[];     // 默认 [read, bash, edit, write]
-	toolSnippets?: Record&lt;string, string&gt;; // 每个工具的一行简介
-	promptGuidelines?: string[];  // 追加的指南
-	appendSystemPrompt?: string;  // --append-system-prompt，追加到末尾
-	cwd: string;
-	contextFiles?: Array&lt;{ path: string; content: string }&gt;; // AGENTS.md 等
-	skills?: Skill[];
+<blockquote>
+<p>Ordered system prompt sections, keyed by name. <code>preamble</code> is untagged text; every other section is wrapped in a tag of the same name so the model can match later updates to it. These become <code>SystemMessage.sections</code> in the transcript.</p>
+</blockquote>
+
+<p>In other words: every section except <code>preamble</code> is wrapped in an <strong>XML tag of the same name</strong> — <code>&lt;tools&gt;</code>, <code>&lt;rules&gt;</code>, <code>&lt;project_context&gt;</code>… Why tags? So the model can match "later updates" back to "earlier sections." When the prompt changes mid-session (tools switched, a project file edited), the model sees tagged section replacements, not an entirely new blob of text.</p>
+
+<p>The default section order (when there is no <code>customPrompt</code>):</p>
+
+<figure class="fig">
+  <div class="fig-box"><canvas data-fig="sections" data-w="880" data-h="620"></canvas></div>
+  <figcaption>Figure 1: The sectioned structure of the system prompt. Each section is a replacement unit; project context is trust-gated; and <code>before_agent_start</code> can even replace the whole thing.</figcaption>
+</figure>
+
+<p>The core assembly logic looks like this (excerpt):</p>
+
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/system-prompt.ts">	// 默认 preamble 只有一句话
+	promptSections.preamble =
+		"You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.";
+	const visibleTools = declaredTools.filter((name) =&gt; !!toolSnippets[name]);
+	const tools =
+		visibleTools.length &gt; 0 ? visibleTools.map((name) =&gt; `- ${name}: ${toolSnippets[name]}`).join("\n") : "(none)";
+	promptSections.tools = `${tools}\n\nAdditional tools may be available.`;
+	promptSections.rules = buildRules(declaredTools, toolGuidelines, promptGuidelines);
+	// ... docs 段：pi 自己的文档索引 ...
+
+	if (appendSystemPrompt) promptSections.addendum = appendSystemPrompt;
+	if (contextFiles.length &gt; 0) promptSections.project_context = renderProjectContext(contextFiles);
+	// skills 段：读文件的工具名决定指令措辞（read / bash / indirect）
+	if (skillFileReadTool &amp;&amp; skills.length &gt; 0) {
+		const skillsPrompt = formatSkillsForPrompt(skills, skillFileReadTool).trim();
+		if (skillsPrompt) promptSections.skills = skillsPrompt;
+	}
+	promptSections.cwd = cwd.replace(/\\/g, "/");
+	for (const [name, content] of Object.entries(customSections)) {
+		if (content) promptSections[name] = content; // 扩展注入的自定义段
+	}
+
+	const sections: SystemPromptSections = { preamble: promptSections.preamble };
+	for (const [name, content] of Object.entries(promptSections)) {
+		if (name !== "preamble") sections[name] = `&lt;${name}&gt;\n${content}\n&lt;/${name}&gt;`;
+	}
+	return sections;</pre>
+
+<p>Note the final loop: <code>preamble</code> stays bare text; every other section is wrapped in <code>&lt;name&gt;...&lt;/name&gt;</code>. Extensions can also inject <strong>custom sections</strong> through the <code>sections</code> option — section names are format-validated (<code>SYSTEM_PROMPT_SECTION_NAME</code>: <code>[a-z][a-z0-9_-]*</code> starting with a lowercase letter), and may not squat on <code>preamble</code>.</p>
+
+<h3 id="diff">Runtime Section Patches</h3>
+
+<p>The biggest payoff of sectioning shows up <strong>at runtime</strong>. Recall Chapter 9: the <code>before_agent_start</code> hook can change the tool loadout; when tools change, the tools and rules sections must change too. But resending the entire system prompt is too blunt. Hence <code>diffSystemPromptSections</code>:</p>
+
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/system-prompt.ts">export function diffSystemPromptSections(
+	previous: Record&lt;string, string | null&gt;,
+	current: SystemPromptSections,
+): Record&lt;string, string | null&gt; | undefined {
+	const patch: Record&lt;string, string | null&gt; = {};
+	for (const [name, text] of Object.entries(current)) {
+		if (previous[name] !== text) patch[name] = text;
+	}
+	for (const name of Object.keys(previous)) {
+		if (current[name] === undefined) patch[name] = null;
+	}
+	return Object.keys(patch).length &gt; 0 ? patch : undefined;
 }</pre>
 
-<p>The default prompt (when there is no <code>customPrompt</code>) has this skeleton:</p>
+<p>Only <strong>changed sections</strong> are sent; vanished sections are marked deleted with <code>null</code>. <code>AgentSession._preparePromptAndToolLoadout</code> turns this patch into a system patch message (<code>{ role: "system", content: "", sections, ... }</code>) inserted into the message stream — the comment puts it in one sentence: <strong>"the tool list and rules must match the declarations the request carries."</strong> When the active tool set changes, the <code>&lt;tools&gt;</code> and <code>&lt;rules&gt;</code> sections follow via the patch; every other section stays as it was.</p>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/system-prompt.ts">let prompt = `You are an expert coding assistant operating inside pi, a coding agent harness. You help users by reading files, executing commands, editing code, and writing new files.
+<p>These sections ultimately live in the transcript: they are the <code>SystemMessage.sections</code> field (Chapter 5's message types). The reason Chapter 7's token estimation counts the characters of <code>system.sections</code>, and the reason compaction entries snapshot the entire <code>systemMessage</code>, traces back to here — <strong>the system prompt is not a static prefix but a versioned, incrementally revisable state</strong>.</p>
 
-Available tools:
-${toolsList}
-
-In addition to the tools above, you may have access to other custom tools depending on the project.
-
-Guidelines:
-${guidelines}
-
-Pi documentation (read only when the user asks about pi itself, ...):
-- Main documentation: ${readmePath}
-- Additional docs: ${docsPath}
-- Examples: ${examplesPath}
-...`;
-
-if (appendSection) prompt += appendSection;          // --append-system-prompt
-// 项目上下文文件
-if (contextFiles.length &gt; 0) {
-	prompt += "\n\n&lt;project_context&gt;\n\n";
-	prompt += "Project-specific instructions and guidelines:\n\n";
-	for (const { path: filePath, content } of contextFiles) {
-		prompt += `&lt;project_instructions path="${filePath}"&gt;\n${content}\n&lt;/project_instructions&gt;\n\n`;
-	}
-	prompt += "&lt;/project_context&gt;\n";
-}
-// skills
-if (hasRead &amp;&amp; skills.length &gt; 0) prompt += formatSkillsForPrompt(skills);
-// 工作目录
-prompt += `\nCurrent working directory: ${promptCwd}`;</pre>
-
-<p>Let's walk through this assembly piece by piece.</p>
+<p>There is also an extreme switch: <code>forceSystemPrompt</code>. A <code>before_agent_start</code> handler can set it to replace the prompt wholesale — the prompt then becomes "opaque," carrying <code>content</code> but no <code>sections</code>, and the section machinery yields entirely. A back door for fully custom runtimes.</p>
 
 <hr class="sep">
 
-<h2 id="tools">"Available tools": From the Tools' Self-Descriptions</h2>
+<h2 id="tools">"Available tools": Tool Self-Description</h2>
 
-<p>The tool list in the prompt isn't handwritten; it's stitched together from the active tools' <code>promptSnippet</code>s:</p>
+<p>The <code>&lt;tools&gt;</code> section is not handwritten; it is stitched together from the active tools' <code>promptSnippet</code> (Chapter 4) — the two <code>visibleTools.map(...)</code> lines above. A tool activates and its snippet appears in the prompt automatically; a tool deactivates and the snippet disappears. Adding a tool requires no manual system-prompt update.</p>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/system-prompt.ts">const tools = selectedTools || ["read", "bash", "edit", "write"];
-const visibleTools = tools.filter((name) =&gt; !!toolSnippets?.[name]);
-const toolsList = visibleTools.length &gt; 0
-	? visibleTools.map((name) =&gt; `- ${name}: ${toolSnippets![name]}`).join("\n")
-	: "(none)";</pre>
+<p>v1.x adds one concept: <code>hiddenTools</code>. The comment explains: "selected tools whose declarations requests leave out — they are reachable only through another tool, so the tool list and rules leave them out too." This is precisely codemode's exposure model (Chapter 16): some tools are active and callable but deliberately absent from the model's tool declarations, discoverable by the model only through <code>searchTools()</code>. The prompt assembly respects that decision — <strong>a tool that is "invisible" to the model does not even get a snippet</strong>.</p>
 
-<p>Recall from Chapter 4: every <code>ToolDefinition</code> carries its own <code>promptSnippet</code> (for the read tool, it's "Read file contents"). <code>buildSystemPrompt</code> collects the snippets of active tools and assembles the "Available tools" section. <strong>When a tool is active, its blurb automatically appears in the prompt; when it's disabled, the blurb disappears.</strong> This is the direct payoff of the self-describing tool design — adding a new tool requires no manual update to the system prompt.</p>
-
-<p>Note the line "In addition to the tools above, you may have access to other custom tools depending on the project" — it tells the model that extensions may register custom tools (Chapter 14), keeping the model open to tools it hasn't seen.</p>
+<p>The section's closing line, "Additional tools may be available.", tells the model there may be more tools (registered by extensions, exposed via MCP), keeping it open to unknown capabilities.</p>
 
 <hr class="sep">
 
-<h2 id="guidelines">"Guidelines": Generated Conditionally from the Toolset</h2>
+<h2 id="rules">"Rules": Generated Conditionally from the Tool Set</h2>
 
-<p>The guidelines section isn't fixed; it's generated dynamically based on <strong>which tools are active</strong>:</p>
+<p>The <code>&lt;rules&gt;</code> section is generated dynamically by <code>buildRules</code>. Its first conditional rule:</p>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/system-prompt.ts">const hasBash = tools.includes("bash");
-const hasGrep = tools.includes("grep");
-const hasFind = tools.includes("find");
-const hasLs = tools.includes("ls");
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/system-prompt.ts">	const hasBash = selectedTools.includes("bash");
+	const hasPowerShell = selectedTools.includes("powershell");
+	const hasGrep = selectedTools.includes("grep");
+	const hasFind = selectedTools.includes("find");
+	const hasLs = selectedTools.includes("ls");
 
-// 文件探索指南
-if (hasBash &amp;&amp; !hasGrep &amp;&amp; !hasFind &amp;&amp; !hasLs) {
-	addGuideline("Use bash for file operations like ls, rg, find");
-}
+	if ((hasBash || hasPowerShell) &amp;&amp; !hasGrep &amp;&amp; !hasFind &amp;&amp; !hasLs) {
+		// ... 按 bash / powershell / 两者都有 三种情况给出一条「用 shell 做文件操作」的规则
+	}</pre>
 
-for (const guideline of promptGuidelines ?? []) {
-	addGuideline(guideline.trim()); // 工具自带的 promptGuidelines
-}
+<p>The logic is the same as the old version: when <code>bash</code> (or v1.x's new <code>powershell</code>) is active but <code>grep</code>/<code>find</code>/<code>ls</code> are not (the default tool set), the model is told to "use bash for file operations like ls, rg, find." If the user enables the search tools via <code>--tools</code>, the rule disappears — the model has dedicated tools now.</p>
 
-// 总是包含
-addGuideline("Be concise in your responses");
-addGuideline("Show file paths clearly when working with files");</pre>
-
-<p>Look at the first condition: if <code>bash</code> is active but <code>grep</code>/<code>find</code>/<code>ls</code> are not (the default), the model is told to "Use bash for file operations like ls, rg, find." Because these three read-only tools are off in the default toolset (Chapter 4), the model needs to know it should use bash commands to search files. If the user enables grep/find/ls via <code>--tools</code>, this guideline disappears — the model now has dedicated tools.</p>
-
-<p><code>addGuideline</code> deduplicates with a <code>Set</code> — the tools' <code>promptGuidelines</code> (Chapter 4) merge with the default guidelines without repetition. So each tool's own guidelines (like read's "Use read to examine files instead of cat or sed") also flow into this section automatically.</p>
-
-<p>Another win for self-description: tools not only declare what they "are" (snippet), but also what to "watch out for when using them" (guidelines), and the system prompt collects all of it automatically.</p>
+<p>Next, each tool's <code>toolGuidelines</code> are collected in activation order (Chapter 4: a tool declares not only what it "is" but "what to watch for when using me"), then the caller's <code>promptGuidelines</code> are appended, and finally two default rules always come last ("Be concise", "Show file paths clearly"). <code>addRule</code> deduplicates with a <code>Set</code> — merging sections never produces duplicates.</p>
 
 <hr class="sep">
 
 <h2 id="context">Project Context Files: &lt;project_context&gt;</h2>
 
-<p>If the project directory contains context files like <code>AGENTS.md</code> (or <code>CLAUDE.md</code>), their contents are wrapped in a <code>&lt;project_context&gt;</code> block:</p>
+<p>If the project has context files, their content is wrapped by <code>renderProjectContext</code> into the <code>&lt;project_context&gt;</code> section:</p>
 
 <pre class="code" data-lang="text">&lt;project_context&gt;
-
 Project-specific instructions and guidelines:
 
 &lt;project_instructions path="AGENTS.md"&gt;
 ...文件内容...
 &lt;/project_instructions&gt;
-
 &lt;/project_context&gt;</pre>
 
-<p>These files are discovered and loaded by <code>ResourceLoader</code> (its <code>loadProjectContextFiles</code> in <code>packages/coding-agent/src/core/resource-loader.ts</code>). Wrapping them in XML-style tags has two benefits: first, it gives the model a clear structural boundary ("these are project-specific instructions"); second, the <code>path</code> attribute lets the model know which file each instruction comes from.</p>
+<p>The discovery rules (<code>loadContextFileFromDir</code>, <code>src/core/resource-loader.ts</code>) are richer than the old version: the candidate list is <code>AGENTS.override.md</code>, <code>AGENTS.md</code>, <code>AGENTS.MD</code>, <code>CLAUDE.md</code>, <code>CLAUDE.MD</code>, first existing one wins; collection walks from cwd up through ancestor directories. v1.x also handles a git worktree pitfall: in a nested linked worktree, the main repository's copy of the context file is <strong>shadowed</strong> (both occupy the same logical repository scope; loading both applies the context twice) — <code>findShadowedContextFile</code> detects exactly this, even accounting for the realpath question behind macOS's <code>/tmp → /private/tmp</code> symlink. Details like this mean the loading logic was ground down by real users' repositories.</p>
 
-<p>Recall Chapter 1's security model: project context files come from potentially untrusted third-party repositories, so their loading is gated by <strong>project trust</strong>. <code>--no-approve</code> or <code>--no-context-files</code> skips them. This is the "project trust" decision showing up at the prompt-assembly stage — if you don't trust the project, its files never get injected into the prompt.</p>
+<p>Recall Chapter 1's security model: context files come from potentially untrusted third-party repositories, so loading is gated by <strong>project trust</strong> (the <code>resolveProjectTrusted</code> from Chapter 8). <code>--no-context-files</code> skips them too. Untrusted means not injected.</p>
 
 <hr class="sep">
 
 <h2 id="skills">Two-Phase Skill Loading</h2>
 
-<p>Now for the highlight of this chapter. Skills are "specialized instructions for specific tasks" — like "how to review code" or "how to write migration scripts." A project may have dozens of skills, and each skill's full content can run hundreds of lines. Stuffing every skill's complete content into the system prompt would make it explode.</p>
+<p>Now the essence of this chapter. Skills are "specialized instructions for specific tasks." A project may have dozens of skills, each hundreds of lines. Stuff them all into the system prompt? The prompt would explode.</p>
 
-<p>Pi Agent's solution is <strong>two-phase loading</strong>: the system prompt carries only each skill's <strong>name, description, and location</strong>, and the model <strong>reads the full content on demand</strong>. <code>formatSkillsForPrompt</code> (<code>packages/coding-agent/src/core/skills.ts</code>):</p>
+<p>Pi's solution is <strong>two-phase loading</strong>: the prompt carries only each skill's <strong>name, description, and location</strong>; the full content is <strong>read on demand</strong>. <code>formatSkillsForPrompt</code> (<code>src/core/skills.ts</code>):</p>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/skills.ts">export function formatSkillsForPrompt(skills: Skill[]): string {
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/skills.ts">export function formatSkillsForPrompt(skills: Skill[], fileReadTool: "read" | "bash" | "indirect" = "read"): string {
 	const visibleSkills = skills.filter((s) =&gt; !s.disableModelInvocation);
-	if (visibleSkills.length === 0) return "";
+
+	if (visibleSkills.length === 0) {
+		return "";
+	}
 
 	const lines = [
 		"\n\nThe following skills provide specialized instructions for specific tasks.",
-		"Use the read tool to load a skill's file when the task matches its description.",
-		"When a skill file references a relative path, resolve it against the skill directory ...",
-		"",
+		fileReadTool === "read"
+			? "Use the read tool to load a skill's file when the task matches its description."
+			: fileReadTool === "bash"
+				? "Use bash to load a skill's file when the task matches its description."
+				: "Load a skill's file when the task matches its description.",
+		// ...
 		"&lt;available_skills&gt;",
 	];
 	for (const skill of visibleSkills) {
@@ -174,147 +185,121 @@ Project-specific instructions and guidelines:
 	return lines.join("\n");
 }</pre>
 
-<p>Here's the key instruction in that prompt text:</p>
-
-<blockquote>
-<p>Use the read tool to load a skill's file when the task matches its description.</p>
-</blockquote>
-
-<p>The system prompt gives the model only a "skill catalog" (name + description + file location) and tells it: "when a task matches a skill's description, use the read tool to load its file." Hence:</p>
+<p>The system prompt gives the model a "skill directory" and tells it: "when the task matches a skill's description, use the read tool to load its file." So:</p>
 
 <ul>
-<li><strong>At startup</strong>: only the skill's frontmatter (name, description) is loaded — very cheap.</li>
-<li><strong>At call time</strong>: the model judges that the current task matches a skill, uses the <code>read</code> tool to load the full <code>SKILL.md</code>, and brings the detailed instructions into context.</li>
+<li><strong>At startup</strong>: only the skill frontmatter (name, description) is loaded — extremely cheap.</li>
+<li><strong>At invocation</strong>: the model matches the task and reads the full <code>SKILL.md</code> with a file-reading tool, loading the detailed instructions into context.</li>
 </ul>
 
-<p>That's the two phases: <strong>frontmatter goes into the prompt; the body is read on demand.</strong> A catalog of 30 skills might cost only a few hundred tokens, while their full contents could total tens of thousands — but the latter enters context only when actually needed.</p>
+<p>One refined v1.x change: the "file-reading tool" in the instruction is no longer hardcoded to <code>read</code>. Assembly first checks whether <code>read</code> or <code>bash</code> is among the active tools and names whichever is available; when both are hidden (reachable only through another tool), it uses wording that names no tool (<code>indirect</code>). The prompt stays consistent with the tool loadout — another example of "sections respecting the exposure model."</p>
 
-<p>The <code>Skill</code> interface (<code>packages/coding-agent/src/core/skills.ts</code>):</p>
+<p>Two control details. A skill with <code>disableModelInvocation: true</code> does not enter the directory (<code>visibleSkills</code> filters it out) — it can only be invoked explicitly via <code>/skill:name</code>; the model cannot trigger it on its own. And when the user invokes it explicitly, <code>_expandSkillCommand</code> (seen in Chapter 9) wraps the skill content in a <code>&lt;skill name=... location=...&gt;</code> block and expands it directly into the user message — the same instruction, two paths: the model goes through "read on demand," the user through "expand directly."</p>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/skills.ts">export interface SkillFrontmatter {
-	name?: string;
-	description?: string;
-	"disable-model-invocation"?: boolean;
-	[key: string]: unknown;
-}
-
-export interface Skill {
-	name: string;
-	description: string;
-	filePath: string;
-	baseDir: string;
-	sourceInfo: SourceInfo;
-	disableModelInvocation: boolean;
-}</pre>
-
-<p>A skill is a <code>SKILL.md</code> file with YAML frontmatter. Skills with <code>disableModelInvocation: true</code> don't appear in the prompt (<code>visibleSkills</code> filters them out) — they can only be invoked explicitly by the user via <code>/skill:name</code>; the model can't trigger them on its own. This gives certain skills "for humans only, not the model" control.</p>
-
-<p>Two-phase loading is another instance of Pi Agent's "push complexity to the edge" philosophy: the system prompt stays lean (the core), and full capabilities load on demand (the edge). It parallels the "two-phase skill loading" pattern of Claude Code in the reference book — a pattern proven repeatedly.</p>
+<p>Two-phase loading is another instance of Pi's "push complexity to the edge" philosophy: the prompt stays lean (core), full capabilities load on demand (edge). A directory of 30 skills might cost a few hundred tokens; their full content might be tens of thousands — and the latter enters context only when actually needed.</p>
 
 <hr class="sep">
 
 <h2 id="templates">Prompt Templates: Reusable Prompt Fragments</h2>
 
-<p>Prompt templates (<code>packages/coding-agent/src/core/prompt-templates.ts</code>) are another "reusable prompt" mechanism, but unlike skills: templates are <strong>expanded when the user types</strong>, while skills are <strong>read on demand by the model</strong>.</p>
+<p>Prompt templates (<code>src/core/prompt-templates.ts</code>) are the other "reusable prompt" mechanism, but unlike skills, templates are <strong>expanded at user input time</strong>, while skills are <strong>read by the model on demand</strong>.</p>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/prompt-templates.ts">export interface PromptTemplate {
-	name: string;
-	description: string;
-	argumentHint?: string;
-	content: string;
-	sourceInfo: SourceInfo;
-	filePath: string;
-}</pre>
+<p>When the user types <code>/template-name arg1 arg2</code>, <code>expandPromptTemplate</code> finds the template by name, <code>parseCommandArgs</code> parses arguments with bash-style quoting rules (supporting <code>"quoted arg"</code>; an unclosed quote is re-read as literal text), and <code>substituteArgs</code> fills in placeholders. v1.x's placeholder syntax is considerably richer than the old version:</p>
 
-<p>A template is a file whose content is a prompt with placeholders. When the user types <code>/template-name arg1 arg2</code>, <code>expandPromptTemplate</code> (<code>:269</code>) expands it into full text, and <code>substituteArgs</code> (<code>:70</code>) fills the arguments into the placeholders:</p>
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/prompt-templates.ts">	return content.replace(
+		/\$\{(\d+|ARGUMENTS|@):-([^}]*)\}|\$\{@:(\d+)(?::(\d+))?\}|\$(ARGUMENTS|@|\d+)/g,
+		// $1 $2 ... $@ $ARGUMENTS：位置参数与全部参数
+		// ${1:-default}：参数缺省时的默认值
+		// ${@:2} ${@:2:3}：参数切片
+		...
+	);</pre>
 
-<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/prompt-templates.ts">export function substituteArgs(content: string, args: string[]): string {
-	// 把 $1, $2, ... 和 $@ 等占位符替换为实际参数
-}</pre>
-
-<p><code>parseCommandArgs</code> parses arguments with bash-style quoting rules (supporting <code>"quoted arg"</code>). So a user can define a <code>/review</code> template whose content is "Review the code for the following aspects: $1", and typing <code>/review security</code> expands to "Review the code for the following aspects: security".</p>
+<p>A template can now read like a small script: <code>$1</code> is the first argument, <code>$@</code> is everything, <code>${2:-unknown}</code> falls back when missing, <code>${@:2}</code> skips the first argument and takes the rest. A user can define a <code>/review</code> template — "review the code for the following aspect: $1" — and typing <code>/review security</code> expands it into the full instruction.</p>
 
 <p>The division of labor between templates and skills:</p>
 
 <div class="table-wrap">
 <table>
-<thead><tr><th></th><th>Prompt templates</th><th>Skills</th></tr></thead>
+<thead><tr><th></th><th>prompt template</th><th>skill</th></tr></thead>
 <tbody>
-<tr><td>Triggered by</td><td>User (types <code>/name</code>)</td><td>Model (judges task match) or user</td></tr>
-<tr><td>Expansion timing</td><td>At input time (in the <code>prompt()</code> funnel)</td><td>At runtime (model reads via read)</td></tr>
-<tr><td>Into system prompt</td><td>No (expanded only when used)</td><td>Yes (catalog goes into the prompt)</td></tr>
-<tr><td>Purpose</td><td>Prompt shortcuts for the user's frequent use</td><td>Professional task instructions for the model</td></tr>
+<tr><td>Who triggers</td><td>the user (types <code>/name</code>)</td><td>the model (task matching) or the user</td></tr>
+<tr><td>When expanded</td><td>at input time (inside the <code>prompt()</code> funnel)</td><td>at runtime (the model reads it with a file tool)</td></tr>
+<tr><td>In the system prompt</td><td>no (expanded only when used)</td><td>yes (the directory goes in)</td></tr>
+<tr><td>Arguments</td><td>positional, defaults, slices</td><td>none (the body goes to the model as-is)</td></tr>
+<tr><td>Purpose</td><td>a prompt shortcut for the user</td><td>specialized task instructions for the model</td></tr>
 </tbody>
 </table>
 </div>
 
-<p>Both mechanisms "bake frequently used prompts into files," but they serve different audiences at different times.</p>
-
 <hr class="sep">
 
-<h2 id="slash">Slash Commands: 22 Built-in Entry Points</h2>
+<h2 id="slash">Slash Commands: 24 Built-In Entries</h2>
 
-<p>Input starting with <code>/</code> is treated as a command. <code>BUILTIN_SLASH_COMMANDS</code> (<code>packages/coding-agent/src/core/slash-commands.ts</code>) defines 22 built-in commands:</p>
+<p>Input starting with <code>/</code> is treated as a command. <code>BUILTIN_SLASH_COMMANDS</code> (<code>src/core/slash-commands.ts</code>) defines <strong>24</strong> built-in commands:</p>
 
-<pre class="code" data-lang="text">/settings  /model  /scoped-models  /export  /import  /share  /copy
-/name  /session  /changelog  /hotkeys  /fork  /clone  /tree
-/trust  /login  /logout  /new  /compact  /resume  /reload  /quit</pre>
+<pre class="code" data-lang="text">/settings  /model  /tree  /thinking  /scoped-models  /export  /import
+/share  /bug  /copy  /name  /session  /changelog  /hotkeys  /fork
+/clone  /trust  /login  /logout  /new  /compact  /resume  /reload  /quit</pre>
 
-<p>These commands fall into a few categories:</p>
+<p>Compared with the old version, the additions are <code>/thinking</code> (set the thinking level) and <code>/bug</code> (report a bug to the Pi developers); <code>/share</code> now supports either a Radius artifact or a GitHub gist. The categories are unchanged: session management (<code>/new</code>, <code>/session</code>, <code>/fork</code>, <code>/clone</code>, <code>/tree</code>, <code>/resume</code>, <code>/name</code>), models and settings (<code>/model</code>, <code>/scoped-models</code>, <code>/settings</code>, <code>/hotkeys</code>, <code>/thinking</code>), compaction (<code>/compact</code>), import/export (<code>/export</code>, <code>/import</code>, <code>/share</code>, <code>/copy</code>), auth (<code>/login</code>, <code>/logout</code>), trust (<code>/trust</code>), extensions (<code>/reload</code>).</p>
 
-<ul>
-<li><strong>Session management</strong>: <code>/new</code> (new session), <code>/session</code> (switch), <code>/fork</code>/<code>/clone</code> (branch), <code>/tree</code> (view the session tree), <code>/resume</code> (resume), <code>/name</code> (name)</li>
-<li><strong>Model and settings</strong>: <code>/model</code> (pick a model), <code>/scoped-models</code>, <code>/settings</code>, <code>/hotkeys</code></li>
-<li><strong>Compaction</strong>: <code>/compact</code> (manual compaction, Chapter 7)</li>
-<li><strong>Import/export</strong>: <code>/export</code>/<code>/import</code> (HTML/JSONL), <code>/share</code> (GitHub gist), <code>/copy</code></li>
-<li><strong>Authentication</strong>: <code>/login</code>/<code>/logout</code></li>
-<li><strong>Trust</strong>: <code>/trust</code> (project trust, Chapter 1)</li>
-<li><strong>Extensions</strong>: <code>/reload</code> (reload extensions/resources)</li>
-</ul>
-
-<p>Recall Chapter 9: the first step of the <code>prompt()</code> funnel is <code>_tryExecuteExtensionCommand</code> — input starting with <code>/</code> first tries to match an extension command. Extensions, skills, and templates can all register their own slash commands (<code>SlashCommandSource = "extension" | "prompt" | "skill"</code>), sharing the same <code>/</code> entry point as the built-ins. So <code>/</code> becomes the unified command surface of the product, extensions, skills, and templates.</p>
+<p>Recall Chapter 9: the first step of the <code>prompt()</code> funnel is <code>_tryExecuteExtensionCommand</code>. Extensions, skills, and templates can all register their own slash commands (<code>SlashCommandSource = "extension" | "prompt" | "skill"</code>), sharing the same <code>/</code> entry with built-ins — <code>/</code> is the unified command surface of product, extensions, skills, and templates. Worth mentioning: the MCP manager from Chapter 15 (<code>/mcp</code>) is <em>not</em> in the built-in list — it is a command registered by the MCP <strong>extension</strong>.</p>
 
 <hr class="sep">
 
 <h2 id="loader"><code>ResourceLoader</code>: The Resource Discoverer</h2>
 
-<p>Skills, templates, context files, extensions, themes — where do these resources come from? They're all discovered uniformly by <code>ResourceLoader</code> (<code>packages/coding-agent/src/core/resource-loader.ts</code>):</p>
+<p>Where do skills, templates, context files, extensions, themes, and system-prompt appendages come from? The <code>ResourceLoader</code> discovers them all (<code>src/core/resource-loader.ts</code>, 1,327 lines):</p>
 
 <pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/resource-loader.ts">export interface ResourceLoader {
-	reload(): Promise&lt;...&gt;; // 重新发现并加载所有资源
-	// ...
-}
-export class DefaultResourceLoader implements ResourceLoader { ... }</pre>
+	getExtensions(): LoadExtensionsResult;
+	getSkills(): { skills: Skill[]; diagnostics: ResourceDiagnostic[] };
+	getPrompts(): { prompts: PromptTemplate[]; diagnostics: ResourceDiagnostic[] };
+	getThemes(): { themes: Theme[]; diagnostics: ResourceDiagnostic[] };
+	getAgentsFiles(): { agentsFiles: Array&lt;{ path: string; content: string }&gt; };
+	getSystemPrompt(): string | undefined;
+	getSystemPromptSource(): { path: string } | undefined;
+	getAppendSystemPrompt(): string[];
+	getAppendSystemPromptSources(): Array&lt;{ path: string }&gt;;
+	extendResources(paths: ResourceExtensionPaths): void;
+	reload(options?: ResourceLoaderReloadOptions): Promise&lt;void&gt;;
+}</pre>
 
-<p><code>DefaultResourceLoader.reload</code> scans multiple locations (the project's <code>.pi/</code>, the user-global <code>~/.pi/</code>, and paths given via CLI flags) and discovers extensions, skills, prompt templates, themes, and context files. It honors flags like <code>--extension</code>/<code>--no-extensions</code>, <code>--skill</code>/<code>--no-skills</code>, <code>--prompt-template</code>, <code>--theme</code>, and <code>--no-context-files</code>.</p>
+<p>Several designs are worth noting.</p>
 
-<p>The <code>/reload</code> command re-invokes <code>reload()</code> — when you edit an extension or skill, <code>/reload</code> picks it up without restarting pi. <code>AgentSessionRuntime</code>'s (Chapter 8) factory closure plays a role here: a reload can trigger session reconstruction.</p>
+<p><strong>Every resource class carries diagnostics.</strong> <code>getSkills()</code> and friends return not just resources but <code>diagnostics</code> — a broken skill file does not fail loading; it becomes a diagnostic presented to the user through Chapter 8's diagnostic stream. The principle of resource loading, like that of the compaction summary: degrade rather than crash.</p>
 
-<p>Resource discovery is also gated by project trust — for an untrusted project, extensions and skills in its <code>.pi/</code> are never loaded. Once again, Chapter 1's security model is put into practice.</p>
+<p><strong>Every resource class can be overridden wholesale.</strong> <code>DefaultResourceLoaderOptions</code> has an <code>*Override</code> callback per resource class (<code>skillsOverride</code>, <code>promptsOverride</code>, <code>themesOverride</code>, <code>agentsFilesOverride</code>, <code>systemPromptOverride</code>, …) — SDK users can rewrite any class before resources land. Together with Chapter 8's <code>extensionFactories</code> injection, every stage of the resource system is open to the layer above.</p>
+
+<p><strong>Reload carries the trust decision.</strong> The <code>reload(options?)</code> parameter includes the <code>resolveProjectTrust</code> callback (Chapter 8) — resource discovery and the trust decision close the loop in one call: first ask "do we trust this project," then decide whether to load its <code>.pi/</code>.</p>
+
+<p><strong>The package manager lives here.</strong> The ResourceLoader holds a <code>DefaultPackageManager</code> internally — installing and refreshing Pi packages (npm/git-distributed extensions and resource packs, one of Chapter 14's protagonists) is its job, with install progress announced through the <code>onPackageProgress</code> callback. The resource system and the package ecosystem converge in one object.</p>
+
+<p>The <code>/reload</code> command re-invokes <code>reload()</code> — edit an extension or skill without restarting pi. The <code>AgentSessionRuntime</code> factory closure (Chapter 8) comes into play here: a reload may trigger session reconstruction.</p>
 
 <hr class="sep">
 
-<h2 id="practice">Practical Takeaways</h2>
+<h2 id="practice">Practice</h2>
 
-<p>Pi Agent's resource assembly offers four transferable patterns for "how to give an agent capabilities and instructions."</p>
+<p>Pi's resource assembly offers four transferable patterns for "injecting capabilities and instructions into an agent."</p>
 
-<p><strong>The system prompt is assembled, not hardcoded.</strong> The tool list comes from tools' snippets, guidelines are generated conditionally from the active tools, and project files and skills are injected dynamically. The problem it solves: the prompt drifts out of sync with the toolset/capabilities, forcing you to hand-edit the prompt whenever you add a tool. When the prompt is assembled from components' self-descriptions, capabilities and prompt stay in sync forever.</p>
+<p><strong>The system prompt is sectioned, incrementally revisable state.</strong> One name and one tag per section; at runtime only the diff patch of changed sections is sent; snapshots go into compaction entries. The problem it solves: a prompt-as-one-string must be resent in full for any small change, and the model struggles to reconcile it with earlier versions. Sections + patches turn "switching tools mid-run" and "project file updates" into local revisions — the prompt gains a versioning feel like the session tree.</p>
 
-<p><strong>Two-phase loading: catalog in the prompt, content read on demand.</strong> A skill puts only its name + description + location in the prompt, and the model loads the full body via the read tool when needed. The problem it solves: more capabilities mean a fatter prompt, until it blows up the context or dilutes attention. When only the "catalog" stays resident and "content" loads on demand, the number of capabilities is no longer bounded by prompt size. This pattern applies to any situation with "many optional capabilities, but only a few used at a time."</p>
+<p><strong>Two-phase loading: the directory goes in the prompt, the content is read on demand.</strong> Skills carry only name + description + location in the prompt; the full body is loaded by the model as needed. The problem it solves: more capabilities mean a bloated prompt. With only the "directory" resident and "content" on demand, the number of capabilities is no longer bounded by prompt size. It applies to any scenario with "many optional capabilities, few used each time."</p>
 
-<p><strong>Distinguish "shortcuts for humans" from "professional instructions for the model."</strong> Prompt templates expand when the user types; skills are read on demand by the model — both pin down prompts as files, but their triggers and timing differ. The problem it solves: conflating the two needs, so either the user can't remember the commands or the model doesn't know when to use them. Once you separate the audiences, each mechanism can do its own job.</p>
+<p><strong>The prompt respects the exposure model.</strong> Tools with hidden declarations stay out of the tool list; when the file-reading tool is hidden, skill instructions change wording. The problem it solves: a disconnect between capabilities the prompt claims and capabilities actually exposed, leaving the model following the prompt into a wall. When the assembly side and the declaration side read the same truth, the two can never contradict each other.</p>
 
-<p><strong>A unified command entry with an open registration surface.</strong> Built-in commands, extension commands, skills, and templates share the <code>/</code> entry point, and the first step of the <code>prompt()</code> funnel dispatches to extensions. The problem it solves: a closed command system leaves extensions unable to own their own commands. With a unified entry open to extensions, the product's command surface can grow linearly with its extensions.</p>
+<p><strong>Distinguish "shortcuts for people" from "instructions for the model."</strong> Templates expand at user input time with an argument syntax; skills are read by the model on demand. The problem it solves: conflating the two needs, leaving users unable to remember commands or the model unsure when to act. Separate the served party, and each mechanism can do its job.</p>
 
 <hr class="sep">
 
 <h2 id="summary">Summary</h2>
 
-<p>Pi Agent's system prompt is assembled: <code>buildSystemPrompt</code> stitches the tool list and guidelines from the active tools' <code>promptSnippet</code>/<code>promptGuidelines</code> (a win for tool self-description), wraps project context files in <code>&lt;project_context&gt;</code> (gated by project trust), injects skills via two-phase loading (catalog in the prompt, body read on demand), and finally appends the working directory. Prompt templates and skills are two kinds of "reusable prompts" serving the user and the model respectively; the 22 built-in slash commands share the <code>/</code> entry point with extension/skill/template commands; <code>ResourceLoader</code> discovers all resources uniformly and supports hot reload via <code>/reload</code>.</p>
+<p>Pi's system prompt is an assembled stack of sections: <code>buildSystemPromptSections</code> generates, in fixed order, <code>preamble</code> (a one-sentence identity), <code>&lt;tools&gt;</code> (snippets of active tools, excluding hidden declarations), <code>&lt;rules&gt;</code> (conditionally generated from the tool set), <code>&lt;docs&gt;</code>, <code>&lt;addendum&gt;</code>, <code>&lt;project_context&gt;</code> (trust-gated context files), <code>&lt;skills&gt;</code> (the two-phase directory), <code>&lt;cwd&gt;</code>, and extension custom sections; at runtime <code>diffSystemPromptSections</code> sends patches for changed sections only, and <code>before_agent_start</code> can even <code>forceSystemPrompt</code> a wholesale replacement. Skills and prompt templates are two kinds of "reusable prompt," serving the model and the user respectively; 24 built-in slash commands share the <code>/</code> entry with extension/skill/template commands; the <code>ResourceLoader</code> discovers all resources with diagnostics, overrides, and in-domain collaboration with the package manager and trust decisions.</p>
 
-<p>The most profound piece is two-phase skill loading. With "catalog resident, content on demand," it resolves the fundamental tension of "more capabilities, fatter prompts" — yet another expression of Pi Agent's core philosophy: push complexity to the edge, and keep the core (here, the system prompt) lean.</p>
+<p>If Chapter 9's <code>AgentSession</code> answered "where orchestration happens," this chapter answers "where the raw material of orchestration comes from." <strong>The prompt is not a document but a continuously revised state — the sections are its commit history.</strong></p>
 
-<p>Next chapter, we'll see how the assembled <code>AgentSession</code> is consumed by the three operating modes — the same event stream, three strikingly different presentations.</p>
+<p>In the next chapter, the assembled session leaves the assembly shop and enters its four operating modes — interactive, print, JSON, and RPC.</p>
 
 <div id="pb-nav-holder"></div>
 </article>
@@ -322,5 +307,26 @@ export class DefaultResourceLoader implements ResourceLoader { ... }</pre>
 </div>
 
 <script src="../common.js?v=__CACHE_BUST__"></script>
+<script>
+PB.fig("sections", function (d) {
+  d.box({ id: "P", x: 40, y: 40, w: 340, h: 48, title: "preamble (untagged)", lines: ["identity and mission"], tone: "accent", titleSize: 12.5 });
+  d.box({ id: "T", x: 40, y: 102, w: 340, h: 48, title: "<tools>", lines: ["tool snippets (promptSnippet)"], tone: "teal", titleSize: 12.5 });
+  d.box({ id: "R", x: 40, y: 164, w: 340, h: 48, title: "<rules>", lines: ["rules: generated from the tool set"], tone: "teal", titleSize: 12.5 });
+  d.box({ id: "D", x: 40, y: 226, w: 340, h: 48, title: "<docs>", lines: ["pi documentation index"], tone: "slate", titleSize: 12.5 });
+  d.box({ id: "A", x: 40, y: 288, w: 340, h: 48, title: "<addendum>", lines: ["--append-system-prompt"], tone: "slate", titleSize: 12.5 });
+  d.box({ id: "C", x: 40, y: 350, w: 340, h: 48, title: "<project_context>", lines: ["AGENTS.md etc., trust-gated"], tone: "gold", titleSize: 12.5 });
+  d.box({ id: "S", x: 40, y: 412, w: 340, h: 48, title: "<skills>", lines: ["skill directory, two-phase loading"], tone: "violet", titleSize: 12.5 });
+  d.box({ id: "W", x: 40, y: 474, w: 340, h: 48, title: "<cwd>", lines: ["working directory"], tone: "slate", titleSize: 12.5 });
+  d.box({ id: "X", x: 40, y: 536, w: 340, h: 48, title: "custom sections (extension-injected)", lines: ["section names are format-validated"], tone: "violet", titleSize: 12.5, dashed: true });
+
+  d.box({ id: "N1", x: 520, y: 88, w: 320, h: 64, title: "section = replacement unit", lines: ["only the diff patch is sent at runtime"], tone: "accent", titleSize: 12.5, dashed: true });
+  d.box({ id: "N2", x: 520, y: 337, w: 320, h: 64, title: "trust-gated", lines: ["untrusted projects get no injected files"], tone: "gold", titleSize: 12.5, dashed: true });
+  d.box({ id: "N3", x: 520, y: 24, w: 320, h: 64, title: "forceSystemPrompt", lines: ["before_agent_start can replace wholesale"], tone: "violet", titleSize: 12.5, dashed: true });
+
+  d.arrow("P", "N3", { from: "right", to: "left" });
+  d.arrow("T", "N1", { from: "right", to: "left" });
+  d.arrow("C", "N2", { from: "right", to: "left" });
+});
+</script>
 </body>
 </html>

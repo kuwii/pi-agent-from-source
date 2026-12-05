@@ -15,29 +15,27 @@
 <header class="chapter-head">
   <p class="chapter-kicker">Part V · Terminal UI</p>
   <h1>Chapter 13: Input, Keybindings, and the Editor</h1>
-  <p class="chapter-sub">The complete journey of a keystroke from process.stdin to the focused component: raw mode, protocol negotiation, sequence reassembly, key parsing and keybinding, and that 2,352-line Emacs-style editor</p>
+  <p class="chapter-sub">The full journey of one keypress from process.stdin to the focused component: raw mode, protocol negotiation, sequence reassembly, key parsing, configurable keybindings — and that 2,501-line Emacs-style editor</p>
 </header>
 
 <h2 id="hook">The Underestimated Problem</h2>
 
-<p>If rendering is "writing strings to the terminal," then input is "reading strings from the terminal." Both sound easy, but anyone who has written a terminal application knows that input is a swamp.</p>
+<p>If rendering is "writing strings to the terminal," then input is "reading strings from the terminal" — neither sounds hard. But anyone who has written a terminal app knows input is a swamp.</p>
 
-<p>Terminal keyboard input carries a heavy burden of legacy. When a keystroke reaches your program, it may be a single byte (<code>a</code>), a legacy escape sequence (the arrow key <code>\x1b[A</code>), a modifyOtherKeys sequence (<code>Ctrl+Shift+p</code>), or a Kitty protocol sequence (with modifiers, press/release, and base layout keys). Is <code>Ctrl+C</code> <code>\x03</code> or <code>\x1b[99;5u</code>? Is <code>Shift+Tab</code> <code>\x1b[Z</code> or something else? How do you tell pasted multi-line text apart from keyboard input arriving byte by byte? The Windows console is yet another set of rules.</p>
+<p>The historical baggage of terminal keyboard input is enormous. When a keypress reaches your program, it may be one byte (<code>a</code>), a legacy escape sequence (arrow keys as <code>\x1b[A</code>), a modifyOtherKeys sequence (<code>Ctrl+Shift+p</code>), or a Kitty protocol sequence (with modifiers, press/release, base-layout keys). Is <code>Ctrl+C</code> <code>\x03</code> or <code>\x1b[99;5u</code>? Is <code>Shift+Tab</code> <code>\x1b[Z</code> or something else? How do you distinguish multi-line pasted text from keyboard input arriving byte by byte? The Windows console follows yet another set of rules; and bytes on an SSH link arrive late.</p>
 
-<p><code>pi-tui</code>'s input stack exists to tame this swamp. This chapter follows a keystroke on its complete journey from <code>process.stdin</code> to the focused component's <code>handleInput</code>, and shows how Pi Agent makes sound engineering decisions at each layer: protocol negotiation, sequence reassembly, key parsing, and keybinding. Finally we look at the 2,352-line <code>Editor</code>, an Emacs-style multi-line editor and the input stack's heaviest consumer.</p>
+<p><code>pi-tui</code>'s input stack exists to tame this swamp. This chapter traces one keypress through its full journey from <code>process.stdin</code> to the focused component's <code>handleInput</code>, and looks at the engineering decisions Pi makes at each layer: protocol negotiation, sequence reassembly, key parsing, keybinding resolution. At the end we meet the 2,501-line <code>Editor</code> — the input stack's heaviest consumer.</p>
 
 <hr class="sep">
 
-<h2 id="journey">The Journey of Input</h2>
-
-<p>The full pipeline for a single keystroke:</p>
+<h2 id="journey">The Journey of a Keypress</h2>
 
 <figure class="fig">
   <div class="fig-box"><canvas data-fig="input-pipeline" data-w="900" data-h="420"></canvas></div>
-  <figcaption>Figure 1: The seven-stage pipeline of a keystroke. Starting from process.stdin in raw mode, through sequence reassembly and terminal protocol handling, the input is finally consumed by the focused component, which requests a re-render.</figcaption>
+  <figcaption>Figure 1: The keypress pipeline. From raw-mode process.stdin, through sequence reassembly and protocol handling, to the focused component consuming it and requesting a re-render.</figcaption>
 </figure>
 
-<p>Each stage solves one problem: <code>StdinBuffer</code> handles "how to split the byte stream into complete sequences," <code>ProcessTerminal</code> handles "how terminal protocols are negotiated," <code>keys.ts</code> handles "how sequences map to semantic keys," and <code>keybindings.ts</code> handles "how semantic keys bind to actions." Let's work from the bottom up.</p>
+<p>Each layer solves one problem: <code>StdinBuffer</code> solves "how to slice the byte stream into complete sequences," <code>ProcessTerminal</code> solves "how to negotiate terminal protocols," <code>keys.ts</code> solves "how to map sequences to semantic keys," and <code>keybindings.ts</code> solves "how to bind semantic keys to actions." Bottom-up, please.</p>
 
 <hr class="sep">
 
@@ -45,58 +43,68 @@
 
 <p><code>ProcessTerminal.start</code> (<code>packages/tui/src/terminal.ts</code>) is where input begins. It does several things:</p>
 
-<pre class="code" data-lang="ts" data-file="packages/tui/src/terminal.ts">// 1. 进入 raw mode：按键逐字节到达，不等回车、不回显
-process.stdin.setRawMode(true);
-process.stdin.setEncoding("utf8");
-process.stdin.resume();
+<pre class="code" data-lang="ts" data-file="packages/tui/src/terminal.ts">		// Save previous state and enable raw mode
+		this.wasRaw = process.stdin.isRaw || false;
+		if (process.stdin.setRawMode) {
+			process.stdin.setRawMode(true);
+		}
+		process.stdin.setEncoding("utf8");
+		process.stdin.resume();
 
-// 2. 启用 bracketed paste：粘贴内容被特殊序列包裹
-process.stdout.write("\x1b[?2004h");
+		// Enable bracketed paste mode - terminal will wrap pastes in \x1b[200~ ... \x1b[201~
+		process.stdout.write("\x1b[?2004h");
+		// ... resize handler、刷新终端尺寸（挂起/恢复后可能过期）...
 
-// 3. Windows：加载原生 addon 启用 VT 输入
-this.enableWindowsVTInput();
+		// On Windows, enable ENABLE_VIRTUAL_TERMINAL_INPUT ...
+		this.enableWindowsVTInput();
 
-// 4. 协商键盘协议
-this.queryAndEnableKittyProtocol();</pre>
+		// Query Kitty keyboard protocol and fall back to modifyOtherKeys when DA confirms no Kitty response.
+		this.queryAndEnableKittyProtocol();</pre>
 
-<p><strong>Raw mode</strong> is the prerequisite: by default the terminal is in "line mode": input is buffered until Enter and echoed automatically. Raw mode turns both off, letting every keystroke arrive immediately and untouched. It is the foundation of any interactive TUI.</p>
+<p><strong>Raw mode</strong> is the prerequisite: by default the terminal is in "line mode" — input is buffered until Enter and echoed automatically. Raw mode turns these off so every keypress arrives immediately and verbatim. <strong>Bracketed paste</strong> (<code>\x1b[?2004h</code>) makes the terminal wrap pasted content in <code>\x1b[200~ ... \x1b[201~</code> — so the program can tell "pasted a block of code" from "typed a string of keys very fast." Note that Windows' VT input must be enabled <strong>after</strong> <code>setRawMode(true)</code> — the comment explains: raw mode resets the console mode flags.</p>
 
-<p><strong>Bracketed paste</strong> (<code>\x1b[?2004h</code>) makes the terminal wrap pasted content in <code>\x1b[200~</code> ... <code>\x1b[201~</code>. This lets the program distinguish "the user pasted a block of code" from "the user typed a burst of keys"; the former is handled as a whole (even collapsed into a paste marker), the latter key by key. Without it, pasted multi-line text would be mistaken for a series of commands.</p>
+<h3 id="kitty">Kitty Protocol Negotiation: One Query, Three Errands</h3>
 
-<h3 id="kitty">Negotiating the Kitty Keyboard Protocol</h3>
+<p>Legacy terminal keyboard protocols are riddled with ambiguity: <code>Ctrl+Shift+p</code> and <code>Ctrl+p</code> may emit the same sequence; there are no key-release events; many combinations cannot be expressed at all. The <a href="https://sw.kovidgoyal.net/kitty/keyboard-protocol/">Kitty keyboard protocol</a> is the unambiguous modern solution, but not every terminal supports it. v1.x's negotiation handles three errands in one query:</p>
 
-<p>The most ingenious part is keyboard protocol negotiation. The legacy terminal keyboard protocol is riddled with ambiguities: <code>Ctrl+Shift+p</code> and <code>Ctrl+p</code> may emit the same sequence; key releases have no events; many combinations cannot be expressed at all. The <a href="https://sw.kovidgoyal.net/kitty/keyboard-protocol/">Kitty keyboard protocol</a> is a modern solution: it reports every key, modifier, and press/release unambiguously. But not every terminal supports it.</p>
+<pre class="code" data-lang="ts" data-file="packages/tui/src/terminal.ts">const DESIRED_KITTY_KEYBOARD_PROTOCOL_FLAGS = 7;
+const KITTY_KEYBOARD_PROTOCOL_QUERY = `\x1b[&gt;${DESIRED_KITTY_KEYBOARD_PROTOCOL_FLAGS}u\x1b[?u`;</pre>
 
-<p><code>pi-tui</code>'s negotiation strategy (<code>packages/tui/src/terminal.ts:220</code>) is clever:</p>
-
-<pre class="code" data-lang="ts" data-file="packages/tui/src/terminal.ts">const KITTY_KEYBOARD_PROTOCOL_QUERY = `\x1b[&gt;${DESIRED_KITTY_KEYBOARD_PROTOCOL_FLAGS}u\x1b[?u\x1b[c`;</pre>
-
-<p>This single line writes three sequences:</p>
+<p>Three sequences go out:</p>
 
 <ol>
-<li><code>\x1b[&gt;Nu</code>: requests enabling the Kitty protocol, with flags <code>N = 1|2|4</code> (disambiguation + event types + alternate keys)</li>
-<li><code>\x1b[?u</code>: queries the current Kitty protocol state</li>
-<li><code>\x1b[c</code>: requests Device Attributes (DA), a <strong>sentinel</strong></li>
+<li><code>\x1b[&gt;7u\x1b[?u</code>: request the Kitty protocol (flags 7 = disambiguate + event types + alternate keys) and query the current state.</li>
+<li>The <strong>OSC 7501 program status query</strong> (new in v1.x, see Chapter 12) — terminals that support it reply first.</li>
+<li><code>\x1b[c</code>: the Device Attributes query (DA) — the <strong>sentinel</strong>.</li>
 </ol>
 
-<p>Then it watches how the terminal responds:</p>
+<p>The reply rules: a terminal that supports Kitty reports non-zero flags → activate it; one that doesn't know Kitty but knows DA replies with DA, the sentinel trips, and we <strong>fall back to modifyOtherKeys</strong> (<code>\x1b[&gt;4;2m</code>). The DA sentinel turns "no response" into "another response" — no timeout needed. That old trick is retained; v1.x simply lets the same sentinel also answer the program-status query: <strong>one probe, two capabilities</strong>. And the negotiation logic runs after the StdinBuffer, not on raw stdin — because Kitty's replies can arrive split across multiple events (the comment says so).</p>
 
-<ul>
-<li>If the terminal supports Kitty, it reports back non-zero Kitty flags → activate the Kitty protocol</li>
-<li>If the terminal doesn't support Kitty but does support DA, it replies with a DA response (not Kitty flags) → the sentinel fires, <strong>falling back to xterm's modifyOtherKeys</strong> (<code>\x1b[&gt;4;2m</code>)</li>
-</ul>
+<h3 id="esc-timeout">The Philosophy of Waiting for ESC</h3>
 
-<p>The "DA sentinel" design solves a classic problem: how do you know a terminal doesn't support Kitty? Unsupported terminals <strong>don't respond</strong> to the Kitty query; if you wait naively, you hang. But if you immediately follow with a DA query, terminals that support Kitty reply with DA and so do terminals that don't, so receiving a DA tells you "Kitty is out; use modifyOtherKeys." <strong>No timeout needed</strong>: the sentinel sequence turns "no response" into "a different kind of response." It is a neat trick that converts asynchronous probing into a deterministic branch.</p>
+<p><code>\x1b</code> may be a standalone ESC key or the start of an escape sequence. How to tell? Wait. The wait duration is a carefully tuned parameter:</p>
 
-<h3 id="windows">Special Handling for Windows</h3>
+<pre class="code" data-lang="ts" data-file="packages/tui/src/terminal.ts">const DEFAULT_ESCAPE_TIMEOUT_MS = 10;
+const DEFAULT_SSH_ESCAPE_TIMEOUT_MS = 100;
 
-<p>The Windows console does not emit standard VT sequences by default. <code>enableWindowsVTInput</code> (<code>:338</code>) loads a precompiled native addon (<code>native/win32/.../win32-console-mode.node</code>), sets the <code>ENABLE_VIRTUAL_TERMINAL_INPUT</code> flag, and makes <code>Shift+Tab</code> arrive correctly as <code>\x1b[Z</code>. This is a microcosm of <code>pi-tui</code>'s extensive terminal-specific engineering: there is also a native addon for macOS under <code>native/darwin/</code>.</p>
+export function resolveEscapeTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+	const configured = Number(env.PI_TUI_ESC_TIMEOUT);
+	if (Number.isFinite(configured) &amp;&amp; configured &gt; 0) {
+		return configured;
+	}
+	if (env.SSH_CONNECTION || env.SSH_TTY) {
+		return DEFAULT_SSH_ESCAPE_TIMEOUT_MS;
+	}
+	return DEFAULT_ESCAPE_TIMEOUT_MS;
+}</pre>
+
+<p>10ms locally, 100ms over SSH (Alt+key bytes arrive late on the wire), plus an environment-variable escape hatch. One parameter, three tiers — an example of "real network conditions" written into constants.</p>
 
 <hr class="sep">
 
 <h2 id="stdin-buffer">StdinBuffer: Reassembling Fragmented Sequences</h2>
 
-<p>Bytes arrive fragmented. A <code>\x1b[A</code> (arrow key) may arrive in three pieces: <code>\x1b</code>, <code>[</code>, <code>A</code>. Processing byte by byte would mistake one escape sequence for three independent inputs. <code>StdinBuffer</code> (<code>packages/tui/src/stdin-buffer.ts</code>) handles the reassembly:</p>
+<p>Bytes arrive fragmented. A single <code>\x1b[A</code> may arrive in three pieces. <code>StdinBuffer</code> (<code>packages/tui/src/stdin-buffer.ts</code>, 490 lines) does the reassembly:</p>
 
 <pre class="code" data-lang="ts" data-file="packages/tui/src/stdin-buffer.ts">export class StdinBuffer extends EventEmitter&lt;StdinBufferEventMap&gt; {
 	public process(data: string | Buffer): void {
@@ -104,27 +112,21 @@ this.queryAndEnableKittyProtocol();</pre>
 	}
 }
 
-function extractCompleteSequences(buffer: string): { sequences: string[]; remainder: string } {
-	// 用 isCompleteSequence 判断每个候选序列是否完整
-}
-
 function isCompleteSequence(data: string): "complete" | "incomplete" | "not-escape" {
 	// 处理 CSI/OSC/DCS/APC/SS3 框架，SGR 鼠标 &lt;B;X;Y[Mm]
 }</pre>
 
-<p><code>process</code> accumulates incoming bytes into a buffer, and <code>extractCompleteSequences</code> uses <code>isCompleteSequence</code> to decide whether each sequence is complete. <code>isCompleteSequence</code> understands the framing of every kind of escape sequence: CSI (<code>\x1b[...</code>), OSC (<code>\x1b]...</code>), DCS, APC, SS3, and SGR mouse sequences (<code>\x1b[&lt;B;X;YM</code>). Complete sequences are cut out, while the incomplete tail stays in the buffer waiting for the next batch of bytes.</p>
+<p><code>process</code> accumulates bytes into a buffer; <code>extractCompleteSequences</code> uses <code>isCompleteSequence</code> to decide whether each candidate sequence is complete — it understands the CSI, OSC, DCS, APC, and SS3 escape frames and SGR mouse sequences. Complete sequences are cut out; incomplete tails wait for the next batch; ESC-headed tails wait for the <code>escapeTimeout</code> (that parameter above), then flush as a standalone ESC.</p>
 
-<p>What about the incomplete tail? <code>StdinBuffer</code> sets a 10ms timeout: if no further bytes arrive within 10ms, it flushes the tail as ordinary characters. This handles the case where "the user really pressed ESC" (ESC itself is <code>\x1b</code>, which is also the start of an escape sequence; if nothing follows within 10ms, it was a lone ESC).</p>
+<p>Pastes are recognized as wholes: the <code>\x1b[200~ ... \x1b[201~</code> boundaries are detected and the content is emitted as one <code>paste</code> event. ProcessTerminal then re-wraps the paste content with bracketed-paste markers before forwarding — the editor uses the markers to recognize paste bodies (the source of the <code>[paste #1 +123 lines]</code> collapse markers from Chapter 12). This layer also handles terminal quirks: WezTerm splitting ESC and Kitty release sequences into separate deliveries, and deduplicating Kitty's repeated printable characters.</p>
 
-<p><code>StdinBuffer</code> also handles bracketed paste specially: it recognizes the <code>\x1b[200~</code> ... <code>\x1b[201~</code> boundaries and emits the pasted content as a single <code>paste</code> event instead of splitting it into a stream of <code>data</code> events. It even handles terminal quirks, such as WezTerm splitting ESC from Kitty release sequences, and de-duplicating repeated Kitty printable characters.</p>
-
-<p><code>StdinBuffer</code> emits two kinds of events: <code>data</code> (a single complete sequence) and <code>paste</code> (a pasted body). This layer turns the "raw byte stream" into "structured input events."</p>
+<p><code>StdinBuffer</code> emits two event kinds: <code>data</code> (one complete sequence) and <code>paste</code> (paste bodies). "Raw byte stream" becomes "structured input events" here.</p>
 
 <hr class="sep">
 
 <h2 id="keys">Key Parsing: keys.ts</h2>
 
-<p>Complete sequences reach <code>keys.ts</code> (<code>packages/tui/src/keys.ts</code>), where they are mapped to a <strong>semantic key</strong>. One design choice here deserves praise: key ids are <strong>type-safe</strong>.</p>
+<p>Complete sequences reach <code>keys.ts</code> (1,515 lines) and must be mapped to <strong>semantic keys</strong>. There is a design worth praising here: key ids are <strong>type-safe</strong>.</p>
 
 <pre class="code" data-lang="ts" data-file="packages/tui/src/keys.ts">type ModifiedKeyId&lt;Key extends string, RemainingModifiers extends ModifierName = ModifierName&gt; = {
 	[M in RemainingModifiers]: `${M}+${Key}` | `${M}+${ModifiedKeyId&lt;Key, Exclude&lt;RemainingModifiers, M&gt;&gt;}`;
@@ -132,45 +134,36 @@ function isCompleteSequence(data: string): "complete" | "incomplete" | "not-esca
 
 export type KeyId = BaseKey | ModifiedKeyId&lt;BaseKey&gt;;</pre>
 
-<p><code>KeyId</code> is a template literal type: strings like <code>"ctrl+c"</code>, <code>"ctrl+shift+p"</code>, and <code>"escape"</code> are themselves types. A <code>Key</code> helper object (<code>:163</code>) builds them with factory methods: <code>Key.ctrl("c")</code>, <code>Key.ctrlShift("p")</code>, <code>Key.escape</code>. So when binding keybindings, a misspelled key name fails at <strong>compile time</strong> instead of silently breaking at runtime.</p>
+<p><code>KeyId</code> is a template literal type — <code>"ctrl+c"</code>, <code>"ctrl+shift+p"</code> are types. The <code>Key</code> factory object builds them: <code>Key.ctrl("c")</code>, <code>Key.ctrlShift("p")</code>. A misspelled key name in a binding fails at <strong>compile time</strong> instead of silently failing at runtime.</p>
 
-<p>The core API is two functions:</p>
-
-<pre class="code" data-lang="ts" data-file="packages/tui/src/keys.ts">export function matchesKey(data: string, keyId: KeyId): boolean; // :820
-export function parseKey(data: string): string | undefined;      // :1251</pre>
-
-<p><code>matchesKey</code> decides whether a raw sequence matches a semantic key. Internally it must dispatch across several protocols:</p>
+<p>The core API is two functions: <code>matchesKey(data, keyId)</code> decides whether a raw sequence matches a semantic key, and <code>parseKey(data)</code> maps in reverse. <code>matchesKey</code> dispatches internally across several protocols:</p>
 
 <ul>
-<li><strong>Kitty CSI-u</strong>: the <code>\x1b[99;5u</code> form, with modifiers, shift/base layout keys, arrow keys, function keys, and event types</li>
+<li><strong>Kitty CSI-u</strong>: the <code>\x1b[99;5u</code> form, with modifiers, shift/base-layout keys, press/release/repeat</li>
 <li><strong>modifyOtherKeys</strong>: the <code>\x1b[27;mod;keycode~</code> form</li>
-<li><strong>Legacy sequence tables</strong>: <code>LEGACY_KEY_SEQUENCES</code>, <code>LEGACY_SHIFT_SEQUENCES</code>, <code>LEGACY_CTRL_SEQUENCES</code></li>
-<li><strong>Raw control characters</strong>: <code>code &amp; 0x1f</code> (<code>Ctrl+a</code> = the codepoint of <code>a</code> &amp; 0x1f = <code>\x01</code>)</li>
+<li><strong>Legacy sequence tables</strong>: <code>LEGACY_KEY_SEQUENCES</code> and two more</li>
+<li><strong>Raw control characters</strong>: <code>code &amp; 0x1f</code> (<code>Ctrl+a</code> = <code>\x01</code>)</li>
 </ul>
 
-<p>The complexity of this dispatch is a direct map of the terminal keyboard's historical baggage: the same <code>Ctrl+C</code> can be four different byte sequences depending on the terminal and protocol. <code>matchesKey</code> has to recognize them all.</p>
+<p>The complexity of this dispatch is a direct mapping of the terminal keyboard's historical baggage — the same <code>Ctrl+C</code> can be four different byte sequences across terminals and protocols. There is also careful handling of non-Latin layouts: Kitty reports both the "base layout key" and the "shifted key," and pi-tui only falls back to the base-layout key when the code point is not a recognizable Latin letter or symbol — avoiding misjudgments on French and German keyboards. Plus the Windows Terminal backspace ambiguity.</p>
 
-<p>There is also careful handling of non-Latin layouts: the Kitty protocol reports both the "base layout key" and the "shifted key," and <code>pi-tui</code> only falls back to the base layout key when the codepoint is not a recognizable Latin letter or symbol, avoiding misreads on French and German keyboards. And there is handling of the Windows Terminal backspace ambiguity. These are scars left by real-world terminal fragmentation.</p>
-
-<p>The event-type helpers <code>isKeyRelease(data)</code>/<code>isKeyRepeat(data)</code> scan for the <code>:3u</code>/<code>:2u</code> markers in a sequence: the Kitty protocol can distinguish press, repeat, and release. By default, release events are filtered out (unless a component sets <code>wantsKeyRelease</code>), because most components only care about presses.</p>
+<p><code>isKeyRelease(data)</code>/<code>isKeyRepeat(data)</code> scan Kitty sequences for the <code>:3u</code>/<code>:2u</code> markers. Release events are filtered by default (unless a component declares <code>wantsKeyRelease</code>) — most components only care about presses.</p>
 
 <hr class="sep">
 
-<h2 id="keybindings">Keybindings: Semantic Actions, Configurable</h2>
+<h2 id="keybindings">Keybindings: Semantic Actions, Two Registration Layers, All Configurable</h2>
 
-<p>Parsed semantic keys are bound to <strong>actions</strong> through <code>keybindings.ts</code> (<code>packages/tui/src/keybindings.ts</code>). The design here is "action id + default key + user override":</p>
+<p>Parsed semantic keys are bound to <strong>actions</strong> through the keybinding system. v1.x's keybinding architecture has two layers.</p>
 
-<pre class="code" data-lang="ts" data-file="packages/tui/src/keybindings.ts">// 语义动作 id（可通过声明合并扩展）
-export interface Keybindings {
-	"tui.editor.cursorWordLeft": ...;
-	"tui.input.submit": ...;
-	"tui.altScreen.pageUp": ...;
+<p><strong>The lower layer (<code>packages/tui/src/keybindings.ts</code>) is the registry.</strong> The <code>Keybindings</code> interface is open to downstream packages via TypeScript declaration merging; <code>TUI_KEYBINDINGS</code> defines default keys and descriptions per action:</p>
+
+<pre class="code" data-lang="ts" data-file="packages/tui/src/keybindings.ts">export const TUI_KEYBINDINGS = {
+	"tui.editor.cursorLeft": { defaultKeys: ["left", "ctrl+b"], description: "Move cursor left" },
+	"tui.editor.cursorWordLeft": { defaultKeys: ["alt+left", "ctrl+left", "alt+b"], description: "Move cursor word left" },
+	"tui.editor.deleteToLineEnd": { defaultKeys: "ctrl+k", description: "Delete to line end" },
 	// ...
-}
-
-// 默认绑定
-export const TUI_KEYBINDINGS = {
-	"tui.editor.deleteToLineEnd": { defaultKeys: "ctrl+k" },
+	"tui.altScreen.search": { ... },
+	"tui.altScreen.nextPrompt": { ... },
 	// ...
 };
 
@@ -178,71 +171,88 @@ export class KeybindingsManager {
 	// 解析用户覆盖、检测冲突、matches(data, keybinding)
 }</pre>
 
-<p>Each action has a semantic id (<code>tui.editor.deleteToLineEnd</code>) and a default key (<code>ctrl+k</code>). <code>KeybindingsManager</code> parses user overrides, detects conflicts, and provides <code>matches(data, keybinding)</code>. A global singleton is accessed via <code>getKeybindings()</code>/<code>setKeybindings()</code>.</p>
+<p>Action ids are semantic (<code>tui.editor.deleteToLineEnd</code>), not keyed to a particular key. One action can bind several keys; <code>KeybindingsManager</code> detects conflicts.</p>
 
-<p>This design echoes a rule of the Pi Agent project. <code>AGENTS.md</code> states it explicitly:</p>
+<p><strong>The product layer (<code>packages/coding-agent/src/core/keybindings.ts</code>, 360 lines) adds application actions on top</strong> — and every default key is platform-aware:</p>
+
+<pre class="code" data-lang="ts" data-file="packages/coding-agent/src/core/keybindings.ts">const APP_KEYBINDINGS = {
+	"app.interrupt": { defaultKeys: "escape", description: "Cancel or abort" },
+	"app.clear": { defaultKeys: "ctrl+c", description: "Clear editor" },
+	"app.exit": { defaultKeys: "ctrl+d", description: "Exit when editor is empty" },
+	"app.thinking.cycle": { defaultKeys: "shift+tab", description: "Cycle thinking level" },
+	"app.model.cycleForward": { defaultKeys: "ctrl+p", description: "Cycle to next model" },
+	"app.model.cycleBackward": { defaultKeys: windowsKeybindings ? "alt+p" : "shift+ctrl+p", ... },
+	"app.editor.external": { defaultKeys: "ctrl+g", description: "Open external editor" },
+	"app.clipboard.pasteImage": { defaultKeys: windowsKeybindings ? ["alt+v", "ctrl+v"] : "ctrl+v", ... },
+	// ...
+};</pre>
+
+<p>Note <code>windowsKeybindings</code> (the win32-or-WSL check): the same action gets a different set of default keys on Windows — because Windows terminals have different modifier semantics. There is also <code>KEYBINDING_NAME_MIGRATIONS</code>: old action names (<code>interrupt</code>, <code>cycleModelForward</code>, …) migrate silently to the new naming (<code>app.interrupt</code>, <code>app.model.cycleForward</code>), so users' custom bindings survive a rename.</p>
+
+<p><strong>User configuration</strong> lives in <code>&lt;agent-dir&gt;/keybindings.json</code>: action ids map to one key or a list, and an empty list disables the action. The config file carries a JSON Schema — <code>keybindings-schema.ts</code> <strong>generates it automatically from the <code>KEYBINDINGS</code> registry</strong>, so editor completion and validation come for free. Edits apply via <code>/reload</code>; <code>/hotkeys</code> shows the current bindings.</p>
+
+<p>This system is backed by a project-level iron rule. The Pi repository's <code>AGENTS.md</code> states plainly:</p>
 
 <blockquote>
-<p>Never hardcode key checks (e.g. <code>matchesKey(keyData, "ctrl+x")</code>). Add defaults to <code>DEFAULT_EDITOR_KEYBINDINGS</code> or <code>DEFAULT_APP_KEYBINDINGS</code> so they stay configurable.</p>
+<p>Never hardcode key checks (e.g. <code>matchesKey(keyData, "ctrl+x")</code>). Add defaults to <code>TUI_KEYBINDINGS</code> (<code>packages/tui</code>) or <code>APP_KEYBINDINGS</code> (<code>packages/coding-agent</code>) so they stay configurable.</p>
 </blockquote>
 
-<p>In other words, the code must never hardcode "if Ctrl+X, do something"; it must register a semantic action through the keybinding system instead. This guarantees that <strong>all keybindings are configurable</strong>: users can rebind any action to any key. Separating "which key" from "which action" is the foundation of accessibility and personalization.</p>
+<p>Hardcoding "if Ctrl+X then do something" is not allowed; a semantic action must be registered. Separating "which key" from "which action" is the foundation of accessibility and personalization — and the rule is written in the docs for AI maintainers, which tells you it is an enforced architectural constraint, not a suggestion.</p>
 
 <hr class="sep">
 
 <h2 id="focus">Focus and Overlays</h2>
 
-<p>When input reaches <code>TuiBase.handleTerminalInput</code>, it first passes through the registered input listeners (each can <code>consume</code> the input or rewrite <code>data</code>), handles the global debug key (<code>shift+ctrl+d</code>), filters key-release events, then routes to the focused component's <code>handleInput</code>, and finally calls <code>requestRender()</code>.</p>
+<p>When input reaches <code>TuiBase.handleTerminalInput</code>, it first passes through registered input listeners (each may <code>consume</code> or rewrite the <code>data</code> — v1.x's listener signature is <code>(data) =&gt; { consume?, data? }</code>), then the global debug key is handled, key-release events are filtered, the input is routed to the focused component's <code>handleInput</code>, and finally <code>requestRender()</code> fires.</p>
 
-<p><code>setFocus(component)</code> switches focus: it sets the <code>focused</code> flag on a <code>Focusable</code> component (which is why the component emits <code>CURSOR_MARKER</code> in <code>render</code>, Chapter 12).</p>
+<p><code>setFocus(component)</code> switches focus — setting the <code>Focusable</code> component's <code>focused</code> flag (so the component emits <code>CURSOR_MARKER</code> in its <code>render</code>, Chapter 12). The overlay focus stack manages modal focus: when a selector pops up (model selection, trust confirmation), focus is captured by the overlay and restored on close — handling preFocus restoration, nonCapturing overlays, and other states. The <code>/model</code> and <code>/trust</code> selectors from Chapter 11 all rely on it.</p>
 
-<p>There is also an overlay focus stack (<code>overlayStack</code>) that manages modal focus: when a picker pops up (say, model selection or trust confirmation), focus is captured by the overlay; when it closes, focus returns to the previous component. This state machine handles <code>preFocus</code> restoration, <code>nonCapturing</code> overlays, and the "blocked/eligible" focus restoration strategy. The pickers popped up by <code>/model</code> and <code>/trust</code> in interactive mode (Chapter 11) all rely on this overlay system for focus management.</p>
+<p>Fullscreen mode adds one more routing layer: a focused component with <code>capturesViewportInput</code> true (the search panel's open state, say) takes over viewport keys (page navigation, prompt jumps) instead of letting the transcript scroll — that field from Chapter 12's component contract, redeemed here.</p>
 
 <hr class="sep">
 
-<h2 id="editor">Editor: A 2,352-Line Emacs-Style Editor</h2>
+<h2 id="editor">The Editor: A 2,501-Line Emacs-Style Editor</h2>
 
-<p>The input stack's heaviest consumer is the <code>Editor</code> (<code>packages/tui/src/components/editor.ts</code>, roughly 2,352 lines), the multi-line editor where users type prompts in interactive mode. It implements <code>Component</code> and <code>Focusable</code> and provides:</p>
+<p>The input stack's heaviest consumer is the <code>Editor</code> (<code>packages/tui/src/components/editor.ts</code>, 2,501 lines) — the multi-line editor where users type prompts. It implements <code>Component</code> and <code>Focusable</code>, with a capability list that includes:</p>
 
 <ul>
-<li><strong>Multi-line editing with word wrap</strong> (<code>wordWrapLine</code>) and vertical scrolling</li>
-<li><strong>Autocomplete</strong> (<code>autocomplete.ts</code>): slash-command completion and file-path completion (<code>CombinedAutocompleteProvider</code>)</li>
-<li><strong>Kill ring</strong> (<code>kill-ring.ts</code>): an Emacs-style cut/paste ring: <code>Ctrl+K</code> kills to end of line into the ring, <code>Ctrl+Y</code> yanks it back, and repeated yanks cycle through history</li>
-<li><strong>Undo stack</strong> (<code>undo-stack.ts</code>): edit snapshots</li>
-<li><strong>Word navigation</strong> (<code>word-navigation.ts</code>): <code>Ctrl+Left/Right</code> jumps by word</li>
-<li><strong>Paste markers</strong>: large pastes are collapsed into a single marker instead of flooding the editor</li>
-<li><strong>History</strong>: the up/down arrow keys browse past inputs</li>
+<li><strong>Multi-line editing + word wrapping</strong> and vertical scrolling</li>
+<li><strong>Autocomplete</strong> (<code>autocomplete.ts</code>, 859 lines): slash commands, file paths, @-mentions</li>
+<li><strong>Kill ring</strong> (<code>kill-ring.ts</code>): the Emacs-style cut/paste ring — <code>Ctrl+K</code> cuts to line end into the ring, <code>Ctrl+Y</code> yanks, and <code>yankPop</code> cycles through the ring's history</li>
+<li><strong>Undo stack</strong> (<code>undo-stack.ts</code>): editing snapshots — snapshots store the paste registry too (undoing a paste marker brings the original text back)</li>
+<li><strong>Paste collapsing</strong>: large pastes become atomic <code>[paste #1 +123 lines]</code> markers — cursor movement, deletion, and wrapping treat them as single units; undo snapshots carry the paste registry, so the text behind a marker is recoverable</li>
+<li><strong>Word navigation</strong> (<code>word-navigation.ts</code>), <strong>fuzzy matching</strong> (<code>fuzzy.ts</code>), <strong>history browsing</strong></li>
 </ul>
 
-<p><code>Editor</code> is not standalone; it is supported by several dedicated modules: <code>kill-ring.ts</code>, <code>undo-stack.ts</code>, <code>word-navigation.ts</code>, <code>autocomplete.ts</code>, and <code>fuzzy.ts</code> (fuzzy matching). This "heavy component + dedicated submodules" organization keeps a 2,352-line component maintainable: every editing feature has its own module.</p>
+<p>The organization is "big component + specialized submodules": each editing feature has its own module (kill ring, undo, word navigation, autocomplete, fuzzy matching), and the 2,501-line main file only orchestrates. That keeps it maintainable.</p>
 
-<p><code>Editor</code> is also an implementation of the <code>EditorComponent</code> interface (<code>packages/tui/src/editor-component.ts</code>), the contract for "custom editors," which lets the product layer replace or extend editor behavior.</p>
+<p>The <code>Editor</code> also implements the <code>EditorComponent</code> interface (<code>editor-component.ts</code>, 74 lines) — the contract for "custom editors." The interface comment states the purpose outright: "This allows extensions to provide their own editor implementation (e.g., vim mode, emacs mode, custom keybindings) while maintaining compatibility with the core application." Text access, <code>handleInput</code>, and the onSubmit/onChange callbacks are required; history support is optional. The editor itself is a replaceable resource — a foreshadowing of Chapter 14's extension system.</p>
 
-<p>Why does a coding agent need such a heavy editor? Because users write multi-line prompts, paste code snippets, and edit with keybindings inside it; the input experience directly determines how usable the product is. <code>Editor</code>'s Emacs-style keybindings (kill ring, word navigation, undo) let terminal-savvy users edit efficiently without a mouse. This is the investment a "product for humans" makes at the input layer.</p>
+<p>Why does a coding agent need such a heavy editor? Because users write multi-line prompts in it, paste code snippets, and edit with shortcuts — the input experience directly determines whether the product feels good. Emacs-style shortcuts let terminal-savvy users edit efficiently without a mouse. This is the "product for humans" investment at the input layer.</p>
 
 <hr class="sep">
 
-<h2 id="practice">Practical Takeaways</h2>
+<h2 id="practice">Practice</h2>
 
-<p><code>pi-tui</code>'s input stack offers four transferable patterns for "how to handle terminal input," each one born from real fights with terminal fragmentation.</p>
+<p><code>pi-tui</code>'s input stack offers four transferable patterns for "handling terminal input."</p>
 
-<p><strong>Use a sentinel sequence to turn "no response" into "a different response."</strong> The Kitty protocol query is immediately followed by a DA query as the sentinel: receiving a DA tells you Kitty is unsupported, with no timeout wait. The problem it solves: when probing an optional capability, "not supported" manifests as "no response," which either hangs you or forces a fragile timeout. When a sentinel sequence converts silence into a definite signal, asynchronous probing becomes a deterministic branch.</p>
+<p><strong>Use sentinel sequences to turn "no response" into "another response."</strong> A DA query follows the Kitty query as a sentinel — receiving DA means Kitty is unsupported, no timeout needed; v1.x lets the same sentinel also probe the program-status protocol. The problem it solves: when probing an optional capability, "unsupported" manifests as "no response." Serving multiple capabilities with one probe is a textbook way to amortize negotiation cost.</p>
 
-<p><strong>Reassemble first, parse second.</strong> <code>StdinBuffer</code> reassembles the fragmented byte stream into complete sequences and separates pastes before handing them to key parsing. The problem it solves: escape sequences arrive in multiple batches, and byte-by-byte processing misjudges them. Once input is cut at the right granularity, "complete sequences," the layers above can parse correctly. Framing and parsing are two layers; don't mix them together.</p>
+<p><strong>Reassemble first, parse second.</strong> <code>StdinBuffer</code> reassembles fragmented bytes into complete sequences and separates pastes before key parsing; negotiation replies also run after reassembly, because replies themselves fragment. The problem it solves: escape sequences arriving in multiple batches guarantee misjudgment under byte-by-byte processing. Framing and parsing are two layers.</p>
 
-<p><strong>Make key ids type-safe, and keybindings semantic and configurable.</strong> Key ids are template literal types (a typo fails to compile), actions have a semantic id + default key + user override, and hardcoded key checks are banned. The problems it solves: misspelled key names only surface at runtime, and keybindings cannot be reconfigured. When keys are types, actions are semantic, and bindings are overridable, both correctness and accessibility are guaranteed.</p>
+<p><strong>Keys are types, actions are semantic, bindings are config.</strong> The <code>KeyId</code> template literal type makes misspelled key names a compile error; action ids are semantic, default keys are platform-aware, old names migrate automatically, users override via JSON with an auto-generated schema, and project rules forbid hardcoded key checks. The problem it solves: unconfigurable shortcuts, and one rename destroying a batch of user configs. Five stacked mechanisms turn "configurable" from a slogan into discipline.</p>
 
-<p><strong>Split heavy components into dedicated submodules.</strong> The 2,352-line <code>Editor</code> is supported by independent modules: the kill ring, undo stack, word navigation, and autocomplete. The problem it solves: a single large component that kneads every feature together becomes impossible to test and maintain. When each editing feature is its own module, even a heavy component stays maintainable.</p>
+<p><strong>Break big components into specialized submodules.</strong> The 2,501-line <code>Editor</code> is supported by independent modules for the kill ring, undo stack, word navigation, autocomplete, and fuzzy matching, with the main file only orchestrating. The problem it solves: a big component kneading every feature together, untestable and unmaintainable.</p>
 
 <hr class="sep">
 
 <h2 id="summary">Summary</h2>
 
-<p><code>pi-tui</code>'s input stack is four layers from the bottom up: <code>ProcessTerminal</code> enters raw mode, enables bracketed paste, negotiates the Kitty keyboard protocol with a "DA sentinel" (falling back to modifyOtherKeys), and loads a native addon on Windows; <code>StdinBuffer</code> reassembles the fragmented byte stream into complete sequences and separates pastes; <code>keys.ts</code> maps sequences to semantic keys with the type-safe <code>KeyId</code> and <code>matchesKey</code>, dispatching across four protocols: Kitty, modifyOtherKeys, legacy, and raw control characters; <code>keybindings.ts</code> wires keys to actions through semantic action ids and configurable bindings. The focus system routes input to the focused component, and the overlay stack manages modal focus. The heaviest consumer is the 2,352-line Emacs-style <code>Editor</code>, supported by dedicated modules for the kill ring, undo stack, word navigation, and autocomplete.</p>
+<p><code>pi-tui</code>'s input stack has four layers, bottom-up: <code>ProcessTerminal</code> enters raw mode, enables bracketed paste, negotiates the Kitty keyboard protocol and the program-status protocol with one "DA sentinel" query (falling back to modifyOtherKeys), applies an SSH-aware ESC timeout, and loads native VT support on Windows; <code>StdinBuffer</code> reassembles fragmented bytes into complete sequences and separates pastes; <code>keys.ts</code> maps sequences to semantic keys with the type-safe <code>KeyId</code>, dispatching across four protocols; the keybinding system registers in two layers (the tui registry + product-level app actions) with semantic actions, platform-aware defaults, name migrations, and user JSON overrides — all configurable. The focus system and overlay stack route input; fullscreen mode takes over viewport keys via <code>capturesViewportInput</code>. The heaviest consumer is the 2,501-line Emacs-style <code>Editor</code>, supported by five specialized submodules and open to extension replacement through the <code>EditorComponent</code> contract.</p>
 
-<p>Like the rendering layer, it embodies a "close to the metal" engineering taste: rather than depending on a high-level framework, it faces terminal protocol fragmentation head-on and handles each layer correctly. Each of the seemingly excessive details (the DA sentinel, the 10ms timeout, the non-Latin layout fallback, the Windows VT addon) is the fix for a real bug in some real terminal.</p>
+<p>This layer shares the same taste as the rendering layer: no reliance on high-level frameworks, facing terminal protocol fragmentation directly, doing the right thing at every layer. <strong>Not one line of the input stack is "elegant" — but every line is correct.</strong></p>
 
-<p>In the next part, we leave the TUI and see how Pi Agent reaches outward: how the extension system gives the minimal core unlimited capability, and how remote control lets the agent run inside a daemon.</p>
+<p>In the next part we leave the terminal UI and watch Pi extend outward — how the extension system gives the minimal core infinite capabilities, and how MCP and codemode move into the product in the form of extensions.</p>
 
 <div id="pb-nav-holder"></div>
 </article>
@@ -253,11 +263,11 @@ export class KeybindingsManager {
 <script>
 PB.fig("input-pipeline", function (d) {
   d.box({ id: "A", x: 30, y: 56, w: 172, h: 88, title: "process.stdin", lines: ["(raw mode)"], tone: "accent", titleSize: 13 });
-  d.box({ id: "B", x: 238, y: 56, w: 172, h: 88, title: "StdinBuffer", lines: ["Reassemble sequences", "Separate pastes"], tone: "teal", titleSize: 13 });
-  d.box({ id: "C", x: 446, y: 56, w: 172, h: 88, title: "ProcessTerminal", lines: ["Input handler"], tone: "teal", titleSize: 13 });
+  d.box({ id: "B", x: 238, y: 56, w: 172, h: 88, title: "StdinBuffer", lines: ["reassembles escape sequences", "separates pastes"], tone: "teal", titleSize: 12.5 });
+  d.box({ id: "C", x: 446, y: 56, w: 172, h: 88, title: "ProcessTerminal", lines: ["protocol negotiation / input handler"], tone: "teal", titleSize: 12 });
   d.box({ id: "D", x: 654, y: 56, w: 172, h: 88, title: "TuiBase", lines: ["handleTerminalInput"], tone: "gold", titleSize: 13 });
-  d.box({ id: "E", x: 30, y: 280, w: 172, h: 88, title: "Input listeners", lines: ["(may consume/rewrite)"], tone: "violet", titleSize: 13 });
-  d.box({ id: "F", x: 238, y: 280, w: 172, h: 88, title: "Focused component", lines: ["handleInput(data)"], tone: "violet", titleSize: 13 });
+  d.box({ id: "E", x: 30, y: 280, w: 172, h: 88, title: "input listeners", lines: ["(may consume/rewrite)"], tone: "violet", titleSize: 13 });
+  d.box({ id: "F", x: 238, y: 280, w: 172, h: 88, title: "focused component", lines: ["handleInput(data)"], tone: "violet", titleSize: 13 });
   d.box({ id: "G", x: 446, y: 280, w: 172, h: 88, title: "requestRender()", tone: "slate", titleSize: 13 });
 
   d.arrow("A", "B", { from: "right", to: "left" });
@@ -267,7 +277,7 @@ PB.fig("input-pipeline", function (d) {
   d.arrow("E", "F", { from: "right", to: "left" });
   d.arrow("F", "G", { from: "right", to: "left" });
 
-  d.text("Seven-stage pipeline: each stage solves one problem; the focused component is the final consumer", 450, 398, { size: 12, color: d.theme.muted, halo: true });
+  d.text("The pipeline: each layer solves one problem; the focused component is the final consumer", 450, 398, { size: 12, color: d.theme.muted, halo: true });
 });
 </script>
 </body>
