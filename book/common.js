@@ -79,6 +79,8 @@
     zh: {
       tocBtn: "目录",
       tocBtnAria: "打开目录",
+      drawerTitle: "全书目录",
+      chapterNavTitle: "章节导航",
       drawerClose: "关闭 ✕",
       drawerCloseAria: "关闭目录",
       tocTitle: "本章目录",
@@ -96,6 +98,8 @@
     en: {
       tocBtn: "Contents",
       tocBtnAria: "Open table of contents",
+      drawerTitle: "Table of contents",
+      chapterNavTitle: "Chapter navigation",
       drawerClose: "Close ✕",
       drawerCloseAria: "Close table of contents",
       tocTitle: "On this page",
@@ -194,6 +198,7 @@
 
     var prog = el("div");
     prog.id = "pb-progress";
+    prog.setAttribute("aria-hidden", "true");
     document.body.insertBefore(prog, document.body.firstChild);
   }
 
@@ -239,14 +244,60 @@
     drawer.appendChild(panel);
     document.body.appendChild(drawer);
 
-    function open() { drawer.classList.add("open"); }
-    function close() { drawer.classList.remove("open"); }
-    $("#pb-toc-btn").addEventListener("click", open);
-    closeBtn.addEventListener("click", close);
+    /* 宽屏下这个抽屉就是常驻侧栏（不可开合、不应被读作模态框）；
+       窄屏下才是需要焦点管理与 ARIA 的对话框。 */
+    var wide = window.matchMedia("(min-width: 1180px)");
+    var tocBtn = $("#pb-toc-btn");
+    var lastFocus = null;
+
+    function applyMode() {
+      if (wide.matches) {
+        // 常驻侧栏：给一个 navigation 地标，但不声明为模态框
+        drawer.setAttribute("role", "navigation");
+        drawer.setAttribute("aria-label", L10N[LANG].drawerTitle);
+        drawer.removeAttribute("aria-modal");
+        if (tocBtn) tocBtn.removeAttribute("aria-expanded");
+      } else {
+        drawer.setAttribute("role", "dialog");
+        drawer.setAttribute("aria-modal", "true");
+        drawer.setAttribute("aria-label", L10N[LANG].drawerTitle);
+        if (tocBtn) tocBtn.setAttribute("aria-expanded", drawer.classList.contains("open") ? "true" : "false");
+      }
+    }
+
+    function open() {
+      lastFocus = document.activeElement;
+      drawer.classList.add("open");
+      if (tocBtn) tocBtn.setAttribute("aria-expanded", "true");
+      var first = panel.querySelector("a, button");
+      if (first) first.focus();
+    }
+
+    function close(restoreFocus) {
+      if (!drawer.classList.contains("open")) return;
+      drawer.classList.remove("open");
+      if (tocBtn) tocBtn.setAttribute("aria-expanded", "false");
+      if (restoreFocus !== false && lastFocus && lastFocus.focus) lastFocus.focus();
+    }
+
+    if (tocBtn) tocBtn.addEventListener("click", open);
+    closeBtn.addEventListener("click", function () { close(); });
     drawer.addEventListener("click", function (e) { if (e.target === drawer) close(); });
+
+    /* 焦点陷阱：Tab 在抽屉内循环（仅窄屏模态态） */
     document.addEventListener("keydown", function (e) {
-      if (e.key === "Escape") close();
+      if (e.key === "Escape") { close(); return; }
+      if (e.key !== "Tab" || wide.matches || !drawer.classList.contains("open")) return;
+      var f = panel.querySelectorAll("a[href], button");
+      if (!f.length) return;
+      var first = f[0], last = f[f.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
     });
+
+    applyMode();
+    if (wide.addEventListener) wide.addEventListener("change", applyMode);
+    else if (wide.addListener) wide.addListener(applyMode);
   }
 
   /* ============================ 章内目录 ============================ */
@@ -263,6 +314,7 @@
 
     var toc = el("nav");
     toc.id = "pb-toc";
+    toc.setAttribute("aria-label", L10N[LANG].tocTitle);
     toc.appendChild(el("div", "pb-toc-title", L10N[LANG].tocTitle));
     heads.forEach(function (h) {
       var a = el("a", h.tagName === "H3" ? "lv3" : "lv2", h.textContent);
@@ -301,6 +353,7 @@
     if (here <= 0) return;
     var nav = el("nav");
     nav.id = "pb-chapter-nav";
+    nav.setAttribute("aria-label", L10N[LANG].chapterNavTitle);
     var prev = BOOK.chapters[here - 1];
     var next = BOOK.chapters[here + 1];
 
@@ -320,7 +373,7 @@
       nav.appendChild(el("a", "next ghost"));
     }
 
-    var foot = el("div");
+    var foot = el("footer");
     foot.id = "pb-footer";
     foot.innerHTML = L10N[LANG].footer();
 
@@ -338,12 +391,33 @@
     }
 
     document.addEventListener("keydown", function (e) {
-      if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
-      var t = e.target;
-      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA")) return;
-      if (e.key === "ArrowLeft") location.href = prev.file;
-      if (e.key === "ArrowRight" && next) location.href = next.file;
+      /* ←/→ 翻章。两种情形不抢键：
+         1) Alt+方向键 → 无条件翻章（覆盖下面的所有让位规则）；
+         2) 焦点在可输入/可滚动区域、抽屉开着、或读者选中了文本 → 不翻，
+            避免把「想滚代码块 / 想选词 / 想改字」误判成翻章。 */
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      var forward = e.key === "ArrowRight";
+      var target = forward ? next : prev;
+      if (!target) return;
+      if (e.ctrlKey || e.metaKey) return;           // 让给浏览器的前进/后退
+      if (!e.altKey && !arrowNavAllowed(e)) return;
+      location.href = target.file;
     });
+
+    function arrowNavAllowed(e) {
+      var t = e.target;
+      if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || ""))) return false;
+      var drawer = $("#pb-drawer");
+      if (drawer && drawer.classList.contains("open")) return false;
+      var sel = window.getSelection && window.getSelection();
+      if (sel && !sel.isCollapsed) return false;
+      // 焦点落在横向可滚动的容器里（代码块 / 表格 / 目录）时不抢键
+      if (t && t.closest) {
+        var box = t.closest("figure.codeblock, .table-wrap, #pb-toc, #pb-drawer");
+        if (box && box.scrollWidth > box.clientWidth + 1) return false;
+      }
+      return true;
+    }
   }
 
   /* ============================ 进度条 / 返回顶部 ============================ */
@@ -1062,6 +1136,15 @@
     if (!canvas) {
       pendingFigs.push({ name: name, drawFn: drawFn });
       return;
+    }
+    // canvas 对读屏软件是不可见的；用同图的 figcaption 作为无障碍名称
+    if (!canvas.getAttribute("aria-label")) {
+      var figEl = canvas.closest ? canvas.closest("figure") : null;
+      var cap = figEl ? figEl.querySelector("figcaption") : null;
+      if (cap && cap.textContent.trim()) {
+        canvas.setAttribute("role", "img");
+        canvas.setAttribute("aria-label", cap.textContent.trim());
+      }
     }
     var entry = {
       name: name, canvas: canvas, drawFn: drawFn,
