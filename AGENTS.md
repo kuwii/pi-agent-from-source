@@ -4,7 +4,7 @@
 
 ## 项目概述
 
-这是一个技术书籍项目：《**Pi Agent 源码解析**》——对 [Pi Agent](https://pi.dev)（`@earendil-works/pi-coding-agent` 及其同族包，版本 `v0.83.0`）的源码分析笔记。
+这是一个技术书籍项目：《**Pi Agent 源码解析**》——对 [Pi Agent](https://pi.dev)（`@earendil-works/pi-coding-agent` 及其同族包，版本 `v1.8.0`）的源码分析笔记。
 
 - 书籍以**零依赖 HTML** 直接编写：只有 `book/style.css` 与 `book/common.js` 两个共享文件，**禁止任何第三方 CSS / JS / 字体 / CDN**。
 - 无构建步骤。浏览器直接打开 `book/index.html`（file:// 协议即可）阅读全书。
@@ -16,15 +16,15 @@
 
 | 路径 | 职责 | 注意事项 |
 |---|---|---|
-| `book/` | 书籍全部内容：`index.html`（序言）、`ch01–ch17` 章节、`style.css`、`common.js` | 本项目唯一需要维护的产物 |
-| `book/en/` | 英文版：与 `book/` 一一对应的 `index.html` + `ch01–ch17`，同框架、英文内容 | 修改正文时必须同步（见「双语维护」） |
+| `book/` | 书籍全部内容：`index.html`（序言）、`ch01–ch18` 章节、`style.css`、`common.js` | 本项目唯一需要维护的产物 |
+| `book/en/` | 英文版：与 `book/` 一一对应的 `index.html` + `ch01–ch18`，同框架、英文内容 | 修改正文时必须同步（见「双语维护」） |
 | `pi-agent-src/` | git submodule，指向 https://github.com/earendil-works/pi.git | **分析对象，只读，禁止修改** |
 | `.github/workflows/deploy.yml` | GitHub Pages 静态部署 + 资源 cache-bust | 直接部署 `book/` 下的 HTML（含 `book/en/`），无需构建 |
 | `.tmp/` | 临时与参照资料（git-ignored） | 不要提交 |
 
 ## 书籍结构与元数据
 
-全书七部分、17 章 + 序言，**章节清单只维护一处：`book/common.js` 顶部的 `BOOKS.zh.chapters` 与 `BOOKS.en.chapters`**（两份列表的 `file`/`no` 相同，`title`/`part` 分别为中英文）。它们驱动页头面包屑、目录、章内 TOC、前后章导航、页脚。
+全书七部分、18 章 + 序言，**章节清单只维护一处：`book/common.js` 顶部的 `BOOKS.zh.chapters` 与 `BOOKS.en.chapters`**（两份列表的 `file`/`no` 相同，`title`/`part` 分别为中英文）。它们驱动页头面包屑、目录、章内 TOC、前后章导航、页脚。
 
 ```
 第一部分 · 基础           ch01 架构总览   ch02 pi-ai 统一 LLM 层
@@ -32,8 +32,8 @@
 第三部分 · 持久化编排     ch06 harness    ch07 compaction
 第四部分 · 编码 Agent 产品 ch08 bootstrap  ch09 agent-session  ch10 system-prompt  ch11 modes
 第五部分 · 终端界面       ch12 tui-rendering  ch13 input-and-editor
-第六部分 · 扩展与连接     ch14 extensions ch15 remote
-第七部分 · 质量与结语     ch16 evals      ch17 epilogue
+第六部分 · 扩展与连接     ch14 extensions ch15 mcp       ch16 codemode
+第七部分 · 质量与结语     ch17 evals      ch18 epilogue
 ```
 
 - 新增/重排/改名章节，必须同步更新 `BOOKS.zh.chapters` 与 `BOOKS.en.chapters` 两份清单（`file`、`no`、`title`、`part`），否则导航与目录会错乱。
@@ -137,7 +137,7 @@ PB.fig("fig-name", function (d) { … });
 - **中文行文**；代码、标识符、文件路径、CLI 命令保持英文，不翻译。
 - 分析必须有源码证据；对设计的解读以「作者解读」的口吻表述，不冒充官方文档。
 - 全书主线：**最小化核心 / 复杂性守恒 / 与 Claude Code 综合体路线对照**。每个看似"缺失"的功能都要能解释为「被刻意放在了核心之外」。
-- 版本声明：分析基于 `v0.83.0`。若升级 submodule 的分析版本，需同步检查 `index.html` 的版本表述与各章过时内容。
+- 版本声明：分析基于 `v1.8.0`（submodule 各包 `package.json` 的 `version`）。若升级 submodule 的分析版本，需同步检查 `index.html` 的版本表述、两个 README 的版本声明与各章过时内容。
 - 章节收尾固定「实践应用 + 总结」两节，总结段末尾要写一句引向下一章的过渡。
 
 ## 零依赖铁律
