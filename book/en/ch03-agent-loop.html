@@ -8,7 +8,7 @@
 </head>
 <body data-chapter="ch03">
 
-<div id="pb-main">
+<main id="pb-main">
 <div class="pb-content-col">
 <article class="chapter">
 
@@ -246,7 +246,7 @@ export type FinishTurn = (
 
 <p>That is the whole loop. Let's take it apart.</p>
 
-<h3>The Inner Loop: Tool Calls and Steering</h3>
+<h3 id="pb-the-inner-loop-tool-calls-and-steering">The Inner Loop: Tool Calls and Steering</h3>
 
 <p>The inner <code>while (hasMoreToolCalls || pendingMessages.length &gt; 0)</code> has the shape of the classic agent loop: keep going as long as there are tool calls to process or queued messages to inject. Each iteration:</p>
 
@@ -263,7 +263,7 @@ export type FinishTurn = (
 
 <p>The update of <code>hasMoreToolCalls</code> is the key: it equals <code>!executedToolBatch.terminate</code>. As long as none of this batch of tool calls carries a "terminate signal," the loop continues. The model never has to say "I want to continue" — as long as it emits tool calls, the loop continues by default; the moment it stops emitting them, the inner loop ends and waits to be vetted by steering/follow-up.</p>
 
-<h3>The Outer Loop: Follow-ups and Explicit Continuation</h3>
+<h3 id="pb-the-outer-loop-follow-ups-and-explicit-continuation">The Outer Loop: Follow-ups and Explicit Continuation</h3>
 
 <p>The outer <code>while (true)</code> handles two "should have stopped but must continue" situations.</p>
 
@@ -271,7 +271,7 @@ export type FinishTurn = (
 
 <p><strong>Explicit continuation.</strong> This is new in v1.x: if <code>finishTurn</code> returned <code>{ action: "continue" }</code> and there are neither tool results nor queued messages at this moment, the outer loop <strong>takes one more context-only turn</strong> to fulfill the decision (the <code>explicitContinuation</code> flag). "Continue" no longer depends on a message happening to be injectable — it is a card in the caller's hand.</p>
 
-<h3>Continuation and Stopping: All Decision Points</h3>
+<h3 id="pb-continuation-and-stopping-all-decision-points">Continuation and Stopping: All Decision Points</h3>
 
 <p>Line up the loop's exit paths in a table and you'll find it astonishingly short:</p>
 
@@ -479,7 +479,7 @@ followUp(message: AgentMessage): void {
 <div id="pb-nav-holder"></div>
 </article>
 </div>
-</div>
+</main>
 
 <script src="../common.js?v=__CACHE_BUST__"></script>
 <script>

@@ -8,7 +8,7 @@
 </head>
 <body data-chapter="ch02">
 
-<div id="pb-main">
+<main id="pb-main">
 <div class="pb-content-col">
 <article class="chapter">
 
@@ -55,7 +55,7 @@
 
 <p>The key reuse: <strong>many Providers speak the same dialect.</strong> OpenRouter, Groq, and Together all speak <code>openai-completions</code>/<code>openai-responses</code>. So 10 protocol adapters unify 43 vendors. Adding a provider that "speaks the OpenAI dialect" means touching almost no protocol code — just a factory function and a model catalog.</p>
 
-<h3>Unified Request Input: <code>Context</code> and <code>TranscriptContext</code></h3>
+<h3 id="pb-unified-request-input-context-and-transcriptcontext">Unified Request Input: <code>Context</code> and <code>TranscriptContext</code></h3>
 
 <p>No matter the provider, public entry points accept the same <code>Context</code> (<code>packages/ai/src/types.ts</code>):</p>
 
@@ -74,7 +74,7 @@
 
 <p>The type comment is blunt: only <code>normalizeContext()</code> produces this type, so "a raw <code>Context</code> cannot reach provider code by accident." This is also what <code>StreamFn</code> receives in Chapter 3 — the convention "prompt and tools live in system messages" takes effect from this layer on.</p>
 
-<h3>Unified Output: <code>AssistantMessage</code> and <code>Usage</code></h3>
+<h3 id="pb-unified-output-assistantmessage-and-usage">Unified Output: <code>AssistantMessage</code> and <code>Usage</code></h3>
 
 <p>Every provider's response is folded into the same <code>AssistantMessage</code>, carrying normalized usage and cost (<code>packages/ai/src/types.ts</code>, excerpt):</p>
 
@@ -155,7 +155,7 @@ export type StopReason = "pending" | "stop" | "length" | "toolUse" | "error" | "
 
 <p>Once the unified event protocol is established, each <code>Api</code> adapter just has to translate the provider's native stream into it. There are two styles, and the contrast is instructive.</p>
 
-<h3>Hand-Rolled SSE: Anthropic</h3>
+<h3 id="pb-hand-rolled-sse-anthropic">Hand-Rolled SSE: Anthropic</h3>
 
 <p>The Anthropic adapter (<code>packages/ai/src/api/anthropic-messages.ts</code>, nearly two thousand lines — the largest protocol module in the package) is a showcase of hand-rolled SSE. It does not rely on the SDK's streaming wrapper; it takes the raw <code>Response</code>'s <code>ReadableStream</code> and parses server-sent events itself:</p>
 
@@ -183,7 +183,7 @@ async function* iterateAnthropicEvents(
 
 <p>The SDK's <code>maxRetries: 0</code> is deliberate — retries are taken over uniformly by <code>pi-ai</code>'s own <code>retryProviderRequest(...)</code> (see below), because the official SDK's retries do not honor <code>AbortSignal</code>.</p>
 
-<h3>SDK Iterators: the OpenAI Family</h3>
+<h3 id="pb-sdk-iterators-the-openai-family">SDK Iterators: the OpenAI Family</h3>
 
 <p>The OpenAI-family adapter (<code>packages/ai/src/api/openai-completions.ts</code>) takes the other road — the official SDK sends the request, and the adapter iterates the async stream the SDK hands back:</p>
 
@@ -200,7 +200,7 @@ for await (const chunk of openaiStream) {
 
 <p>The two styles trade off differently: hand-rolled SSE gives you full control (incremental JSON repair, precise termination checks) at the cost of handling protocol details yourself; SDK iterators are cheaper but constrain you to the SDK's behavior. <code>pi-ai</code> lets each protocol choose for itself — a pragmatic minimalism in its own right: unify the external contract, never the implementation means.</p>
 
-<h3>Lazy Loading: Keeping Heavy SDKs Out of Startup</h3>
+<h3 id="pb-lazy-loading-keeping-heavy-sdks-out-of-startup">Lazy Loading: Keeping Heavy SDKs Out of Startup</h3>
 
 <p>Every <code>src/api/*.ts</code> has a matching <code>*.lazy.ts</code>. <code>lazyApi(load)</code> (<code>packages/ai/src/api/lazy.ts</code>) wraps a dynamically <code>import()</code>ed protocol module as <code>ProviderStreams</code>, so heavyweight SDKs (like <code>@anthropic-ai/sdk</code>) load only when first actually used:</p>
 
@@ -328,7 +328,7 @@ export function isRetryableAssistantError(message: AssistantMessage): boolean</p
 
 <p>The division of labor: the transport layer owns "the HTTP request itself failed"; the assistant layer owns "the request succeeded but the model returned a response signaling a transient problem." Every failure that ultimately cannot be recovered is encoded into the stream's <code>error</code> event per the contract — consumers always see just one message with <code>stopReason: "error"</code>.</p>
 
-<h3>Token Estimation</h3>
+<h3 id="pb-token-estimation">Token Estimation</h3>
 
 <p><code>packages/ai/src/utils/estimate.ts</code> provides heuristic token estimation (<code>CHARS_PER_TOKEN = 3.5</code>, <code>ESTIMATED_IMAGE_CHARS = 4800</code> — the former was tuned from 4 down to 3.5 in v1.x):</p>
 
@@ -373,7 +373,7 @@ export function isRetryableAssistantError(message: AssistantMessage): boolean</p
 <div id="pb-nav-holder"></div>
 </article>
 </div>
-</div>
+</main>
 
 <script src="../common.js?v=__CACHE_BUST__"></script>
 <script>

@@ -8,7 +8,7 @@
 </head>
 <body data-page="index">
 
-<div id="pb-main">
+<main id="pb-main">
 <div class="pb-content-col">
 <article class="chapter">
 
@@ -119,7 +119,7 @@
 <p>全书七个部分、十八章。第一部分建立全景；第二部分是系统的心跳——核心循环、工具与状态；第三部分讲持久化编排的迁徙与压缩；第四部分讲 <code>pi</code> 命令这个产品如何组装一切；第五部分讲终端界面；第六部分讲扩展与连接——MCP 与 codemode 也在这里；第七部分是质量与结语。</p>
 
 <div class="toc-part">
-<h3>第一部分 · 基础</h3>
+<h3 id="pb-part-i-foundations">第一部分 · 基础</h3>
 <p class="toc-part-sub">在 Agent 能够思考之前，必须先有一个能跟模型对话的层。</p>
 <ol class="toc-list">
 <li><a href="ch01-architecture.html"><span class="toc-no">01</span><span class="toc-title">架构总览：最小化 Agent 的设计哲学</span><span class="toc-brief">十二个包的依赖栈、复杂性守恒、项目信任、与单体路线的对照</span></a></li>
@@ -128,7 +128,7 @@
 </div>
 
 <div class="toc-part">
-<h3>第二部分 · Agent 核心</h3>
+<h3 id="pb-part-ii-agent-core">第二部分 · Agent 核心</h3>
 <p class="toc-part-sub">系统的心跳：流式输出、执行工具、观察结果、重复。</p>
 <ol class="toc-list">
 <li><a href="ch03-agent-loop.html"><span class="toc-no">03</span><span class="toc-title">Agent Loop：两层嵌套循环</span><span class="toc-brief">runLoop 状态机、StreamFn 边界、AgentEvent 事件流、续接/停止决策、截断保护</span></a></li>
@@ -138,7 +138,7 @@
 </div>
 
 <div class="toc-part">
-<h3>第三部分 · 持久化编排</h3>
+<h3 id="pb-part-iii-persistent-orchestration">第三部分 · 持久化编排</h3>
 <p class="toc-part-sub">编排器从核心里搬了出去——以及上下文如何在不删除历史的前提下被控制。</p>
 <ol class="toc-list">
 <li><a href="ch06-harness.html"><span class="toc-no">06</span><span class="toc-title">从 AgentHarness 到 pi-durable：持久化编排的迁徙</span><span class="toc-brief">AgentHarness 退出核心、pi-agent-core 的瘦身、pi-durable 与 chord、persist-and-resume</span></a></li>
@@ -147,7 +147,7 @@
 </div>
 
 <div class="toc-part">
-<h3>第四部分 · 编码 Agent 产品</h3>
+<h3 id="pb-part-iv-coding-agent-product">第四部分 · 编码 Agent 产品</h3>
 <p class="toc-part-sub"><code>pi</code> 命令如何把上述一切组装成一个可用的产品。</p>
 <ol class="toc-list">
 <li><a href="ch08-bootstrap.html"><span class="toc-no">08</span><span class="toc-title">启动流水线：从 cli.ts 到模式分发</span><span class="toc-brief">入口 shim、main() 引导序列、模式分发、四种运行模式</span></a></li>
@@ -158,7 +158,7 @@
 </div>
 
 <div class="toc-part">
-<h3>第五部分 · 终端界面</h3>
+<h3 id="pb-part-v-terminal-ui">第五部分 · 终端界面</h3>
 <p class="toc-part-sub">用户看到的一切都经过这一层——而这一层是从零写的。</p>
 <ol class="toc-list">
 <li><a href="ch12-tui-rendering.html"><span class="toc-no">12</span><span class="toc-title">pi-tui：自研渲染器</span><span class="toc-brief">组件即 render(width) =&gt; string[]、逐行差分、主屏/备屏双渲染器、帧调度、同步输出</span></a></li>
@@ -167,7 +167,7 @@
 </div>
 
 <div class="toc-part">
-<h3>第六部分 · 扩展与连接</h3>
+<h3 id="pb-part-vi-extensions-connectivity">第六部分 · 扩展与连接</h3>
 <p class="toc-part-sub">最小化核心如何向外延伸，而不被复杂性淹没。</p>
 <ol class="toc-list">
 <li><a href="ch14-extensions.html"><span class="toc-no">14</span><span class="toc-title">扩展系统：最小化核心的延伸</span><span class="toc-brief">ExtensionAPI（41 种事件）、注册机制、内置扩展、skills/模板/主题/Pi packages</span></a></li>
@@ -177,7 +177,7 @@
 </div>
 
 <div class="toc-part">
-<h3>第七部分 · 质量与结语</h3>
+<h3 id="pb-part-vii-quality-conclusion">第七部分 · 质量与结语</h3>
 <p class="toc-part-sub">如何验证一个 Agent 真的变好了，以及我们从中学到了什么。</p>
 <ol class="toc-list">
 <li><a href="ch17-evals.html"><span class="toc-no">17</span><span class="toc-title">行为评估：pi-evals</span><span class="toc-brief">模型驱动的端到端评估、harness 对照表、pass-rate lift、token/延迟/成本配对差</span></a></li>
@@ -225,7 +225,7 @@
 <div id="pb-nav-holder"></div>
 </article>
 </div>
-</div>
+</main>
 
 <script src="common.js?v=__CACHE_BUST__"></script>
 <script>

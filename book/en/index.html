@@ -8,7 +8,7 @@
 </head>
 <body data-page="index">
 
-<div id="pb-main">
+<main id="pb-main">
 <div class="pb-content-col">
 <article class="chapter">
 
@@ -119,7 +119,7 @@
 <p>Seven parts, eighteen chapters. Part I builds the panorama; Part II is the system's heartbeat — the core loop, tools, and state; Part III covers the migration of persistent orchestration and compaction; Part IV covers how the <code>pi</code> command assembles everything into a product; Part V covers the terminal interface; Part VI covers extensions and connectivity — MCP and codemode live here too; Part VII is quality and conclusion.</p>
 
 <div class="toc-part">
-<h3>Part I · Foundations</h3>
+<h3 id="pb-part-i-foundations">Part I · Foundations</h3>
 <p class="toc-part-sub">Before an agent can think, there must be a layer that can talk to models.</p>
 <ol class="toc-list">
 <li><a href="ch01-architecture.html"><span class="toc-no">01</span><span class="toc-title">Architecture Overview: The Design Philosophy of a Minimal Agent</span><span class="toc-brief">The dependency stack of twelve packages, conservation of complexity, project trust, and the contrast with the monolith route</span></a></li>
@@ -128,7 +128,7 @@
 </div>
 
 <div class="toc-part">
-<h3>Part II · Agent Core</h3>
+<h3 id="pb-part-ii-agent-core">Part II · Agent Core</h3>
 <p class="toc-part-sub">The system's heartbeat: stream output, execute tools, observe results, repeat.</p>
 <ol class="toc-list">
 <li><a href="ch03-agent-loop.html"><span class="toc-no">03</span><span class="toc-title">Agent Loop: Two Nested Loops</span><span class="toc-brief">The runLoop state machine, the StreamFn boundary, the AgentEvent stream, continue/stop decisions, truncation guards</span></a></li>
@@ -138,7 +138,7 @@
 </div>
 
 <div class="toc-part">
-<h3>Part III · Persistent Orchestration</h3>
+<h3 id="pb-part-iii-persistent-orchestration">Part III · Persistent Orchestration</h3>
 <p class="toc-part-sub">The orchestrator moved out of the core — and how context is controlled without deleting history.</p>
 <ol class="toc-list">
 <li><a href="ch06-harness.html"><span class="toc-no">06</span><span class="toc-title">From AgentHarness to pi-durable: The Migration of Persistent Orchestration</span><span class="toc-brief">AgentHarness leaves the core, pi-agent-core's slimming, pi-durable and chord, persist-and-resume</span></a></li>
@@ -147,7 +147,7 @@
 </div>
 
 <div class="toc-part">
-<h3>Part IV · Coding Agent Product</h3>
+<h3 id="pb-part-iv-coding-agent-product">Part IV · Coding Agent Product</h3>
 <p class="toc-part-sub">How the <code>pi</code> command assembles all of the above into a usable product.</p>
 <ol class="toc-list">
 <li><a href="ch08-bootstrap.html"><span class="toc-no">08</span><span class="toc-title">The Bootstrap Pipeline: From cli.ts to Mode Dispatch</span><span class="toc-brief">The entry shim, main()'s boot sequence, mode dispatch, the four operating modes</span></a></li>
@@ -158,7 +158,7 @@
 </div>
 
 <div class="toc-part">
-<h3>Part V · Terminal UI</h3>
+<h3 id="pb-part-v-terminal-ui">Part V · Terminal UI</h3>
 <p class="toc-part-sub">Everything the user sees passes through this layer — and this layer was written from scratch.</p>
 <ol class="toc-list">
 <li><a href="ch12-tui-rendering.html"><span class="toc-no">12</span><span class="toc-title">pi-tui: A Homegrown Renderer</span><span class="toc-brief">Components as render(width) =&gt; string[], line-by-line diffing, the dual main/alt-screen renderers, frame scheduling, synchronous output</span></a></li>
@@ -167,7 +167,7 @@
 </div>
 
 <div class="toc-part">
-<h3>Part VI · Extensions &amp; Connectivity</h3>
+<h3 id="pb-part-vi-extensions-connectivity">Part VI · Extensions &amp; Connectivity</h3>
 <p class="toc-part-sub">How the minimal core extends outward without being drowned by complexity.</p>
 <ol class="toc-list">
 <li><a href="ch14-extensions.html"><span class="toc-no">14</span><span class="toc-title">The Extension System: Extending the Minimal Core</span><span class="toc-brief">ExtensionAPI (41 events), the registration mechanisms, built-in extensions, skills/templates/themes/Pi packages</span></a></li>
@@ -177,7 +177,7 @@
 </div>
 
 <div class="toc-part">
-<h3>Part VII · Quality &amp; Conclusion</h3>
+<h3 id="pb-part-vii-quality-conclusion">Part VII · Quality &amp; Conclusion</h3>
 <p class="toc-part-sub">How to verify an agent really got better — and what we learned.</p>
 <ol class="toc-list">
 <li><a href="ch17-evals.html"><span class="toc-no">17</span><span class="toc-title">Behavioral Evaluation: pi-evals</span><span class="toc-brief">Model-driven end-to-end evaluation, the harness comparison table, pass-rate lift, paired token/latency/cost deltas</span></a></li>
@@ -225,7 +225,7 @@
 <div id="pb-nav-holder"></div>
 </article>
 </div>
-</div>
+</main>
 
 <script src="../common.js?v=__CACHE_BUST__"></script>
 <script>

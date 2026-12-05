@@ -8,7 +8,7 @@
 </head>
 <body data-chapter="ch02">
 
-<div id="pb-main">
+<main id="pb-main">
 <div class="pb-content-col">
 <article class="chapter">
 
@@ -55,7 +55,7 @@
 
 <p>关键的复用在于：<strong>许多 Provider 说同一种方言。</strong> OpenRouter、Groq、Together 都说 <code>openai-completions</code>/<code>openai-responses</code>。于是 10 个协议适配器就统一了 43 个厂商。新增一个"说 OpenAI 方言"的提供商，你几乎不用碰任何协议代码——只需要写一个工厂函数和一份模型目录。</p>
 
-<h3>统一的请求输入：<code>Context</code> 与 <code>TranscriptContext</code></h3>
+<h3 id="pb-unified-request-input-context-and-transcriptcontext">统一的请求输入：<code>Context</code> 与 <code>TranscriptContext</code></h3>
 
 <p>无论哪个提供商，公开入口接收的都是同一个 <code>Context</code>（<code>packages/ai/src/types.ts</code>）：</p>
 
@@ -74,7 +74,7 @@
 
 <p>类型注释写得很直白：只有 <code>normalizeContext()</code> 能产出这个类型，"一份原始的 <code>Context</code> 不可能意外抵达提供商代码"。这也是第 3 章里 <code>StreamFn</code> 收到的东西——"提示词与工具住在 system 消息里"的统一约定，从这一层开始生效。</p>
 
-<h3>统一的输出：<code>AssistantMessage</code> 与 <code>Usage</code></h3>
+<h3 id="pb-unified-output-assistantmessage-and-usage">统一的输出：<code>AssistantMessage</code> 与 <code>Usage</code></h3>
 
 <p>每个提供商的响应都被折叠成同一个 <code>AssistantMessage</code>，它携带规范化的用量与成本（<code>packages/ai/src/types.ts</code>，节选）：</p>
 
@@ -155,7 +155,7 @@ export type StopReason = "pending" | "stop" | "length" | "toolUse" | "error" | "
 
 <p>把统一的事件协议确立之后，每个 <code>Api</code> 适配器要做的就是把提供商的原生流翻译成它。这里有两种风格，对比起来很有意思。</p>
 
-<h3>手写 SSE：Anthropic</h3>
+<h3 id="pb-hand-rolled-sse-anthropic">手写 SSE：Anthropic</h3>
 
 <p>Anthropic 适配器（<code>packages/ai/src/api/anthropic-messages.ts</code>，近两千行，是全包最大的协议模块）是手撕 SSE 的典范。它不依赖 SDK 的流式封装，而是直接拿到原始 <code>Response</code> 的 <code>ReadableStream</code>，自己解析 server-sent events：</p>
 
@@ -183,7 +183,7 @@ async function* iterateAnthropicEvents(
 
 <p>SDK 调用里的 <code>maxRetries: 0</code> 是故意的——重试由 <code>pi-ai</code> 自己的 <code>retryProviderRequest(...)</code> 统一接管（见后文），因为官方 SDK 的重试不响应 <code>AbortSignal</code>。</p>
 
-<h3>SDK 迭代器：OpenAI 家族</h3>
+<h3 id="pb-sdk-iterators-the-openai-family">SDK 迭代器：OpenAI 家族</h3>
 
 <p>OpenAI 家族的适配器（<code>packages/ai/src/api/openai-completions.ts</code>）走了另一条路——用官方 SDK 发起请求，再迭代 SDK 给的异步流：</p>
 
@@ -200,7 +200,7 @@ for await (const chunk of openaiStream) {
 
 <p>两种风格各有取舍：手写 SSE 给你完全的控制（比如增量 JSON 修复、精确的终止校验），但要自己处理协议细节；SDK 迭代器省事，但你被 SDK 的行为约束。<code>pi-ai</code> 允许每个协议按自身情况选择——这本身就是一种务实的最小化：不强制统一实现手段，只统一对外契约。</p>
 
-<h3>惰性加载：把重 SDK 挡在启动之外</h3>
+<h3 id="pb-lazy-loading-keeping-heavy-sdks-out-of-startup">惰性加载：把重 SDK 挡在启动之外</h3>
 
 <p>每个 <code>src/api/*.ts</code> 都有一个配套的 <code>*.lazy.ts</code>。<code>lazyApi(load)</code>（<code>packages/ai/src/api/lazy.ts</code>）把一个动态 <code>import()</code> 的协议模块包装成 <code>ProviderStreams</code>，让沉重的 SDK（比如 <code>@anthropic-ai/sdk</code>）只在第一次真正用到时才加载：</p>
 
@@ -328,7 +328,7 @@ export function isRetryableAssistantError(message: AssistantMessage): boolean</p
 
 <p>两层重试的分工：传输层管"HTTP 请求本身失败了"，助手层管"请求成功了但模型返回了一个表示临时问题的响应"。而所有最终没能恢复的失败，都按契约编码进流的 <code>error</code> 事件——上层永远只看到一个 <code>stopReason: "error"</code> 的消息。</p>
 
-<h3>token 估算</h3>
+<h3 id="pb-token-estimation">token 估算</h3>
 
 <p><code>packages/ai/src/utils/estimate.ts</code> 提供启发式 token 估算（<code>CHARS_PER_TOKEN = 3.5</code>，<code>ESTIMATED_IMAGE_CHARS = 4800</code>——前者在 v1.x 从 4 调到了 3.5）：</p>
 
@@ -373,7 +373,7 @@ export function isRetryableAssistantError(message: AssistantMessage): boolean</p
 <div id="pb-nav-holder"></div>
 </article>
 </div>
-</div>
+</main>
 
 <script src="common.js?v=__CACHE_BUST__"></script>
 <script>

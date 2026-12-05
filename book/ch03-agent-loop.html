@@ -8,7 +8,7 @@
 </head>
 <body data-chapter="ch03">
 
-<div id="pb-main">
+<main id="pb-main">
 <div class="pb-content-col">
 <article class="chapter">
 
@@ -246,7 +246,7 @@ export type FinishTurn = (
 
 <p>这就是整个循环。让我们拆解它的结构。</p>
 
-<h3>内层循环：工具调用与 steering</h3>
+<h3 id="pb-the-inner-loop-tool-calls-and-steering">内层循环：工具调用与 steering</h3>
 
 <p>内层 <code>while (hasMoreToolCalls || pendingMessages.length &gt; 0)</code> 是经典 Agent 循环的形状：只要还有工具调用要处理，或者还有排队消息要注入，就继续。每次迭代：</p>
 
@@ -263,7 +263,7 @@ export type FinishTurn = (
 
 <p><code>hasMoreToolCalls</code> 的更新是关键：它等于 <code>!executedToolBatch.terminate</code>。也就是说，只要这一批工具调用没有一个"终止信号"，循环就继续。模型不需要显式说"我还要继续"——只要它发出了工具调用，循环就默认继续；只要它不再发工具调用，内层循环就等待 steering/follow-up 的检验。</p>
 
-<h3>外层循环：follow-up 与显式续接</h3>
+<h3 id="pb-the-outer-loop-follow-ups-and-explicit-continuation">外层循环：follow-up 与显式续接</h3>
 
 <p>外层 <code>while (true)</code> 处理两种"本应停止却还要继续"的情况：</p>
 
@@ -271,7 +271,7 @@ export type FinishTurn = (
 
 <p><strong>显式续接。</strong>这是 v1.x 的新东西：如果 <code>finishTurn</code> 返回了 <code>{ action: "continue" }</code>，而此刻既没有工具结果也没有排队消息，外层循环会<strong>再走一轮纯上下文请求</strong>来兑现这个决策（<code>explicitContinuation</code> 标志）。"continue"不再依赖碰巧有消息可注入——它是调用方手里的一张牌。</p>
 
-<h3>续接与停止：所有决策点</h3>
+<h3 id="pb-continuation-and-stopping-all-decision-points">续接与停止：所有决策点</h3>
 
 <p>把循环的退出路径列成一张表，你会发现它少得惊人：</p>
 
@@ -479,7 +479,7 @@ followUp(message: AgentMessage): void {
 <div id="pb-nav-holder"></div>
 </article>
 </div>
-</div>
+</main>
 
 <script src="common.js?v=__CACHE_BUST__"></script>
 <script>
