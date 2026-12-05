@@ -27,7 +27,7 @@
   --fg:        #e1e7f3;
   --fg-strong: #f5f8fd;
   --fg-muted:  #96a1b7;
-  --fg-faint:  #6a7488;
+  --fg-faint:  #737e94;
 
   /* ---------- 主强调色：azure ---------- */
   --accent:        #5b9dff;
@@ -41,7 +41,6 @@
   --teal:   #35cfc2;   --teal-soft:   rgba(53, 207, 194, 0.10);
   --gold:   #e5b45f;   --gold-soft:   rgba(229, 180, 95, 0.10);
   --violet: #a894f7;   --violet-soft: rgba(168, 148, 247, 0.10);
-  --slate:  #8b95a9;   --slate-soft:  rgba(139, 149, 169, 0.10);
 
   /* ---------- 插图 tone（PB.fig 读取） ---------- */
   --tone-accent: #6aa6ff;  --tone-accent-fill: rgba(106, 166, 255, 0.13);
@@ -51,7 +50,7 @@
   --tone-slate:  #8b95a9;  --tone-slate-fill:  rgba(139, 149, 169, 0.10);
 
   /* ---------- 代码高亮（冷暖平衡，避免整页泛蓝） ---------- */
-  --code-com:  #6c7690;
+  --code-com:  #79839d;
   --code-str:  #9ee0a6;
   --code-key:  #c9a6f5;
   --code-num:  #f0b283;
