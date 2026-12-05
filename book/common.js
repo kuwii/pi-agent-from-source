@@ -374,7 +374,13 @@
     return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   }
 
-  function R(re, cls) { return { re: re, cls: cls }; }
+  /* 规则按「从位置 i 起是否匹配」判定（exec + m.index === i），因此正则必须带
+     sticky(y) 标志；而 /^…/ 配上 y 后 ^ 仍要求位置为 0，会让首个 token 之后的
+     一切全部落空。所以这里统一剥掉行首 ^ 锚点、并强制补上 y。 */
+  function R(re, cls) {
+    var src = re.source.charAt(0) === "^" ? re.source.slice(1) : re.source;
+    return { re: new RegExp(src, "y" + re.flags.replace(/y/g, "")), cls: cls };
+  }
 
   var TS_KEYWORDS = "abstract as asserts async await break case catch class const continue debugger declare default delete do else enum export extends finally for from function get if implements import in infer instanceof interface is keyof let namespace new of out override private protected public readonly return satisfies set static super switch this throw try type typeof var void while with yield never unknown any string number boolean object symbol bigint undefined null true false require module";
   var PY_KEYWORDS = "and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield match case True False None self cls";
@@ -545,7 +551,8 @@
       faint: cssVar("--fg-faint"),
       border: cssVar("--border"),
       borderStrong: cssVar("--border-strong"),
-      bg: cssVar("--bg"),
+      // 插图卡片的底色即文字光晕色，必须与 .fig-box 的 background 一致
+      bg: cssVar("--fig-bg") || cssVar("--bg"),
       panel: cssVar("--bg-panel"),
       accent: cssVar("--accent")
     };
